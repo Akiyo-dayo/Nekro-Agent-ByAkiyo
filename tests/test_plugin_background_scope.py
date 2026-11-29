@@ -822,37 +822,5 @@ class TestDiceAndSearchPerChannel:
         dice._LOCKED_DICE_NUM[CHAT1] = 20
         assert dice._LOCKED_DICE_NUM[CHAT1] == 20
         assert CHAT2 not in dice._LOCKED_DICE_NUM
-
-    async def test_search_throttle_is_independent_per_channel(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from plugins.builtin import google_search as search
-
-        monkeypatch.setattr(search, "config", SimpleNamespace(API_KEY="k", CX_KEY="c", MAX_RESULTS=5, THROTTLE_TIME=60))
-        search._last_keyword.clear()
-        search._last_call_time.clear()
-
-        class _Response:
-            def json(self) -> Dict[str, Any]:
-                return {"items": [{"title": "t", "snippet": "s", "link": "https://example.invalid"}]}
-
-        class _Client:
-            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-                pass
-
-            async def __aenter__(self) -> "_Client":
-                return self
-
-            async def __aexit__(self, *_exc: Any) -> None:
-                return None
-
-            async def get(self, *_args: Any, **_kwargs: Any) -> _Response:
-                return _Response()
-
-        monkeypatch.setattr(search, "AsyncClient", _Client)
-
-        first = await search.google_search(AgentCtx(from_chat_key=CHAT1, adapter_key=ADAPTER), "同一个词")
-        second = await search.google_search(AgentCtx(from_chat_key=CHAT2, adapter_key=ADAPTER), "同一个词")
-        blocked = await search.google_search(AgentCtx(from_chat_key=CHAT1, adapter_key=ADAPTER), "同一个词")
-
-        assert not isinstance(first, str)
-        assert not isinstance(second, str)
-        assert blocked == "[错误] 禁止频繁搜索相同内容，结果无变化"
+    # 搜索冷却按频道分开的用例跟着内置「信息摄入」走（`tests/test_info_intake_plugin.py`）：
+    # 原来的谷歌搜索插件已删除

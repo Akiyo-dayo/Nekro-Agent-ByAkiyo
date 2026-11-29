@@ -19,6 +19,8 @@ from nekro_agent.services.memory.consolidator import EpisodicConsolidator
 
 WORKSPACE_ID = 4404
 CHAT_KEY = "__test__:memory:first-consolidation-cursor"
+LEGACY_PERSONA_NAME = "旧设定里的名字"
+LEGACY_PERSONA_SETTING = f"我叫{LEGACY_PERSONA_NAME}，是个爱吐槽的看板娘。"
 
 
 class _FakeMessage:
@@ -42,7 +44,8 @@ class _FakeChannel:
         self.save_calls += 1
 
     async def get_effective_config(self) -> Any:
-        return SimpleNamespace(AI_CHAT_PRESET_SETTING="")
+        # 假频道没有 `get_preset`，读不到实际人设；旧配置项里写着名字，沉淀也不该去用它
+        return SimpleNamespace(AI_CHAT_PRESET_SETTING=LEGACY_PERSONA_SETTING)
 
     def memory_state(self) -> dict[str, Any]:
         return json.loads(self.data).get("memory_state", {})
@@ -141,6 +144,22 @@ class TestFirstConsolidationInitializesCursor:
         assert result.errors is None
         assert calls["fetch"] == 1
         assert channel.memory_state()["last_consolidated_message_db_id"] == 10002
+
+    @pytest.mark.asyncio
+    async def test_a_name_written_in_the_legacy_setting_is_not_used(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """读不到频道实际人设时用默认名，旧配置项里写了名字也不会被用上"""
+        data = json.dumps({"memory_state": {"last_consolidated_message_db_id": 500}})
+        consolidator, _channel, calls = _make_harness(monkeypatch, data=data)
+
+        await consolidator.consolidate(CHAT_KEY)
+
+        assert calls["llm"] == 1, "前提：这一轮走到了加载人设之后"
+        assert consolidator.persona_context is not None
+        assert consolidator.persona_context.persona_name == "Assistant"
+        assert LEGACY_PERSONA_NAME not in consolidator.persona_context.persona_brief
 
     @pytest.mark.asyncio
     async def test_failure_counters_without_cursor_still_initialize(

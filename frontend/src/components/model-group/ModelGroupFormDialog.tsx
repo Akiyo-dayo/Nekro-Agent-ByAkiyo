@@ -811,7 +811,7 @@ export default function ModelGroupFormDialog({
                 onChange={e =>
                   setConfig({
                     ...config,
-                    API_FORMAT: e.target.value as 'openai' | 'gemini',
+                    API_FORMAT: e.target.value as 'openai' | 'gemini' | 'anthropic',
                   })
                 }
                 helperText={t('modelGroup.helpers.apiFormat')}
@@ -819,6 +819,7 @@ export default function ModelGroupFormDialog({
               >
                 <MenuItem value="openai">{t('modelGroup.form.apiFormatOpenai')}</MenuItem>
                 <MenuItem value="gemini">{t('modelGroup.form.apiFormatGemini')}</MenuItem>
+                <MenuItem value="anthropic">{t('modelGroup.form.apiFormatAnthropic')}</MenuItem>
               </TextField>
             )}
 

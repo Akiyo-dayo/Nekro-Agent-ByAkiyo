@@ -21,7 +21,6 @@ from fastapi import APIRouter, Body, Depends, Query
 from fastapi.responses import Response
 from tortoise.expressions import Q, Subquery
 
-from nekro_agent.core.config import config as global_config
 from nekro_agent.models.db_affection import DBAffection
 from nekro_agent.models.db_chat_channel import DBChatChannel
 from nekro_agent.models.db_instance_group import DBInstanceDomainBinding
@@ -227,8 +226,12 @@ def create_router() -> APIRouter:
 
     @router.get("/setup-status")
     async def setup_status(scope: PluginRouteScope = Depends(_scope)) -> dict[str, Any]:
-        """这个实例的启用进度（只读）：可见人设里已有模板的个数、频道状态行、个人档案行与更新用的模型组"""
-        from .updater import scoped_config
+        """这个实例的启用进度（只读）：可见人设里已有模板的个数、频道状态行、个人档案行与更新用的模型组
+
+        更新模型组留空时回落的主对话模型组按**实例**生效配置取，与更新器同一套取法
+        （:func:`updater.instance_update_group`）；`update_model_group_usable` 是这个组对这个实例能不能用。
+        """
+        from .updater import instance_update_group, scoped_config
 
         visible_presets = DBPreset.filter(owner_instance_key__in=[scope.instance_key, GLOBAL_PRESET_OWNER])
         template_count = await DBStateTemplate.filter(preset_id__in=Subquery(visible_presets.values("id"))).count()
@@ -241,13 +244,14 @@ def create_router() -> APIRouter:
 
         cfg = scoped_config(scope.instance_key)
         configured = str(cfg.UPDATE_MODEL_GROUP or "")
-        effective = configured.strip() or str(getattr(global_config, "USE_MODEL_GROUP", "") or "").strip()
+        effective, usable = await instance_update_group(scope.adapter_key, scope.instance_key)
         return {
             "template_count": template_count,
             "channel_count": channel_count,
             "person_count": person_count,
             "update_model_group": configured,
             "update_model_group_effective": effective,
+            "update_model_group_usable": usable,
             "update_uses_fallback": not configured.strip(),
             "inline_private_update": bool(cfg.INLINE_UPDATE_ENABLED),
         }
@@ -426,9 +430,15 @@ def create_router() -> APIRouter:
         uid: str = Query("", max_length=256),
         page: int = Query(1, ge=1),
         size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
+        with_data: bool = Query(False),
         scope: PluginRouteScope = Depends(_scope),
     ) -> dict[str, Any]:
-        """个人档案列表（不带值）：这个实例自成一域的档案；平台方另外看得到这个实例所在实例组的档案"""
+        """个人档案列表：这个实例自成一域的档案；平台方另外看得到这个实例所在实例组的档案
+
+        默认只给摘要（列表页要的是「有哪些人」）；`with_data=true` 时每行再带档案的值与
+        人设名，给人物卡那种「一次看几个人的档案」的用法。查询条件、范围、分页与排序
+        两种形态完全一样，只是多的那两列。
+        """
         own = Q(adapter_key=scope.adapter_key, instance_key=scope.instance_key, domain_group_id=0)
         group = await _group_domain(scope) if scope.is_platform else 0
         query = DBStatePerson.filter(own | Q(domain_group_id=group) if group else own)
@@ -452,8 +462,24 @@ def create_router() -> APIRouter:
         nicknames = {
             key: str(record.nickname or "") for key, record in (await store.rows_by_person(DBAffection, keys)).items()
         }
+        preset_names: dict[int, str] = {}
+        if with_data:
+            # 一次查完这一页的人设名；已删除的人设查不到，行上退回空串
+            preset_names = dict(
+                await DBPreset.filter(
+                    id__in=list({row.preset_id for row in rows if row.preset_id}),
+                ).values_list("id", "name")  # type: ignore[arg-type]
+            )
+        items = []
+        for row in rows:
+            item = _person_summary(row, nicknames.get(str(row.id), ""))
+            if with_data:
+                item["data"] = row.data
+                # 0 是「没人设档」，没有名字可取；删掉的人设同样给空串
+                item["preset_name"] = preset_names.get(int(row.preset_id or 0), "") if row.preset_id else ""
+            items.append(item)
         return {
-            "items": [_person_summary(row, nicknames.get(str(row.id), "")) for row in rows],
+            "items": items,
             "total": total,
             "page": page,
             "size": limit,

@@ -293,6 +293,10 @@ ADMIN_ONLY_READ_ENDPOINTS: Tuple[Tuple[str, str, str, str], ...] = (
     ("/chat-channel/announcement", "chat_channel", "GET", "/chat-channel/announcement/instances"),
     ("/affection", "affection", "GET", "/affection/list"),
     ("/memory", "memory_admin", "GET", "/memory/paragraphs"),
+    # 同一页后来补上的三条读接口：统计、实体列表、关系列表
+    ("/memory", "memory_admin", "GET", "/memory/stats"),
+    ("/memory", "memory_admin", "GET", "/memory/entities"),
+    ("/memory", "memory_admin", "GET", "/memory/relations"),
     ("/worldbook", "worldbook", "GET", "/worldbook/books"),
     ("/presets", "presets", "GET", "/presets/list"),
     ("/plugins/management", "plugins", "GET", "/plugins/list"),

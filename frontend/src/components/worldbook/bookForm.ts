@@ -69,7 +69,7 @@ export const DEFAULT_WORLDBOOK_BOOK_FORM: WorldbookBookFormState = {
   vectorAll: false,
   vectorQueryMessages: '2',
   vectorMaxEntries: '5',
-  vectorThreshold: '0.25',
+  vectorThreshold: '0.55',
 }
 
 export function bookFormFromBook(book: WorldbookBookDetail): WorldbookBookFormState {

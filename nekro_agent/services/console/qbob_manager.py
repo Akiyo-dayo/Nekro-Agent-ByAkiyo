@@ -6,8 +6,9 @@ NA 后端经 qbob 的**管理 REST API** 接入与运维 bot，数据面完全�
 1. **不 import qbob 的任何模块**，只经 HTTP 通信（AGPL 边界，设计 §4）。
 2. **AppSecret 只在内存里流转**：不落 NA 数据库、不回传前端、不进日志（日志只记 AppID）。
    服务账号口令以 `encrypt_credential` 加密落在数据目录，同样不回传。
-3. **出站端点只由后端推导**：主机名与令牌取自 `resolve_self_hostname()` / `resolve_access_token()`，
-   与内置 NapCat 的托管条目同一来源；端口取 NA **进程实际监听**的端口（容器内恒为 8021），
+3. **出站端点只由后端推导**：主机名与令牌取自 `container_manager.reverse_connect_hostname()` /
+   `resolve_access_token()`，与内置 NapCat 的托管条目同一来源（配置的主机名在 NA 所在网络上解析不到时
+   改用 NA 的容器名）；端口取 NA **进程实际监听**的端口（容器内恒为 8021），
    不是 `EXPOSE_PORT`（那是发布到宿主的端口，容器网络里连它连不上）。不接受调用方传入。
 4. **先建后接线**：建 bot 时端点为空 → 读出 `self_id` → 绑到实例 → 再写端点。
    一步建好的话 bot 启动即连 NA，此时账号还没绑到实例，握手只认部署级令牌（403）
@@ -67,7 +68,11 @@ from nekro_agent.schemas.console_qbob import (
 )
 from nekro_agent.schemas.errors import ConflictError, DeploymentCapabilityError, ValidationError
 from nekro_agent.services.console import instance_manager
-from nekro_agent.services.console.container_manager import resolve_access_token
+from nekro_agent.services.console.container_manager import (
+    resolve_access_token,
+    resolved_self_hostname,
+    reverse_connect_hostname,
+)
 from nekro_agent.tools.credential_cipher import decrypt_credential, encrypt_credential
 
 logger = get_sub_logger("console.qbob")
@@ -533,12 +538,30 @@ def onebot_listen_port() -> int:
     return cc_credential.relay_listen_port()
 
 
-def expected_endpoint(instance: DBAdapterInstance) -> Dict[str, str]:
-    """NA 期望 qbob 为这个 bot 配的唯一一条反向 WS 端点"""
+def expected_endpoint(instance: DBAdapterInstance, host: Optional[str] = None) -> Dict[str, str]:
+    """NA 期望 qbob 为这个 bot 配的唯一一条反向 WS 端点
+
+    `host` 不传时取 `resolved_self_hostname()`：本进程已经探测过网络就用探测结果（配置的主机名在
+    网络上解析不到时是 NA 的容器名），否则按配置。写端点的地方先 `reverse_connect_hostname()` 探测一次再传进来。
+    """
     return {
-        "url": f"ws://{resolve_self_hostname()}:{onebot_listen_port()}/onebot/v11/ws",
+        "url": f"ws://{host or resolved_self_hostname()}:{onebot_listen_port()}/onebot/v11/ws",
         "access_token": resolve_access_token(instance),
     }
+
+
+def acceptable_endpoints(instance: DBAdapterInstance) -> List[Dict[str, str]]:
+    """状态页认作「NA 写的」端点：探测结果与配置的主机名两种写法都算
+
+    探测只在建内置 NapCat、重启或写 qbob 端点时才跑，结果按进程缓存：NA 重启后、还没探测之前，
+    `resolved_self_hostname()` 会暂时退回配置值。两种都认，状态页才不会时好时坏地报「端点被改过」。
+    """
+    candidates = [expected_endpoint(instance), expected_endpoint(instance, resolve_self_hostname())]
+    unique: List[Dict[str, str]] = []
+    for endpoint in candidates:
+        if endpoint not in unique:
+            unique.append(endpoint)
+    return unique
 
 
 def attached_appid(instance: DBAdapterInstance) -> str:
@@ -697,7 +720,7 @@ async def _attach(instance: DBAdapterInstance, appid: str, secret: Optional[str]
         await get_client().request(
             "PUT",
             f"/api/bots/{appid}",
-            json_body={"onebot_endpoints": [expected_endpoint(row)]},
+            json_body={"onebot_endpoints": [expected_endpoint(row, await reverse_connect_hostname())]},
             timeout=SLOW_REQUEST_TIMEOUT_SECONDS,
         )
         _sync_back(instance, row)
@@ -842,11 +865,19 @@ async def get_bot_info(instance: DBAdapterInstance, *, platform_view: bool = Tru
     except QbobError as e:
         return QbobBotInfo(configured=True, attached=True, appid=appid, message=e.message if platform_view else TENANT_SERVICE_MESSAGE)
 
-    expected = expected_endpoint(instance)
+    acceptable = acceptable_endpoints(instance)
     endpoints = bot.get("onebot_endpoints") if isinstance(bot.get("onebot_endpoints"), list) else []
-    endpoint_ok = endpoints == [expected]
+    endpoint_ok = len(endpoints) == 1 and endpoints[0] in acceptable
+    if not endpoint_ok:
+        # NA 重启后探测结果不在缓存里，按探测出的容器名写的端点会暂时对不上：先探测一次再下结论
+        await reverse_connect_hostname()
+        acceptable = acceptable_endpoints(instance)
+        endpoint_ok = len(endpoints) == 1 and endpoints[0] in acceptable
+    expected_urls = {endpoint["url"] for endpoint in acceptable}
     links: List[Dict[str, Any]] = snap.get("links") if isinstance(snap.get("links"), list) else []
-    onebot_connected = any(isinstance(link, dict) and link.get("url") == expected["url"] and link.get("connected") for link in links)
+    onebot_connected = any(
+        isinstance(link, dict) and link.get("url") in expected_urls and link.get("connected") for link in links
+    )
     self_id = int(bot.get("self_id") or snap.get("self_id") or 0)
     message = ""
     if str(bot.get("notes") or "") != managed_note(instance):
@@ -935,6 +966,130 @@ async def reload_bot(instance: DBAdapterInstance, *, platform_view: bool = True)
         raise _as_app_error(e, "重载 qbob bot", platform_view=False) from e
 
 
+_GROUP_OPENID_KEYS = ("openid", "group_openid", "peer_openid")
+
+
+def _group_openids(data: Any) -> List[str]:
+    """从 `GET /api/bots/{appid}/groups` 的返回里取各群的 openid
+
+    返回体可能是列表，也可能是 `{"groups": [...]}` 一类的包装；每项按 `_GROUP_OPENID_KEYS` 取第一个非空值。
+    """
+    items: Any = data
+    if isinstance(data, dict):
+        for key in ("groups", "items", "data"):
+            if isinstance(data.get(key), list):
+                items = data[key]
+                break
+        else:
+            items = []
+    if not isinstance(items, list):
+        return []
+    openids: List[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for key in _GROUP_OPENID_KEYS:
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                openids.append(value.strip())
+                break
+    return list(dict.fromkeys(openids))
+
+
+@dataclass
+class GroupRefreshSummary:
+    total: int = 0
+    refreshed: int = 0
+    compliant: int = 0
+    gone: int = 0
+    failed: int = 0
+    first_error: str = ""
+
+    def message(self) -> str:
+        if self.total == 0:
+            return "qbob 里这个 bot 还没有记录到任何群，没有可刷新的"
+        parts = [f"已让 qbob 重新读取 {self.refreshed}/{self.total} 个群的权限"]
+        if self.compliant:
+            parts.append(f"其中 {self.compliant} 个已满足主动发言与接收全部消息")
+        if self.gone:
+            parts.append(f"{self.gone} 个群机器人已不在")
+        if self.failed:
+            parts.append(f"{self.failed} 个失败（{self.first_error}）")
+        return "；".join(parts)
+
+
+def _api_error_reason(error: QbobApiError) -> str:
+    """qbob 非 2xx 时给平台方看的原因：带上状态码，免得只剩一句「Internal Server Error」"""
+    return f"qbob 返回 {error.status_code}：{error.message or '没有说明'}"
+
+
+async def refresh_group_state(instance: DBAdapterInstance) -> GroupRefreshSummary:
+    """让 qbob 重新读取这个 bot 各群的权限状态（主动发言 / 接收全部消息）
+
+    群主在 QQ 里改了这两个开关后，平台会推一条授权变更事件；qbob 不认这条事件时群状态缓存不变，
+    整个群仍被 qbob 自己的合规闸挡着。qbob 管理台的「刷新群状态」就是为此准备的，这里用服务账号
+    调同一套接口，不用知道 qbob 管理台的口令。
+
+    qbob 的刷新接口是**按群**的：先 `GET /api/bots/{appid}/groups` 拿到群列表，再对每个群
+    `POST /api/bots/{appid}/refresh_group_state`，请求体 `{"openid": 群 openid}`；
+    返回 `{"ok": true, "gone": bool, "state": {..., "compliant": bool}}`。
+    """
+    operation = "刷新 qbob 群状态"
+    # 先判部署有没有附带 qbob：否则未接入的实例会先报「尚未接入」，看不出真正的原因
+    client = get_client()
+    summary = GroupRefreshSummary()
+    try:
+        async with _lock_for(instance):
+            row = await _fresh(instance)
+            appid = await _require_owned_bot(row)
+            groups = await client.request("GET", f"/api/bots/{appid}/groups")
+            openids = _group_openids(groups)
+            if not openids and groups:
+                shape = sorted(groups) if isinstance(groups, dict) else type(groups).__name__
+                logger.warning(f"qbob 群列表里没认出任何群 openid（返回结构: {shape}），按没有群处理")
+            summary.total = len(openids)
+            for openid in openids:
+                try:
+                    data = await client.request(
+                        "POST",
+                        f"/api/bots/{appid}/refresh_group_state",
+                        json_body={"openid": openid},
+                        timeout=SLOW_REQUEST_TIMEOUT_SECONDS,
+                    )
+                except QbobApiError as e:
+                    if e.status_code in {404, 405}:
+                        # bot 已核实存在，刷新接口本身 404 / 405 只能是这个 qbob 版本没有它
+                        raise QbobOperationError(
+                            operation=operation,
+                            reason=f"当前 qbob 版本没有这个接口（{e.message}），请升级 qbob，或到 qbob 管理台里刷新",
+                        ) from e
+                    summary.failed += 1
+                    if not summary.first_error:
+                        summary.first_error = _api_error_reason(e)
+                    logger.warning(f"刷新 qbob 群状态失败: appid={appid} {_api_error_reason(e)}")
+                    continue
+                summary.refreshed += 1
+                if isinstance(data, dict):
+                    if data.get("gone"):
+                        summary.gone += 1
+                    state = data.get("state")
+                    if isinstance(state, dict) and state.get("compliant"):
+                        summary.compliant += 1
+    except QbobOperationError:
+        raise
+    except QbobApiError as e:
+        raise QbobOperationError(operation=operation, reason=_api_error_reason(e)) from e
+    except QbobError as e:
+        raise _as_app_error(e, operation) from e
+    if summary.total and summary.refreshed == 0:
+        raise QbobOperationError(operation=operation, reason=summary.first_error or "所有群都刷新失败")
+    logger.info(
+        f"实例 {instance.instance_key} 已让 qbob 刷新 bot {appid} 的群状态: 共 {summary.total} 个群，"
+        f"成功 {summary.refreshed}，满足条件 {summary.compliant}，已不在 {summary.gone}，失败 {summary.failed}"
+    )
+    return summary
+
+
 async def rewire(instance: DBAdapterInstance) -> QbobBotInfo:
     """把 bot 的反向 WS 端点写回 NA 期望的那一条（被人改过、或 NA 主机名 / 令牌变了之后）"""
     try:
@@ -944,7 +1099,7 @@ async def rewire(instance: DBAdapterInstance) -> QbobBotInfo:
             await get_client().request(
                 "PUT",
                 f"/api/bots/{appid}",
-                json_body={"onebot_endpoints": [expected_endpoint(row)]},
+                json_body={"onebot_endpoints": [expected_endpoint(row, await reverse_connect_hostname())]},
                 timeout=SLOW_REQUEST_TIMEOUT_SECONDS,
             )
             _sync_back(instance, row)

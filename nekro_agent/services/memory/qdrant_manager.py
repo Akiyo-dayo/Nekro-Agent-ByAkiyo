@@ -34,6 +34,10 @@ UPSERT_RETRY_DELAY = 0.5
 DELETE_CHUNK_SIZE = 256
 # backfill 一页从 Qdrant 取多少个点。PG 侧按同一批 ID 查行，单条 set_payload 写回。
 PAYLOAD_BACKFILL_BATCH_SIZE = 256
+# 一次批量近邻查询最多带多少个点：`query_batch_points` 的请求列表与「按点 ID 查」的
+# 一批 ID 都按这个数分片，一个频道几百段时不会拼出一个过大的请求体。
+NEIGHBOR_QUERY_CHUNK = 128
+
 
 class MemoryQdrantManager:
     """记忆系统 Qdrant 管理器
@@ -559,6 +563,144 @@ class MemoryQdrantManager:
             return None
         best = hits[0]
         return int(best.id), float(best.score)
+
+    async def _neighbors_by_vectors(
+        self,
+        client: Any,
+        paragraph_ids: list[int],
+        *,
+        k: int,
+    ) -> list[tuple[int, Any]]:
+        """退回按向量查：先取这批段落还在的点与它们自己的向量，再用向量查近邻
+
+        只有在「按点 ID 查」整批失败时才会走到这里（某个段落还没有向量点）。取不到点、
+        或者点没有向量，就跳过这一段：一条坏点不该让整组的近重复一起消失。
+        """
+        found = await client.retrieve(
+            collection_name=self.collection_name,
+            ids=list(paragraph_ids),
+            with_payload=False,
+            with_vectors=True,
+        )
+        usable = [(int(point.id), point.vector) for point in found if point.vector]
+        if not usable:
+            return []
+        responses: list[tuple[int, Any]] = []
+        for start in range(0, len(usable), NEIGHBOR_QUERY_CHUNK):
+            chunk = usable[start : start + NEIGHBOR_QUERY_CHUNK]
+            chunk_responses = await client.query_batch_points(
+                collection_name=self.collection_name,
+                requests=[
+                    qdrant_models.QueryRequest(
+                        query=vector,
+                        filter=qdrant_models.Filter(
+                            must=[qdrant_models.HasIdCondition(has_id=list(paragraph_ids))],
+                        ),
+                        limit=k + 1,
+                        with_payload=False,
+                        with_vector=False,
+                    )
+                    for _point_id, vector in chunk
+                ],
+            )
+            responses.extend(zip([point_id for point_id, _vector in chunk], chunk_responses, strict=False))
+        return responses
+
+    async def neighbors_within(
+        self,
+        paragraph_ids: list[int],
+        *,
+        k: int,
+        score_threshold: float,
+    ) -> dict[int, list[tuple[int, float]]]:
+        """在同一批段落里找每一段的近邻
+
+        用 Query API 按点 ID 查：把段落 ID 当查询点，让 Qdrant 用这个点自己的向量找近邻，
+        过滤条件限定在这批 ID 里，所以不会越出调用方给的范围，也不需要在这里拼任何
+        可见范围条件。
+
+        Args:
+            paragraph_ids: 参与比较的段落 ID（即 Qdrant point ID）
+            k: 每一段最多看几个近邻
+            score_threshold: 低于这个相似度不算近邻
+
+        Returns:
+            段落 ID → 它的近邻 `(段落 ID, 相似度)`，不含自己，按相似度降序。
+            这一批里没有近邻的段落不出现在结果里。
+
+        Raises:
+            RuntimeError: 向量库不可用或查询失败。调用方拿它当「这次查不了」，
+                不能当成「没有重复」——预览少几条看不出来，点了清理就真的漏了。
+        """
+        if len(paragraph_ids) < 2:
+            return {}
+        ids = sorted({int(value) for value in paragraph_ids})
+        id_set = set(ids)
+
+        try:
+            client = await get_qdrant_client()
+        except Exception as e:
+            raise RuntimeError(f"向量库客户端初始化失败: {e}") from e
+        if client is None:
+            raise RuntimeError("向量库不可用")
+
+        def _requests(queries: list[Any]) -> list[qdrant_models.QueryRequest]:
+            return [
+                qdrant_models.QueryRequest(
+                    query=query,
+                    filter=qdrant_models.Filter(
+                        must=[qdrant_models.HasIdCondition(has_id=ids)],
+                    ),
+                    # 多取一条：结果里可能包含查询点自己，跳过之后还要够 k 条。
+                    limit=k + 1,
+                    with_payload=False,
+                    with_vector=False,
+                )
+                for query in queries
+            ]
+
+        async def _search_by_ids() -> list[tuple[int, Any]]:
+            responses: list[tuple[int, Any]] = []
+            for start in range(0, len(ids), NEIGHBOR_QUERY_CHUNK):
+                chunk = ids[start : start + NEIGHBOR_QUERY_CHUNK]
+                chunk_responses = await client.query_batch_points(
+                    collection_name=self.collection_name,
+                    requests=_requests(list(chunk)),
+                )
+                responses.extend(zip(chunk, chunk_responses, strict=False))
+            return responses
+
+        try:
+            responses = await _search_by_ids()
+        except (ValueError, UnexpectedResponse):
+            # 有段落还没有向量点（沉淀后被清理、或嵌入一直失败）时按点 ID 查会整批报错：
+            # 本地模式抛 ValueError，服务端返回 404 抛 UnexpectedResponse。
+            try:
+                responses = await self._neighbors_by_vectors(client, ids, k=k)
+            except Exception as e:
+                raise RuntimeError(f"向量库查询失败: {e}") from e
+        except Exception as e:
+            raise RuntimeError(f"向量库查询失败: {e}") from e
+
+        best: dict[int, dict[int, float]] = {}
+        for source_id, response in responses:
+            neighbors = best.setdefault(source_id, {})
+            for point in response.points:
+                target_id = int(point.id)
+                if target_id == source_id or target_id not in id_set:
+                    # 过滤条件已经限定在这批 ID 里；这里再兜一层，孤儿点不算。
+                    continue
+                score = float(point.score)
+                if score < score_threshold:
+                    continue
+                if score > neighbors.get(target_id, float("-inf")):
+                    neighbors[target_id] = score
+
+        return {
+            source_id: sorted(neighbors.items(), key=lambda item: (-item[1], item[0]))[:k]
+            for source_id, neighbors in sorted(best.items())
+            if neighbors
+        }
 
     async def delete_paragraph(self, paragraph_id: int) -> bool:
         """删除段落向量

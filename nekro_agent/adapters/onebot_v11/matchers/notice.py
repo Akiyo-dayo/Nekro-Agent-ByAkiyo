@@ -391,4 +391,5 @@ async def _(_: Matcher, event: NoticeEvent, bot: Bot):
             ext_data={},
             send_timestamp=int(time.time()),
         )
-        await message_service.push_human_message(message=chat_message, user=user)
+        # 通知包装成的人类消息照常触发，但不算明示叫 Bot：禁言通知的「发送者」是操作人
+        await message_service.push_human_message(message=chat_message, user=user, from_notice=True)

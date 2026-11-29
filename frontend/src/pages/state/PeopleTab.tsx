@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Alert, Box, Chip, Stack, Typography, useTheme } from '@mui/material'
-import PersonOutlineIcon from '@mui/icons-material/PersonOutline'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router-dom'
-import IconActionButton from '../../components/common/IconActionButton'
 import SearchField from '../../components/common/SearchField'
 import ServerDataTable, { type ServerDataTableColumn } from '../../components/common/ServerDataTable'
 import { SimpleTooltip } from '../../components/common/ThemedTooltip'
-import PersonCardDrawer from '../../components/person/PersonCardDrawer'
+import PersonCardButton from '../../components/person/PersonCardButton'
 import { isNotFoundError } from '../../services/api/axios'
 import {
   stateTableApi,
@@ -33,16 +31,12 @@ export default function PeopleTab({ scope }: { scope: StateScope }) {
   const theme = useTheme()
   const { t } = useTranslation('state')
   const { t: tCommon } = useTranslation('common')
-  const { t: tPerson } = useTranslation('person')
   const scopeKey = `${scope.adapter_key}|${scope.instance_key}`
   const [searchParams, setSearchParams] = useSearchParams()
 
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
   const [detail, setDetail] = useState<StatePersonItem | null>(null)
-  const [cardAccount, setCardAccount] = useState<string | null>(null)
-  // 状态页本来就必须有实例；三样齐全才给人物卡入口
-  const canOpenCard = Boolean(scope.adapter_key && scope.instance_key)
 
   // 从好感页跳过来时带着 `?person=<id>`：挂载后直接打开那一份
   const personParam = searchParams.get('person')
@@ -123,23 +117,14 @@ export default function PeopleTab({ scope }: { scope: StateScope }) {
                 </span>
               </SimpleTooltip>
             </Box>
-            {canOpenCard && (
-              <SimpleTooltip title={tPerson('entry')}>
-                <span>
-                  <IconActionButton
-                    size="small"
-                    aria-label={tPerson('entry')}
-                    onClick={event => {
-                      // 整行点击会打开档案详情；这里只开人物卡
-                      event.stopPropagation()
-                      setCardAccount(row.platform_userid)
-                    }}
-                    onMouseDown={event => event.stopPropagation()}
-                  >
-                    <PersonOutlineIcon fontSize="small" />
-                  </IconActionButton>
-                </span>
-              </SimpleTooltip>
+            {row.platform_userid && (
+              <PersonCardButton
+                account={row.platform_userid}
+                scopeAdapterKey={scope.adapter_key}
+                scopeInstanceKey={scope.instance_key}
+                variant="icon"
+                stopPropagation
+              />
             )}
           </Stack>
         ),
@@ -186,7 +171,7 @@ export default function PeopleTab({ scope }: { scope: StateScope }) {
       },
     ],
     // 人设名来自另一份查询：它到了之后人设列必须重画，否则整列都停在编号上
-    [t, theme, presetLabel, canOpenCard, tPerson]
+    [t, theme, presetLabel, scope.adapter_key, scope.instance_key]
   )
 
   if (isNotFoundError(query.error)) {
@@ -244,15 +229,6 @@ export default function PeopleTab({ scope }: { scope: StateScope }) {
         />
       )}
 
-      {canOpenCard && (
-        <PersonCardDrawer
-          open={cardAccount !== null}
-          onClose={() => setCardAccount(null)}
-          adapterKey={scope.adapter_key}
-          instanceKey={scope.instance_key}
-          account={cardAccount ?? ''}
-        />
-      )}
-    </Box>
+      </Box>
   )
 }

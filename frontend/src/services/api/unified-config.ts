@@ -15,8 +15,8 @@ import type { ModelTestErrorCode } from './tenant'
  */
 export interface ModelGroupConfig extends SharedModelGroupConfig {
   PREFILL_MODE?: 'off' | 'assistant' | 'deepseek'
-  /** 聊天接口格式；后端默认 openai（OpenAI 兼容） */
-  API_FORMAT?: 'openai' | 'gemini'
+  /** 聊天接口格式；后端默认 openai（OpenAI 兼容），gemini / anthropic 走各自的原生接口 */
+  API_FORMAT?: 'openai' | 'gemini' | 'anthropic'
   /** 模型上下文窗口（token）；0 = 未填 */
   CONTEXT_LENGTH?: number
   /** 分词系数（相对 o200k_base）；0 = 按模型名自动取 */
@@ -67,20 +67,12 @@ export interface WorldbookBudgetBasis {
   fallback_context_length: number
 }
 
-export interface WorldbookBudgetNotice {
-  lines: string[]
-}
-
-export interface WorldbookBudgetNoticeAck {
-  ok: boolean
-}
-
 export interface FetchModelsRequest {
   base_url: string
   api_key: string
   proxy_url?: string
-  /** openai（默认）走 OpenAI 兼容 /models；gemini 走原生 models 列表 */
-  api_format?: 'openai' | 'gemini'
+  /** openai（默认）走 OpenAI 兼容 /models；gemini / anthropic 走各自的原生列表接口 */
+  api_format?: 'openai' | 'gemini' | 'anthropic'
 }
 
 /**
@@ -121,8 +113,8 @@ export interface ModelGroupInlineTestRequest {
   presence_penalty?: number | null
   frequency_penalty?: number | null
   extra_body?: string | null
-  /** openai（默认）走 OpenAI 兼容格式；gemini 走原生 REST */
-  api_format?: 'openai' | 'gemini'
+  /** openai（默认）走 OpenAI 兼容格式；gemini / anthropic 走各自的原生接口 */
+  api_format?: 'openai' | 'gemini' | 'anthropic'
 }
 
 export const unifiedConfigApi = {
@@ -153,20 +145,6 @@ export const unifiedConfigApi = {
   getWorldbookBudgetBasis: async (configKey: string): Promise<WorldbookBudgetBasis> => {
     const response = await axios.get<WorldbookBudgetBasis>(
       `/config/worldbook-budget/${encodeURIComponent(configKey)}`
-    )
-    return response.data
-  },
-
-  /** 世界书预算迁移的一次性提示；租户身份恒为空数组 */
-  getWorldbookBudgetNotice: async (): Promise<WorldbookBudgetNotice> => {
-    const response = await axios.get<WorldbookBudgetNotice>('/config/worldbook-budget-notice')
-    return response.data
-  },
-
-  /** 平台方点「知道了」：之后再取提示就是空的 */
-  ackWorldbookBudgetNotice: async (): Promise<WorldbookBudgetNoticeAck> => {
-    const response = await axios.post<WorldbookBudgetNoticeAck>(
-      '/config/worldbook-budget-notice/ack'
     )
     return response.data
   },

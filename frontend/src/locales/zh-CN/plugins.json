@@ -189,7 +189,9 @@
     "hintDesktop": "请从左侧选择一个插件查看详情"
   },
   "config": {
-    "noConfig": "此插件没有可配置项"
+    "noConfig": "此插件没有可配置项",
+    "stateHint": "这些设置也在「角色状态」页右上角的「设置」里，和角色状态的核心设置放在一起。",
+    "stateHintAction": "去角色状态设置"
   },
   "editor": {
     "newPlugin": "新建插件",

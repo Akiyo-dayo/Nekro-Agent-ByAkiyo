@@ -45,6 +45,10 @@ function statusTone(status: MemoryDetailStatus): StatusTone {
 
 export function MemoryStatusChip({ status }: { status: string }) {
   const { t } = useTranslation('memory')
+  // 实体与关系只有「正常 / 失活」两态：失活不分隔离、删除还是清理
+  if (status === 'inactive') {
+    return <StatusChip tone="inactive" label={t('status.inactive')} />
+  }
   const normalized = normalizeStatus(status)
 
   return <StatusChip tone={statusTone(normalized)} label={t(`status.${normalized}`)} />

@@ -157,7 +157,6 @@ async def _user_message(channel: DBChatChannel, nickname: str) -> None:
 def _config(**overrides: Any) -> Any:
     values = {
         "TAVERN_COMPAT_ENABLED": True,
-        "PERSONA_GREETING_ENABLED": True,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -265,16 +264,6 @@ class TestDecisionTable:
         channel = await _channel(data={GREETED_KEY: 77}, preset_id=preset.id)
 
         decision = await decide(channel, preset.id, card, _config())
-
-        assert decision == GreetingDecision(send=False, text=None, record=True)
-
-    async def test_greeting_switch_is_deprecated_and_records(self, db: None) -> None:
-        preset = await _preset()
-        card = await _card(preset)
-        channel = await _channel(preset_id=preset.id)
-
-        # 开关已废弃：置 False 也照记，不再影响是否发送（发送本来就不会发生）
-        decision = await decide(channel, preset.id, card, _config(PERSONA_GREETING_ENABLED=False))
 
         assert decision == GreetingDecision(send=False, text=None, record=True)
 
@@ -487,7 +476,7 @@ class TestMaybeGreet:
             channel=channel,
             preset=preset,
             card=card,
-            config=_config(PERSONA_GREETING_ENABLED=True),
+            config=_config(),
             ctx=SimpleNamespace(adapter=object()),
             tavern=_tavern(card),
             one_time_code=CODE,
@@ -553,30 +542,6 @@ class TestMaybeGreet:
         await channel.refresh_from_db()
         assert channel._load_data()[GREETED_KEY] == second_preset.id  # noqa: SLF001
 
-    async def test_greeting_switch_is_deprecated_and_still_writes_record(
-        self,
-        db: None,
-        send_recorder: _SendRecorder,
-    ) -> None:
-        preset = await _preset()
-        card = await _card(preset)
-        channel = await _channel(preset_id=preset.id)
-
-        sent = await maybe_greet(
-            channel=channel,
-            preset=preset,
-            card=card,
-            config=_config(PERSONA_GREETING_ENABLED=False),
-            ctx=SimpleNamespace(adapter=object()),
-            tavern=_tavern(card),
-            one_time_code=CODE,
-        )
-
-        assert sent is False
-        assert send_recorder.calls == []
-        await channel.refresh_from_db()
-        assert channel._load_data()[GREETED_KEY] == preset.id  # noqa: SLF001
-
     async def test_preview_never_sends(self, db: None) -> None:
         preset = await _preset()
         card = await _card(preset)
@@ -586,7 +551,7 @@ class TestMaybeGreet:
             channel=channel,
             preset=preset,
             card=card,
-            config=_config(PERSONA_GREETING_ENABLED=True),
+            config=_config(),
             tavern=_tavern(card),
         )
 
@@ -671,7 +636,6 @@ class _FakeConfig:
     PROMPT_ADVANCED_SLOTS_ENABLED = True
     USE_MODEL_GROUP = "default"
     TAVERN_COMPAT_ENABLED = True
-    PERSONA_GREETING_ENABLED = True
     MODEL_GROUPS = {
         "default": SimpleNamespace(
             CHAT_MODEL="base-model",
@@ -878,4 +842,3 @@ class TestRoundPrompt:
 class TestConfigDefault:
     def test_tavern_gate_defaults(self) -> None:
         assert config.TAVERN_COMPAT_ENABLED is True
-        assert config.PERSONA_GREETING_ENABLED is False

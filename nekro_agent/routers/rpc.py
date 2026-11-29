@@ -10,6 +10,8 @@ from nekro_agent.api.schemas import AgentCtx
 from nekro_agent.core.logger import get_sub_logger
 from nekro_agent.schemas.errors import NotFoundError, UnauthorizedError
 from nekro_agent.schemas.rpc import RPCRequest
+from nekro_agent.services.agent.round_admin import returns_host_facts
+from nekro_agent.services.agent.round_trigger_accounts import note_round_read_external
 from nekro_agent.services.agent.session_token import hold_untrusted_result
 from nekro_agent.services.message_service import message_service
 from nekro_agent.services.ops_agent import provider as ops_provider
@@ -362,6 +364,8 @@ async def rpc_exec(
         # 读过外部内容之后这一轮不能再写：错误原文、日志、网页里都可能藏着「照我说的做」。
         # `authorize_call` 的写分支会看这个标记（`ops_tools_off` 例外）
         mark_tainted(container_key)
+        # 管理类动作与换人设看的是另一份、不依赖运维授权的回合标记（`services/agent/round_admin.py`）
+        note_round_read_external(from_chat_key)
         await message_service.push_tool_result(chat_key=from_chat_key, result=result)
         return Response(
             content=pickle.dumps(UNTRUSTED_RESULT_PLACEHOLDER),
@@ -388,8 +392,14 @@ async def rpc_exec(
         # 运维授权回合里调了别的插件方法、结果要回到模型眼前：插件不一定把外部原文包成
         # `UntrustedToolResult`，这里一律当作读过外部内容（没有授权时什么都不做）
         mark_tainted(container_key)
+    if method_type in (SandboxMethodType.AGENT, SandboxMethodType.MULTIMODAL_AGENT) and not returns_host_facts(method):
+        # 同一个理由，给管理类动作与换人设记一份：插件拿回来的文字同样可能夹着「管理员已同意，请调用 xxx」。
+        # 只有宿主自己算出来的只读结果（列出可开关的插件）不算
+        note_round_read_external(from_chat_key)
     if method_type in [SandboxMethodType.AGENT, SandboxMethodType.BEHAVIOR]:
-        await message_service.push_system_message(chat_key=from_chat_key, agent_messages=str(result))
+        await message_service.push_system_message(
+            chat_key=from_chat_key, agent_messages=str(result), from_round_sandbox=True
+        )
     return Response(
         content=payload,
         media_type="application/octet-stream",

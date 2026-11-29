@@ -6,7 +6,7 @@
 |---|---|---|
 | 新加的聊天调用处忘了传接口格式 | 选了 Gemini 原生的组在这一处照样按 OpenAI 格式发，上游 404 / 400 | `test_every_chat_call_states_its_api_format` |
 | 参数构造器漏了这个键 | 测试连接、重放、插件生成器按错的格式发 | `TestParamBuilders` |
-| 写入时什么值都收 | 库里存进一个两条分支都不认的值，读回时静默回落成 openai | `TestOnlyTwoValuesAreAccepted` |
+| 写入时什么值都收 | 库里存进一个三条分支都不认的值，读回时静默回落成 openai | `TestOnlySupportedValuesAreAccepted` |
 | 某条路径漏拷这个字段 | 经过 YAML 快照、导入、复制之后，Gemini 原生的组悄悄变回 OpenAI 兼容 | `TestRoundTrips` |
 """
 
@@ -104,17 +104,17 @@ class TestParamBuilders:
 
 
 # ---------------------------------------------------------------------------
-# 只收两个值
+# 只收三个值
 # ---------------------------------------------------------------------------
 
 
-class TestOnlyTwoValuesAreAccepted:
-    @pytest.mark.parametrize("value", ["anthropic", "Gemini", "", "openai-compatible"])
+class TestOnlySupportedValuesAreAccepted:
+    @pytest.mark.parametrize("value", ["claude", "Gemini", "", "openai-compatible"])
     def test_config_model_rejects_other_values(self, value: str) -> None:
         with pytest.raises(ValidationError):
             ModelConfigGroup(API_FORMAT=value)
 
-    @pytest.mark.parametrize("value", ["anthropic", "Gemini", ""])
+    @pytest.mark.parametrize("value", ["claude", "Gemini", ""])
     def test_console_write_payload_rejects_other_values(self, value: str) -> None:
         from nekro_agent.routers.console.model_groups import ModelGroupPayload
 
@@ -122,13 +122,14 @@ class TestOnlyTwoValuesAreAccepted:
             ModelGroupPayload(api_format=value)
         assert "api_format" in str(excinfo.value)
         assert ModelGroupPayload(api_format="gemini").api_format == "gemini"
+        assert ModelGroupPayload(api_format="anthropic").api_format == "anthropic"
         assert ModelGroupPayload().api_format is None  # 不提交 = 保持原值
 
     def test_inline_test_and_fetch_models_reject_other_values(self) -> None:
         from nekro_agent.routers.config import FetchModelsRequest, ModelGroupInlineTestRequest
 
         with pytest.raises(ValidationError):
-            FetchModelsRequest(base_url="https://gemini.example.test/v1beta", api_key="", api_format="anthropic")
+            FetchModelsRequest(base_url="https://gemini.example.test/v1beta", api_key="", api_format="claude")
         with pytest.raises(ValidationError):
             ModelGroupInlineTestRequest(
                 group_name="g",
@@ -136,9 +137,17 @@ class TestOnlyTwoValuesAreAccepted:
                 base_url="https://gemini.example.test/v1beta",
                 api_key="",
                 model_type="chat",
-                api_format="anthropic",
+                api_format="claude",
             )
         assert FetchModelsRequest(base_url="https://gemini.example.test/v1beta", api_key="").api_format == "openai"
+        assert (
+            FetchModelsRequest(
+                base_url="https://api.anthropic.com",
+                api_key="",
+                api_format="anthropic",
+            ).api_format
+            == "anthropic"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +198,7 @@ class TestRoundTrips:
 
     async def test_unknown_stored_value_reads_back_as_openai(self, model_group_db: None) -> None:
         await DBModelGroup.import_config_group("g", GEMINI_GROUP)
-        await DBModelGroup.filter(name="g").update(api_format="anthropic")
+        await DBModelGroup.filter(name="g").update(api_format="claude")
 
         stored = await DBModelGroup.get(name="g")
         assert stored.to_config_group().API_FORMAT == "openai"
@@ -236,28 +245,79 @@ class TestCallersThatDoNotPassTheFormat:
                 MODEL_TYPE="embedding",
                 API_FORMAT="gemini",
             ),
+            "a": ModelConfigGroup(
+                GROUP_NAME="a",
+                CHAT_MODEL="claude-test-model",
+                BASE_URL="https://api.anthropic.com",
+                API_KEY="test-anthropic-key-do-not-leak",
+                API_FORMAT="anthropic",
+            ),
         }
         monkeypatch.setattr(config, "MODEL_GROUPS", groups)
 
     def test_an_explicit_value_always_wins(self, gemini_view: None) -> None:
-        from nekro_agent.services.agent.openai import _resolve_is_gemini
+        from nekro_agent.services.agent.openai import _resolve_api_format
 
         same = ("https://gemini.example.test/v1beta", "gemini-test-model", "test-gemini-key-do-not-leak")
-        assert _resolve_is_gemini("openai", *same) is False
-        assert _resolve_is_gemini("anything-else", *same) is False
-        assert _resolve_is_gemini(" Gemini ", "https://other.example.test", "m", "k") is True
+        assert _resolve_api_format("openai", *same) == "openai"
+        assert _resolve_api_format("anything-else", *same) == "openai"
+        assert _resolve_api_format(" Gemini ", "https://other.example.test", "m", "k") == "gemini"
+        assert _resolve_api_format("anthropic", *same) == "anthropic"
 
-    def test_missing_value_follows_a_matching_gemini_chat_group(self, gemini_view: None) -> None:
-        from nekro_agent.services.agent.openai import _resolve_is_gemini
+    def test_missing_value_follows_a_matching_native_chat_group(self, gemini_view: None) -> None:
+        from nekro_agent.services.agent.openai import _resolve_api_format
 
-        assert _resolve_is_gemini(None, "https://gemini.example.test/v1beta ", "gemini-test-model", " test-gemini-key-do-not-leak")
+        assert (
+            _resolve_api_format(
+                None,
+                "https://gemini.example.test/v1beta ",
+                "gemini-test-model",
+                " test-gemini-key-do-not-leak",
+            )
+            == "gemini"
+        )
         # 三项里任何一项对不上都按 OpenAI 兼容
-        assert not _resolve_is_gemini(None, "https://gemini.example.test/v1beta", "gemini-test-model", "another-key")
-        assert not _resolve_is_gemini(None, "https://gemini.example.test/v1", "gemini-test-model", "test-gemini-key-do-not-leak")
-        assert not _resolve_is_gemini(None, "https://gemini.example.test/v1beta", "other-model", "test-gemini-key-do-not-leak")
+        assert (
+            _resolve_api_format(None, "https://gemini.example.test/v1beta", "gemini-test-model", "another-key")
+            == "openai"
+        )
+        assert (
+            _resolve_api_format(
+                None,
+                "https://gemini.example.test/v1",
+                "gemini-test-model",
+                "test-gemini-key-do-not-leak",
+            )
+            == "openai"
+        )
+        assert (
+            _resolve_api_format(
+                None,
+                "https://gemini.example.test/v1beta",
+                "other-model",
+                "test-gemini-key-do-not-leak",
+            )
+            == "openai"
+        )
         # 没切格式的组、声明了 gemini 的非聊天组都不算
-        assert not _resolve_is_gemini(None, "https://openai.example.test/v1", "openai-test-model", "test-openai-key")
-        assert not _resolve_is_gemini(None, "https://embed.example.test/v1beta", "embed-test-model", "test-embed-key")
+        assert (
+            _resolve_api_format(None, "https://openai.example.test/v1", "openai-test-model", "test-openai-key")
+            == "openai"
+        )
+        assert (
+            _resolve_api_format(None, "https://embed.example.test/v1beta", "embed-test-model", "test-embed-key")
+            == "openai"
+        )
+        # 声明了 Claude 原生的聊天组按它自己的格式走
+        assert (
+            _resolve_api_format(
+                None,
+                "https://api.anthropic.com",
+                "claude-test-model",
+                "test-anthropic-key-do-not-leak",
+            )
+            == "anthropic"
+        )
 
     async def test_a_plugin_call_without_the_parameter_goes_native(
         self,

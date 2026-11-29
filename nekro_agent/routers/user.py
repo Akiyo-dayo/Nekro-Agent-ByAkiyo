@@ -1,7 +1,9 @@
+import math
+from collections import OrderedDict, deque
 from datetime import datetime, timedelta
-from typing import ClassVar, Literal, cast
+from typing import Any, ClassVar, Deque, Dict, Literal, Optional, Tuple, cast
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from nekro_agent.core.logger import get_sub_logger
@@ -41,11 +43,95 @@ from nekro_agent.services.user.util import (
 logger = get_sub_logger("auth")
 router = APIRouter(prefix="/user", tags=["User"])
 
-# 登录尝试记录：{username: {attempts: int, last_attempt: datetime}}
-login_attempts = {}
-# 最大尝试次数和锁定时间
+# ---- 登录失败的两层限制（只存在进程内存里，重启即清零；NA 只支持单进程部署）----
+#
+# 第一层：按 (来源 IP, 用户名) 计数。同一个 IP 上同一个用户名连错 `MAX_LOGIN_ATTEMPTS` 次，
+# 这一对锁 `LOCKOUT_DURATION`（失败间隔超过锁定时长的旧计数作废）。只按用户名计数时，
+# 任何人故意输错 5 次就能把 admin 锁在门外；按对计数后攻击者只能锁住自己那个 IP 上的
+# 这个用户名，所有者从别的 IP 照常登录。
+#
+# 第二层：按来源 IP 的总限速，不分用户名。第一层挡不住「一个 IP 换着用户名猜」（撞库 /
+# 口令喷洒：每个用户名只试 4 次，永远碰不到单对的锁定），所以同一 IP 在
+# `IP_FAILURE_WINDOW` 内累计失败 `IP_MAX_FAILURES` 次，就暂停接受这个 IP 的所有登录，
+# 直到窗口里最早那次失败滑出去。取值理由：
+# - 20 次是单对上限 5 次的 4 倍：一个人打错自己的口令会先撞上单对锁定，不会因为这一层
+#   连累同一出口（公司 / 学校 NAT）的其他人；几个人共用出口、各自偶尔打错，10 分钟凑不满 20 次。
+# - 10 分钟 20 次即每个 IP 平均每分钟 2 次猜测、一天最多约 2880 次，相对可在线枚举的空间
+#   可以忽略；而误伤时最多等 10 分钟，比单对锁定的 30 分钟短，代价可接受。
+#
+# 来源 IP 取 `request.client.host`（见 `client_ip_of`）。
+#
+# 两张表都有条目上限，超出时淘汰最久没更新的条目，另外每 `ATTEMPT_SWEEP_INTERVAL`
+# 整表清一次过期条目：大量随机 IP / 用户名打过来时内存不会无限增长。被淘汰的只可能是
+# 「最久没有新失败」的记录；要把一条还在锁定期的记录挤出去，得在锁定期内从足够多的 IP
+# 制造上万条新记录，而有这么多 IP 的攻击者本来就不受单 IP 限制约束。
 MAX_LOGIN_ATTEMPTS = 5
 LOCKOUT_DURATION = timedelta(minutes=30)
+IP_MAX_FAILURES = 20
+IP_FAILURE_WINDOW = timedelta(minutes=10)
+MAX_TRACKED_LOGIN_PAIRS = 10_000
+MAX_TRACKED_LOGIN_IPS = 10_000
+ATTEMPT_SWEEP_INTERVAL = timedelta(minutes=1)
+
+# {(ip, username): {"attempts": int, "last_attempt": datetime}}，按最近一次更新排序（最旧在前）
+login_attempts: "OrderedDict[Tuple[str, str], Dict[str, Any]]" = OrderedDict()
+# {ip: deque[失败时刻]}，只保留窗口内、最多 IP_MAX_FAILURES 个；同样按最近一次更新排序
+ip_login_failures: "OrderedDict[str, Deque[datetime]]" = OrderedDict()
+_last_attempt_sweep: datetime = datetime.min
+
+
+class LoginLockedError(TooManyAttemptsError):
+    """同一来源 IP 上同一用户名连续失败过多
+
+    对不存在的用户名同样计数、同样锁定、同样这句话，所以从提示里看不出用户名存不存在。
+    """
+
+    i18n_message: ClassVar[I18nDict] = i18n_text(
+        zh_CN="登录失败次数过多，该账号在当前网络下已被临时锁定，请 {minutes} 分钟后再试",
+        en_US=(
+            "Too many failed sign-in attempts; this account is temporarily locked "
+            "from your network. Try again in {minutes} minute(s)"
+        ),
+    )
+
+    def __init__(self, minutes: int, **kwargs: Any):
+        super().__init__(minutes=minutes, **kwargs)
+
+
+class LoginIpThrottledError(TooManyAttemptsError):
+    """同一来源 IP 在时间窗内的失败总数过多（不分用户名）"""
+
+    i18n_message: ClassVar[I18nDict] = i18n_text(
+        zh_CN="当前网络的登录失败次数过多，已暂停接受登录，请 {minutes} 分钟后再试",
+        en_US=(
+            "Too many failed sign-in attempts from your network; sign-in is paused. "
+            "Try again in {minutes} minute(s)"
+        ),
+    )
+
+    def __init__(self, minutes: int, **kwargs: Any):
+        super().__init__(minutes=minutes, **kwargs)
+
+
+def client_ip_of(request: Request) -> str:
+    """登录限速用的来源 IP
+
+    直接取 `request.client.host`，**不自己读 `X-Forwarded-For`**：谁都能在请求里写这个头，
+    应用层自己信它，攻击者每次换一个假 IP 就绕开了全部限制。
+
+    反向代理部署由 ASGI 服务器负责：uvicorn 默认开着代理头中间件，只在 TCP 对端属于
+    `FORWARDED_ALLOW_IPS`（默认只有 127.0.0.1）时才用 `X-Forwarded-For` 改写
+    `request.client`。所以同机反代（nginx 等连 127.0.0.1）开箱就能拿到真实客户端 IP；
+    反代在别的机器或容器里时，要把**反代的地址**加进 `FORWARDED_ALLOW_IPS`，
+    否则这里看到的全是反代自己的地址——所有人共用一个 IP，单对锁定退化成只按用户名，
+    IP 总限速会把所有人一起拦住。
+    """
+    return request.client.host if request.client else "unknown"
+
+
+def _retry_minutes(until: datetime, now: datetime) -> int:
+    return max(1, math.ceil((until - now).total_seconds() / 60))
+
 
 # 平台方 admin 的登录口令**不在数据库里**：`util.user_login()` 对这个用户名比对的是
 # `OsEnv.ADMIN_PASSWORD`，DBUser 行上的哈希只是建号那一刻的快照，此后从不参与登录判定。
@@ -122,15 +208,99 @@ class UserInfoResponse(BaseModel):
     perm_role: str
 
 
-# 清理过期的登录尝试记录
-def clean_expired_attempts():
-    now = datetime.now()
-    expired_users = []
-    for username, data in login_attempts.items():
-        if data["last_attempt"] + LOCKOUT_DURATION < now:
-            expired_users.append(username)
-    for username in expired_users:
-        login_attempts.pop(username)
+def _prune_ip_failures(failures: Deque[datetime], now: datetime) -> None:
+    while failures and failures[0] + IP_FAILURE_WINDOW <= now:
+        failures.popleft()
+    while len(failures) > IP_MAX_FAILURES:
+        failures.popleft()
+
+
+def clean_expired_attempts(now: Optional[datetime] = None) -> None:
+    """整表清掉两张表里已经过期的记录"""
+    global _last_attempt_sweep
+    now = now or datetime.now()
+    _last_attempt_sweep = now
+    for key in [k for k, v in login_attempts.items() if v["last_attempt"] + LOCKOUT_DURATION < now]:
+        login_attempts.pop(key)
+    for ip in list(ip_login_failures):
+        failures = ip_login_failures[ip]
+        _prune_ip_failures(failures, now)
+        if not failures:
+            ip_login_failures.pop(ip)
+
+
+def _enforce_table_caps() -> None:
+    while len(login_attempts) > MAX_TRACKED_LOGIN_PAIRS:
+        login_attempts.popitem(last=False)
+    while len(ip_login_failures) > MAX_TRACKED_LOGIN_IPS:
+        ip_login_failures.popitem(last=False)
+
+
+def _check_login_allowed(ip: str, username: str, now: datetime) -> None:
+    """被限制时抛 429；放行时什么都不改"""
+    failures = ip_login_failures.get(ip)
+    if failures is not None:
+        _prune_ip_failures(failures, now)
+        if len(failures) >= IP_MAX_FAILURES:
+            until = failures[0] + IP_FAILURE_WINDOW
+            logger.warning(f"来源 {ip} 登录失败过多，暂停接受该来源的登录到 {until}")
+            raise LoginIpThrottledError(minutes=_retry_minutes(until, now))
+
+    record = login_attempts.get((ip, username))
+    if record is not None and record["attempts"] >= MAX_LOGIN_ATTEMPTS:
+        until = record["last_attempt"] + LOCKOUT_DURATION
+        if now < until:
+            logger.warning(f"用户 {username} 在来源 {ip} 上登录失败过多，锁定到 {until}")
+            raise LoginLockedError(minutes=_retry_minutes(until, now))
+        login_attempts.pop((ip, username))
+
+
+def _charge_attempt(ip: str, username: str, now: datetime) -> int:
+    """在比对口令**之前**先记一次失败，返回这一对当前的失败次数
+
+    先记后比：比对口令要 await（查库），如果等结果出来再记，同时发出的一批请求会全部在
+    计数增加前通过检查，限制形同虚设。成功或非口令原因的异常再由 `_refund_attempt` 退回。
+    """
+    key = (ip, username)
+    record = login_attempts.get(key)
+    if record is None or record["last_attempt"] + LOCKOUT_DURATION < now:
+        record = {"attempts": 0, "last_attempt": now}
+        login_attempts[key] = record
+    record["attempts"] += 1
+    record["last_attempt"] = now
+    login_attempts.move_to_end(key)
+
+    failures = ip_login_failures.get(ip)
+    if failures is None:
+        failures = deque()
+        ip_login_failures[ip] = failures
+    failures.append(now)
+    _prune_ip_failures(failures, now)
+    ip_login_failures.move_to_end(ip)
+
+    _enforce_table_caps()
+    return record["attempts"]
+
+
+def _refund_attempt(ip: str, username: str, charged_at: datetime, *, succeeded: bool) -> None:
+    key = (ip, username)
+    if succeeded:
+        # 成功只清这一对；同一 IP 上别的用户名的失败照样算在 IP 总数里
+        login_attempts.pop(key, None)
+    else:
+        record = login_attempts.get(key)
+        if record is not None:
+            record["attempts"] -= 1
+            if record["attempts"] <= 0:
+                login_attempts.pop(key)
+    failures = ip_login_failures.get(ip)
+    if failures is not None:
+        try:
+            failures.remove(charged_at)
+        except ValueError:
+            pass
+        if not failures:
+            ip_login_failures.pop(ip)
 
 
 @router.post("/register", summary="用户注册", response_model=ActionResponse)
@@ -142,38 +312,37 @@ async def register(req_data: UserCreate) -> ActionResponse:
 
 
 @router.post("/login", summary="用户登录", response_model=UserToken)
-async def login(req_data: UserLogin) -> UserToken:
-    # 清理过期的尝试记录
-    clean_expired_attempts()
+async def login(req_data: UserLogin, request: Request) -> UserToken:
+    return await guarded_login(req_data, client_ip_of(request))
 
-    # 检查当前用户是否已经尝试过多次
-    if req_data.username in login_attempts:
-        user_attempts = login_attempts[req_data.username]
-        if user_attempts["attempts"] >= MAX_LOGIN_ATTEMPTS:
-            now = datetime.now()
-            lock_expires = user_attempts["last_attempt"] + LOCKOUT_DURATION
-            if now < lock_expires:
-                logger.warning(f"用户 {req_data.username} 尝试登录次数过多，账户被锁定到 {lock_expires}")
-                raise TooManyAttemptsError
-            # 锁定已过期，重置计数
-            login_attempts.pop(req_data.username)
+
+async def guarded_login(req_data: UserLogin, client_ip: str) -> UserToken:
+    """带失败计数与限速的登录：所有用口令换令牌的入口都必须走这里
+
+    `services.user.util.user_login()` 本身不计数、不锁定。曾经只有 `/api/user/login`
+    包了这一层，而 `/api/token`（OpenAPI OAuth2 表单登录）直接调 `user_login()`，
+    同一组用户名口令换个入口就能无限试、也不留计数。现在两个入口共用这一个函数，
+    也就共用同一份计数：(来源 IP, 用户名) 的锁定与来源 IP 的总限速，规则见模块顶部。
+    """
+    now = datetime.now()
+    if now - _last_attempt_sweep >= ATTEMPT_SWEEP_INTERVAL:
+        clean_expired_attempts(now)
+
+    username = req_data.username
+    _check_login_allowed(client_ip, username, now)
+    attempts = _charge_attempt(client_ip, username, now)
 
     try:
         login_token = await user_login(req_data)
-        if req_data.username in login_attempts:
-            login_attempts.pop(req_data.username)
-        return login_token
     except AppError:
-        now = datetime.now()
-        if req_data.username not in login_attempts:
-            login_attempts[req_data.username] = {"attempts": 1, "last_attempt": now}
-        else:
-            login_attempts[req_data.username]["attempts"] += 1
-            login_attempts[req_data.username]["last_attempt"] = now
-        logger.warning(
-            f"用户 {req_data.username} 登录失败，当前尝试次数: {login_attempts[req_data.username]['attempts']}"
-        )
+        logger.warning(f"用户 {username} 从来源 {client_ip} 登录失败，当前尝试次数: {attempts}")
         raise
+    except BaseException:
+        # 查库失败、请求被取消之类：不是口令错，不该算进失败次数
+        _refund_attempt(client_ip, username, now, succeeded=False)
+        raise
+    _refund_attempt(client_ip, username, now, succeeded=True)
+    return login_token
 
 
 @router.put("/password", summary="修改自己的登录口令", response_model=ActionResponse)

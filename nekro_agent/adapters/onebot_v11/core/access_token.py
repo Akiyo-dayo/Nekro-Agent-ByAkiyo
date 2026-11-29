@@ -752,6 +752,72 @@ async def revalidate_live_connections() -> int:
     return disconnected
 
 
+RECONNECT_CUT_REASON = "Account binding changed; reconnect to pick up the new instance"
+"""「账号刚绑到某个实例、请重连」时关闭帧里的原因：只写 ASCII，绝不带令牌"""
+
+RECONNECT_CUT_DELAY_SECONDS = 1.0
+"""断开前等这么久：让触发这次绑定的那条请求 / 事件先处理完（入站链路上的绑定就发生在某条事件的处理中途）"""
+
+
+def request_reconnect_for_binding(
+    account: str,
+    instance_key: str,
+    expected_token: str,
+    *,
+    delay: float = RECONNECT_CUT_DELAY_SECONDS,
+) -> int:
+    """账号刚绑到 `instance_key`（扫码回写 / 认领 / 并入）：断开它握手时**不是**凭这个实例连上来的在线连接
+
+    ## 为什么要断
+
+    超级用户的来源判定看的是**握手记录**（`services/user/super_users.py:judge_onebot_source`）：
+    握手时账号还没绑到这个实例（待认领、没绑定、部署级令牌为空时不校验）的连接，绑定之后照样判不可信，
+    于是认领完 `/na-on` 回「仅限高级用户」，要等协议端哪天自己重连才好——而界面上什么都不说。
+    令牌不同的旧连接本来就会被复核断掉（`revalidate_live_connections`），这里补的是**令牌相同、
+    握手却不是凭这个实例**的那一格：断开，协议端按自己的重连间隔（NapCat 默认 3 秒）连回来，
+    新握手直接解析到这个实例。
+
+    判据是 `handshake_speaks_for_instance`（与超级用户判定同一份）：已经凭这个实例握手的连接不动，
+    内置 NapCat 首次扫码时凭待绑实例自己那枚令牌连上来的那条正是这一格，不会被白白断一次。
+    `expected_token` 为空（不校验令牌）时超级用户本来就判不可信，重连也改变不了，什么都不做。
+
+    同步函数：只按当前登记表挑出要断的连接，`delay` 秒后再断。返回挑中的条数。
+    """
+    if not account or not instance_key or not expected_token:
+        return 0
+    from nekro_agent.services.user.super_users import handshake_speaks_for_instance
+
+    expected_fingerprint = token_fingerprint(expected_token)
+    stale = [
+        connection
+        for connection in list(_live_connections)
+        if not connection.closed
+        and connection.record.self_id == account
+        and not handshake_speaks_for_instance(connection.record, instance_key, expected_fingerprint)
+    ]
+    if not stale:
+        return 0
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return 0
+
+    def _cut() -> None:
+        for connection in stale:
+            if connection.cut(RECONNECT_CUT_REASON):
+                logger.info(
+                    f"账号 {account} 已绑定到实例 {instance_key}，断开它握手时不是凭这个实例连上来的连接，"
+                    f"让协议端重连（握手时实例={connection.record.instance_key or '(未绑定)'}）",
+                )
+
+    if delay > 0:
+        # 事件循环自己持有定时句柄，不会像裸任务那样被回收
+        loop.call_later(delay, _cut)
+    else:
+        _cut()
+    return len(stale)
+
+
 async def _run_revalidation() -> None:
     """后台复核任务的入口：先把「排了还没开始」的标记清掉，异常只记 error"""
     global _revalidation_scheduled

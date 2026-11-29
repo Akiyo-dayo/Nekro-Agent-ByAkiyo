@@ -557,13 +557,13 @@ class TestZeroMeansUnlimited:
         assert reloaded == []
 
     @pytest.mark.parametrize("value", ["0", "2", "65536"])
-    async def test_a_migrated_one_token_cap_cannot_be_raised(
+    async def test_a_one_token_cap_cannot_be_raised(
         self,
         layer: OverridableConfig,
         monkeypatch: pytest.MonkeyPatch,
         value: str,
     ) -> None:
-        """旧字数上限 0（不注入）迁移成上一层的上限 1：租户在下层写 0（不另设上限）或更大的数都被拒"""
+        """上一层的上限是 1（实际上什么都放不进）：租户在下层写 0（不另设上限）或更大的数都被拒"""
         ConfigHarness(monkeypatch, layer, worldbook_inherited(cap_tokens=1))
 
         with pytest.raises(PermissionDeniedError):
@@ -677,9 +677,6 @@ class TestDeclaredDefaults:
         assert fields["WORLDBOOK_AUTO_QUARANTINE_BLOCKED_ROUNDS"].default == 3
         assert fields["WORLDBOOK_LOOKUP_MAX_TOKENS"].default == 3000
         assert fields["WORLDBOOK_LOOKUP_MAX_CALLS_PER_ROUND"].default == 4
-        # 已废弃的旧项：保留字段只为让旧配置文件照常加载，界面上隐藏
-        legacy = fields["WORLDBOOK_MAX_CHARS"].json_schema_extra
-        assert isinstance(legacy, dict) and legacy.get("is_hidden") is True
 
     def test_only_the_intended_items_are_overridable(self) -> None:
         fields = CoreConfig.model_fields
@@ -695,7 +692,6 @@ class TestDeclaredDefaults:
         assert overridable("WORLDBOOK_LOOKUP_MAX_CALLS_PER_ROUND") is True
         assert overridable("WORLDBOOK_MAX_ENTRIES_PER_ROUND") is False
         assert overridable("WORLDBOOK_AUTO_QUARANTINE_BLOCKED_ROUNDS") is False
-        assert overridable("WORLDBOOK_BUDGET_MIGRATED") is False
 
     def test_every_item_carries_both_languages(self) -> None:
         """配置页按 i18n 文案显示，缺一种语言就会在另一种语言下露出中文标题"""

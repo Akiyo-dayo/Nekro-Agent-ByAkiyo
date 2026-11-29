@@ -32,7 +32,7 @@ class OpsAuditItem(BaseModel):
     id: int = Field(description="记录号")
     created_at: str = Field(description="写入时间（ISO）")
     finished_at: Optional[str] = Field(default=None, description="关闭时间（ISO）；未关闭为空")
-    source: str = Field(description="来源：agent / na_ops")
+    source: str = Field(description="来源：agent / na_ops / admin_tool（管理类工具）")
     operator: str = Field(description="授权上的运维人员，逗号连接")
     adapter_key: str = Field(description="来源适配器")
     instance_key: str = Field(description="来源实例")

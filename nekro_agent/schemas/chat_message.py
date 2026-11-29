@@ -32,6 +32,18 @@ SELF_SENT_NICKNAME_SUFFIX = "（同账号其他程序）"
 # `ext_data.self_sent_source` 的取值
 SELF_SENT_SOURCE_EXTERNAL = "external"
 
+# 宿主自己写库的几种行在 `ext_data` 里带的来源标记。管理类动作的插话检查只把带标记的行当成
+# 「不是别人说的」（见 `services/agent/round_admin.py`），没带标记的一律算插话。适配器入站的行
+# 由 `PlatformMessageExt` 序列化而来，不会有这个键。
+HOST_ORIGIN_EXT_KEY = "host_origin"
+# Bot 自己的发言（`push_bot_message`）
+HOST_ORIGIN_BOT_REPLY = "bot_reply"
+# 回合沙盒调插件方法的返回值：RPC 落的工具结果行（-2）与普通返回值落的 SYSTEM 行（-1）。
+# 工具结果行（-2）的正文是外部内容，插话检查不因这个标记放过它，见 `round_admin`
+HOST_ORIGIN_SANDBOX_RESULT = "sandbox_result"
+# Bot 自己发消息时宿主内置插件同步推的固定提示（basic 的重复 / 相似提醒），正文是写死的文案，不含外部内容
+HOST_ORIGIN_BOT_NOTICE = "bot_notice"
+
 # 只用字符串判断开关，核心与适配器都不 import 插件
 VIDEO_ANALYSIS_PLUGIN_KEY = "Akiyo_dayo.video_analysis"
 # 视频插件关着时跟在占位后面。固定文案：文件名由发送方决定，不能进提示词

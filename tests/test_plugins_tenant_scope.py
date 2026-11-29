@@ -15,7 +15,7 @@
 
 3. **实例级插件配置不能把平台方的凭据递出去。**
    该接口解析出来的是「全局值 + 本实例覆盖」，未被覆盖的凭据字段回落的正是平台方全局配好的
-   真实 Key（`google_search` 的 API_KEY/CX、`github` 的 TOKEN 都是 `is_secret=True`）。
+   真实 Key（`info_intake` 的 TAVILY_API_KEY、`github` 的 TOKEN 都是 `is_secret=True`）。
    作用域守卫只挡得住"读别人的实例"，挡不住"从自己的实例读平台方的 Key"——
    这与 `cc_model_presets` 曾经的凭据裸奔是同一种洞。
    读侧脱敏之后写侧必须认掩码哨兵，否则一次无意的保存会把凭据覆盖成 `********`。
@@ -80,7 +80,7 @@ HOST_PLUGIN_PATH = r"C:\srv\nekro\plugins\builtin\broken.py"
 
 
 class ProbeConfig(ConfigBase):
-    """带一个 `is_secret` 字段的插件配置，形态取自 `plugins/builtin/google_search.py`
+    """带一个 `is_secret` 字段的插件配置，形态取自早先内置的谷歌搜索插件（API Key 一个字段）
 
     另外两个复杂字段用来钉住「掩码是递归打的」：`PROVIDERS` 里的 `openai_api_key`
     与 `EXTRA_TOKENS` 这个字段名都由 `config._is_credential_field_name` 兜底判成凭据，

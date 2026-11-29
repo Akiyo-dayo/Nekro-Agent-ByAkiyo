@@ -1,13 +1,17 @@
-"""世界书图谱：书、条目、绑定对象，以及条目之间的关键词引用
+"""世界书图谱：书、条目、绑定对象，以及条目之间的关键词引用与语义相近
 
 图的取数范围与 `GET /worldbook/books` 完全同一套：`_resolve_book_scope` 产出的
 `AdminMemoryScope` 决定看得见哪些实例，租户再并入「平台方给全局人设建、人设对本实例
 可见」的只读书。本模块不判权限，只把路由算好的范围与那个已校验过的 `book` 拼成图。
 
-三件事没有做，写在这里免得到处找：
+语义相近边按需批量计算：只在进入图的条目之间、只对已生成向量的那些，用 Query API
+按点 ID 一次批量取近邻（跳过自己；某个源条目在库里没有点时退回「先取它自己的向量再查」，
+一条坏点不连累其他条目），阈值取两本书的 `vector_threshold` 与一个最低分的较大者（界面
+指定了「相近门槛」时只按指定的那个），只画**互为近邻**的一对（见 :func:`_neighbor_edges`），
+边数有上限，超时或向量库不可用都不影响图的其他部分。
 
-- **语义近邻边**：需要逐点取向量再检索（`vectors.py` 只存条目自身的向量，没有
-  `recommend` 用法），一个列表接口里做不起。这一版只有关键词引用。
+两件事没有做，写在这里免得到处找：
+
 - **「永远进不来」的预算体检**：体检只覆盖常驻条目，而且每租户同时只能算一本，放不进
   一个列表接口。图上用 `starved`（最近明细里 `dropped > 0 and injected == 0`）代替：
   它是真实发生过的「只被预算挤掉、一次都没进去」，不是体检推算。
@@ -15,7 +19,7 @@
   数组查询语法不同；这里与提示词明细的其它读法一致，取最近若干行在 Python 里逐行数。
 
 节点 ID 与边端点的约束由 :func:`build_worldbook_graph` 自己保证：条目被 `limit` 截掉
-时，连到它的边一起不画；关键词引用只在进入图的条目之间算。
+时，连到它的边一起不画；关键词引用与语义相近只在进入图的条目之间算。
 """
 
 from __future__ import annotations
@@ -28,10 +32,13 @@ from functools import reduce
 from operator import or_
 from typing import Any, Optional
 
+from qdrant_client import models as qdrant_models
+from qdrant_client.http.exceptions import UnexpectedResponse
 from tortoise import Tortoise
 from tortoise.expressions import Q
 from tortoise.functions import Count
 
+from nekro_agent.core.vector_db import get_qdrant_client
 from nekro_agent.models.db_mem_prompt_round import DBMemPromptRound
 from nekro_agent.models.db_user import DBUser
 from nekro_agent.models.db_wb_book import DBWbBook
@@ -39,6 +46,7 @@ from nekro_agent.models.db_wb_entry import DBWbEntry
 from nekro_agent.services.memory.instance_scope import AdminFilter, AdminMemoryScope
 from nekro_agent.services.user.tenant_perm import get_tenant_scope
 from nekro_agent.services.worldbook import service as wb_service
+from nekro_agent.services.worldbook import vectors
 from nekro_agent.services.worldbook.matcher import _normalize
 from nekro_agent.services.worldbook.safe_regex import parse_regex_key
 from nekro_agent.services.worldbook.service import _like_pattern
@@ -63,6 +71,18 @@ REFERENCE_CONTENT_LIMIT = 4000
 REFERENCE_EDGE_LIMIT = 600
 REFERENCE_TIMEOUT_SECONDS = 1.5
 
+# 语义相近：每个源取 3 条近邻、最多 300 个源、最多 400 条边、相似度不低于 0.55、整体 2 秒。
+# `NEIGHBOR_MIN_SCORE` 只是默认下限：界面选了「相近门槛」时完全用选中的值（见
+# `build_worldbook_graph` 的 `neighbor_min_score`）。
+NEIGHBOR_K = 3
+NEIGHBOR_SOURCE_LIMIT = 300
+NEIGHBOR_EDGE_LIMIT = 400
+NEIGHBOR_MIN_SCORE = 0.55
+# 界面「相近门槛」下拉框的可选范围；路由按这两个数校验请求参数。
+NEIGHBOR_MIN_SCORE_MIN = 0.30
+NEIGHBOR_MIN_SCORE_MAX = 0.95
+NEIGHBOR_TIMEOUT_SECONDS = 2.0
+
 # 条目正文预览长度（换行压成空格之后）
 PREVIEW_CHARS = 300
 
@@ -83,6 +103,7 @@ _ENTRY_COLUMNS = (
     "enabled",
     "status",
     "use_regex",
+    "vector_hash",
 )
 
 _SCOPE_LABELS = {
@@ -114,6 +135,8 @@ class WorldbookGraph:
     books_truncated: bool = False
     entries_truncated: bool = False
     references_truncated: bool = False
+    neighbors_truncated: bool = False
+    neighbors_unavailable: bool = False
 
 
 def _node(**values: Any) -> dict[str, Any]:
@@ -309,6 +332,10 @@ async def _load_injection_stats(scope: AdminMemoryScope) -> tuple[dict[int, Inje
     `scope.pairs is None` 是平台方全量，不加实例条件；否则按可见实例对过滤。空元组不是
     「全量」：它表示一个实例都不可见，直接不取行。
     """
+    # 世界书没有工作区这一维：按工作区授权的范围（`pairs` 为 `None` 但不是全量）不能拿来查这里，
+    # 否则下面「`pairs is None` 不加实例条件」会把它当成平台方全量。
+    if scope.workspace_id is not None:
+        raise ValueError("世界书图谱不接受工作区范围")
     pairs = scope.pairs
     if pairs is not None and not pairs:
         return {}, 0
@@ -437,6 +464,194 @@ def _reference_edges(
     return edges, False
 
 
+def _neighbor_threshold(
+    entry: DBWbEntry,
+    books_by_id: dict[int, DBWbBook],
+    min_score: Optional[float] = None,
+) -> float:
+    """这一条近邻边的分数门槛
+
+    `min_score` 给了就**只用它**：界面上把门槛调到比书的 `vector_threshold` 低，是想看到
+    「按这个门槛会连成什么样」，再被书的阈值抬回去，那个下拉框就成了摆设。
+    """
+    if min_score is not None:
+        return float(min_score)
+    book = books_by_id.get(int(entry.book_id))
+    book_threshold = float(book.vector_threshold) if book is not None else 0.0
+    return max(NEIGHBOR_MIN_SCORE, book_threshold)
+
+
+def _neighbor_edge(a: int, b: int, score: float) -> dict[str, Any]:
+    """一对条目之间的语义相近边（无向：同一对只画一条，端点按 id 升序）"""
+    small, large = (a, b) if a < b else (b, a)
+    return _edge(
+        id=f"entry-similar-{small}-{large}",
+        source=f"entry-{small}",
+        target=f"entry-{large}",
+        edge_type="semantic_neighbor",
+        label=f"{score:.2f}",
+        weight=score,
+        strength=score,
+        metadata={"derived": True, "score": round(score, 4)},
+    )
+
+
+async def _query_by_vectors(
+    client: Any,
+    source_ids: Sequence[int],
+) -> list[tuple[int, Any]]:
+    """退回按向量查：先取源集合里还在的点，再拿它们自己的向量查近邻
+
+    只有在「按点 ID 查」整批失败时才会走到这里（某个源条目在库里没有点）。取不到点、
+    或者点没有向量，就跳过这个源：一条坏点不该让别的条目的近邻一起消失。
+    """
+    found = await client.retrieve(
+        collection_name=vectors.COLLECTION,
+        ids=list(source_ids),
+        with_payload=False,
+        with_vectors=True,
+    )
+    usable = [(int(point.id), point.vector) for point in found if point.vector]
+    if not usable:
+        return []
+    responses = await client.query_batch_points(
+        collection_name=vectors.COLLECTION,
+        requests=[
+            qdrant_models.QueryRequest(
+                query=vector,
+                filter=qdrant_models.Filter(must=[qdrant_models.HasIdCondition(has_id=list(source_ids))]),
+                limit=NEIGHBOR_K + 1,
+                with_payload=False,
+                with_vector=False,
+            )
+            for _source_id, vector in usable
+        ],
+    )
+    return list(zip([source_id for source_id, _vector in usable], responses, strict=False))
+
+
+async def _neighbor_edges(
+    entries: Sequence[DBWbEntry],
+    books_by_id: dict[int, DBWbBook],
+    *,
+    min_score: Optional[float] = None,
+) -> tuple[list[dict[str, Any]], bool, bool]:
+    """在进入图的条目之间算「语义相近」边
+
+    Returns:
+        `(边, 是否截断, 是否不可用)`：边按分数降序、最多 `NEIGHBOR_EDGE_LIMIT` 条；
+        「截断」表示因为条数上限只画了一部分；「不可用」表示向量库连不上、检索出错或
+        超时，这一部分没算（图的其他部分照常）。
+
+    **只画互为近邻的一对。** 每个源只取自己的前 `NEIGHBOR_K` 条，A 在 B 的前几名里、B 也在
+    A 的前几名里才算一条边。单向取前几名在大书里几乎人人都能凑满 3 个近邻，画出来是一堵
+    线墙、直接把边数上限吃满；互为近邻剩下的才是「两边都觉得像」的那几条。
+
+    源是进入图的条目里已经生成向量的那些，按进图顺序取前 `NEIGHBOR_SOURCE_LIMIT` 条；
+    少于 2 条时不碰 Qdrant。只用 Query API 按点 ID 查（把条目 ID 当查询点，让 Qdrant 用
+    这个点自己的向量找近邻），一次批量请求覆盖全部源，过滤条件限定在源集合里，所以不会
+    越出这次图谱的可见范围，也不会把没进图的条目带进来。`min_score` 给了就完全按它判，
+    不再与书的 `vector_threshold` 取较大者（见 :func:`_neighbor_threshold`）。
+    """
+    sources = [entry for entry in entries if entry.vector_hash][:NEIGHBOR_SOURCE_LIMIT]
+    if len(sources) < 2:
+        return [], False, False
+
+    client = await get_qdrant_client()
+    if client is None:
+        return [], False, True
+
+    source_ids = [int(entry.id) for entry in sources]
+    source_by_id = {int(entry.id): entry for entry in sources}
+
+    async def _fetch() -> tuple[list[dict[str, Any]], bool]:
+        """实际检索与计分；超时与报错由外层包装处理"""
+        # 一次批量请求：每个源一个「以自己的向量查近邻」的请求，过滤条件只允许源集合里的点。
+        try:
+            responses: list[tuple[int, Any]] = list(
+                zip(
+                    source_ids,
+                    await client.query_batch_points(
+                        collection_name=vectors.COLLECTION,
+                        requests=[
+                            qdrant_models.QueryRequest(
+                                query=source_id,
+                                filter=qdrant_models.Filter(
+                                    must=[qdrant_models.HasIdCondition(has_id=source_ids)],
+                                ),
+                                # 多取一条：结果里可能包含源点自己，跳过之后还要够 K 条。
+                                limit=NEIGHBOR_K + 1,
+                                with_payload=False,
+                                with_vector=False,
+                            )
+                            for source_id in source_ids
+                        ],
+                    ),
+                    strict=False,
+                ),
+            )
+        except (ValueError, UnexpectedResponse):
+            # 某个源条目在库里没有点（还没同步完或被清理过）时，按点 ID 查会整批报错
+            # （本地模式抛 ValueError，服务端返回 404 抛 UnexpectedResponse），一条坏点不该
+            # 让全部近邻都消失：退回「先取还在的点自己的向量，再用向量查」。别的服务端错误
+            # 在退回路径里会再报一次，由外层按「不可用」处理。
+            responses = await _query_by_vectors(client, source_ids)
+
+        # 每个源各自留下前 K 条合格的近邻，后面只看两边都在对方名单里的一对。
+        top: dict[int, dict[int, float]] = {}
+        for source_id, response in responses:
+            source = source_by_id[source_id]
+            source_threshold = _neighbor_threshold(source, books_by_id, min_score)
+            candidates: list[tuple[int, float]] = []
+            for point in response.points:
+                target_id = int(point.id)
+                if target_id == source_id:
+                    continue
+                target = source_by_id.get(target_id)
+                if target is None:
+                    # 过滤条件已经限定在源集合里；这里再兜一层，孤儿点 / 不在图里的点一律不算。
+                    continue
+                score = float(point.score)
+                if score < source_threshold or score < _neighbor_threshold(target, books_by_id, min_score):
+                    continue
+                candidates.append((target_id, score))
+            # 不依赖客户端的返回顺序：先按分数降序，再取前 K 条。
+            candidates.sort(key=lambda row: (-row[1], row[0]))
+            top[source_id] = dict(candidates[:NEIGHBOR_K])
+
+        best: dict[tuple[int, int], float] = {}
+        for source_id, targets in top.items():
+            for target_id, score in targets.items():
+                # 只画互为近邻的一对；分数取两个方向里较大的那个。
+                if source_id not in top.get(target_id, {}):
+                    continue
+                pair = (source_id, target_id) if source_id < target_id else (target_id, source_id)
+                if score > best.get(pair, float("-inf")):
+                    best[pair] = score
+
+        ranked = sorted(best.items(), key=lambda item: (-item[1], item[0][0], item[0][1]))
+        limited = ranked[:NEIGHBOR_EDGE_LIMIT]
+        edges = [_neighbor_edge(small, large, score) for (small, large), score in limited]
+        return edges, len(ranked) > len(limited)
+
+    try:
+        edges, truncated = await asyncio.wait_for(_fetch(), timeout=NEIGHBOR_TIMEOUT_SECONDS)
+        return edges, truncated, False
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        # 超时：一条语义边都没算出来，按「不可用」报，不能报成「连线太多只画了一部分」——
+        # 那会让人以为是门槛太低、去调门槛。记一次限频 WARNING，运维才看得出向量库慢。
+        # 错误文字固定（不带源条数），限频按文字分桶，带上变化的数字就限不住了。
+        vectors._log_semantic_error(  # noqa: SLF001 - 复用同一套限频，避免刷满日志
+            TimeoutError(f"世界书图谱语义近邻计算超过 {NEIGHBOR_TIMEOUT_SECONDS} 秒，这次没画语义相近的连线"),
+        )
+        return [], False, True
+    except Exception as error:  # noqa: BLE001 - 向量库出问题不影响图的其他部分
+        vectors._log_semantic_error(error)  # noqa: SLF001 - 复用同一套限频，避免刷满日志
+        return [], False, True
+
+
 def _book_binding_spec(book: DBWbBook, labels: tuple[str, str, bool]) -> Optional[tuple[str, str, int, dict[str, Any]]]:
     """一本书的绑定对象节点：`(节点 ID, 名字, ref_id, 额外元数据)`；域书没有绑定对象"""
     preset_name, channel_name, _missing = labels
@@ -480,6 +695,7 @@ async def build_worldbook_graph(
     q: str = "",
     include_inactive: bool = False,
     limit: int = GRAPH_LIMIT_DEFAULT,
+    neighbor_min_score: Optional[float] = None,
 ) -> WorldbookGraph:
     """按范围与筛选组装世界书图
 
@@ -491,6 +707,8 @@ async def build_worldbook_graph(
         q: 条目标题 / 关键词 / 正文包含。
         include_inactive: 是否带上停用与隔离的条目。
         limit: 条目节点上限，夹在 50 ~ 600。
+        neighbor_min_score: 界面选的「相近门槛」；不给就按两本书各自的阈值与
+            `NEIGHBOR_MIN_SCORE` 的较大者判。
     """
     limit = max(GRAPH_LIMIT_MIN, min(GRAPH_LIMIT_MAX, int(limit)))
     needle = (q or "").strip()
@@ -613,6 +831,9 @@ async def build_worldbook_graph(
     binding_books: dict[str, set[int]] = {}
     binding_nodes: dict[str, dict[str, Any]] = {}
     person_owners: dict[str, tuple[str, str]] = {}
+    # 一个人可能被几本书绑定，而那几本书可以属于不同实例：全都记下来，
+    # 没选实例时前端要靠这份清单让人挑一个实例去打开人物卡。
+    person_instances: dict[str, set[tuple[str, str]]] = {}
     for book_item in books:
         spec = _book_binding_spec(book_item, labels.get(book_item.id, ("", "", False)))
         if spec is None:
@@ -636,6 +857,11 @@ async def build_worldbook_graph(
             if node["memory_type"] == "person":
                 # 记下这个人是在哪个实例的书上绑的：下面按这个实例对取昵称
                 person_owners[node_id] = (str(book_item.adapter_key or ""), str(book_item.instance_key or ""))
+        if node_id.startswith("person-"):
+            owner = (str(book_item.adapter_key or ""), str(book_item.instance_key or ""))
+            # 组域的书与单实例适配器的这两列是空串，都不是一个能选中的具体实例
+            if all(owner):
+                person_instances.setdefault(node_id, set()).add(owner)
         binding_books.setdefault(node_id, set()).add(int(book_item.id))
         graph.edges.append(
             _edge(
@@ -664,6 +890,12 @@ async def build_worldbook_graph(
             node["subtitle"] = account
     for node_id, node in binding_nodes.items():
         node["metadata"]["book_ids"] = sorted(binding_books.get(node_id, set()))
+        if node["memory_type"] == "person":
+            # 绑了这个人的书所在的实例：没选实例时前端靠它挑一个实例打开人物卡
+            node["metadata"]["instances"] = [
+                {"adapter_key": adapter_key, "instance_key": instance_key}
+                for adapter_key, instance_key in sorted(person_instances.get(node_id, set()))[:8]
+            ]
         graph.nodes.append(node)
 
     for entry in drawn:
@@ -689,6 +921,16 @@ async def build_worldbook_graph(
         reference_edges, references_truncated = [], True
     graph.edges.extend(reference_edges)
     graph.references_truncated = references_truncated
+
+    books_by_id = {int(book_item.id): book_item for book_item in books}
+    neighbor_edges, neighbors_truncated, neighbors_unavailable = await _neighbor_edges(
+        drawn,
+        books_by_id,
+        min_score=neighbor_min_score,
+    )
+    graph.edges.extend(neighbor_edges)
+    graph.neighbors_truncated = neighbors_truncated
+    graph.neighbors_unavailable = neighbors_unavailable
     return graph
 
 
@@ -698,6 +940,13 @@ __all__ = [
     "GRAPH_LIMIT_DEFAULT",
     "GRAPH_LIMIT_MAX",
     "GRAPH_LIMIT_MIN",
+    "NEIGHBOR_EDGE_LIMIT",
+    "NEIGHBOR_K",
+    "NEIGHBOR_MIN_SCORE",
+    "NEIGHBOR_MIN_SCORE_MAX",
+    "NEIGHBOR_MIN_SCORE_MIN",
+    "NEIGHBOR_SOURCE_LIMIT",
+    "NEIGHBOR_TIMEOUT_SECONDS",
     "REFERENCE_EDGE_LIMIT",
     "REFERENCE_TIMEOUT_SECONDS",
     "ROUND_SCAN_LIMIT",

@@ -242,7 +242,37 @@
     "renderedAfterPersona": "After persona",
     "renderedBeforeHistory": "Before chat history",
     "renderedAtDepth": "Depth {{depth}}",
-    "renderedCaption": "Tokens are replaced by SESSION_TOKEN; bodies from books you cannot see are replaced with placeholder text (books the platform created for global presets are read-only visible to you and shown as usual)"
+    "renderedCaption": "Tokens are replaced by SESSION_TOKEN; bodies from books you cannot see are replaced with placeholder text (books the platform created for global presets are read-only visible to you and shown as usual)",
+    "probe": {
+      "title": "Threshold calibration",
+      "hint": "Paste a few lines that should never match and a few questions that should, and see where their similarities fall. Each line is scored separately, including scores below the current threshold.",
+      "book": "Book to calibrate",
+      "bookPlaceholder": "Select a book",
+      "offTopic": "Unrelated small talk (one line each)",
+      "offTopicPlaceholder": "e.g. Nice weather today\nWhat should we have for dinner",
+      "onTopic": "Questions that should match (one line each, optional)",
+      "onTopicPlaceholder": "e.g. Who is the tower keeper\nWhere is the azure tower",
+      "linesHelper": "One line each, up to {{max}} lines; blank lines are ignored",
+      "onTopicHelper": "One line each, up to {{max}} lines; leave empty to base the suggestion on the small talk ceiling only",
+      "run": "Calibrate",
+      "summary": "Small talk max {{offMax}}, related min {{onMin}}, current threshold {{current}}, suggested threshold {{suggested}}",
+      "pending": "{{count}} entries have no vector yet, so scores may be low; retry when “Generating vectors” on the book detail reaches zero",
+      "failed": "{{count}} entries failed to get a vector (usually the text exceeds the embedding model's input limit or the provider rejected it), so calibration cannot find them; they are retried after a while, and shortening or editing them retries right away",
+      "unseparable": "Some related questions score no higher than small talk: this embedding model does not separate them well, so consider keyword triggers for this content",
+      "gapTooNarrow": "The highest small-talk score and the lowest related score are too close: no threshold both blocks small talk and keeps the weakest related question, so one-click apply is not offered. Pick a value between them by hand, or use keyword triggers for this content",
+      "offTopicTitle": "Unrelated small talk",
+      "onTopicTitle": "Questions that should match",
+      "empty": "No results yet",
+      "columns": {
+        "sentence": "Line",
+        "best": "Best score",
+        "top": "Closest entries"
+      },
+      "apply": "Set the threshold to {{threshold}}",
+      "applyTitle": "Change the similarity threshold",
+      "applyDescription": "Set the similarity threshold of \"{{book}}\" to {{threshold}}? Only this value changes.",
+      "applied": "Similarity threshold set to {{threshold}}"
+    }
   },
   "budgetExplain": {
     "line": "Budget {{budget}} tokens (about {{approx}} chars) = min( {{percent}}% × ({{contextLength}} − {{outputReserve}}), {{cap}} ); model group {{modelGroup}}, token factor {{factor}} ({{source}})",
@@ -324,7 +354,7 @@
       "maxEntriesHelper": "Most entries this book can bring in semantically per round, 1 to 20, default 5",
       "maxEntriesInvalid": "Max entries per round must be between 1 and 20",
       "threshold": "Similarity floor",
-      "thresholdHelper": "Below this similarity it is not a hit; 0 to 1, default 0.25",
+      "thresholdHelper": "Below this similarity it is not a hit; 0 to 1, default 0.55. Scores depend on the embedding model: after changing it, go to Trigger Test → Threshold calibration, paste a few lines of small talk and a few related questions, and set this from the scores",
       "thresholdInvalid": "Similarity floor must be between 0 and 1"
     },
     "createSuccess": "Worldbook created",
@@ -386,6 +416,8 @@
     "entriesTitle": "Entries",
     "semanticParticipating": "Semantic: {{count}}",
     "semanticPending": "Vectors pending: {{count}}",
+    "semanticFailed": "Vectors failed: {{count}}",
+    "semanticFailedHint": "The embedding model keeps failing on these entries (usually the text exceeds its input limit or the provider rejected it). They are retried after a while; shortening or editing them retries right away",
     "searchPlaceholder": "Search title, keywords or content",
     "entriesEmpty": "This book has no entries yet",
     "searchEmpty": "No matching entries",
@@ -528,6 +560,10 @@
   },
   "graph": {
     "allBooks": "All books",
+    "neighborScore": {
+      "label": "Similarity threshold",
+      "byBook": "Use each book's threshold"
+    },
     "searchPlaceholder": "Search title, keywords or body",
     "clearSearch": "Clear search",
     "bookPickerError": "The book list could not be loaded; the graph still follows the current scope",
@@ -542,12 +578,15 @@
     "edges": {
       "bookEntry": "Contains",
       "bookBinding": "Bound to",
-      "keyReference": "Keyword reference (derived)"
+      "keyReference": "Keyword reference (derived)",
+      "semanticNeighbor": "Semantically similar (derived; only mutual nearest neighbours are drawn)"
     },
     "legend": {
       "booksTruncated": "Too many books: only the {{drawn}} most recently updated of {{total}} are drawn.",
       "entriesTruncated": "Only the {{drawn}} most recently injected of {{total}} entries are drawn.",
-      "referencesTruncated": "References were not fully computed; some “mentions” are missing."
+      "referencesTruncated": "References were not fully computed; some “mentions” are missing.",
+      "neighborsTruncated": "Too many semantically similar links: only the closest ones are drawn.",
+      "neighborsUnavailable": "The vector store is unreachable or timed out, so semantically similar links are not drawn this time; refresh later to retry."
     },
     "empty": {
       "noBooks": "No worldbooks yet",
@@ -588,6 +627,7 @@
       "preview": "Body preview",
       "mentions": "It mentions",
       "mentionedBy": "Mentioned by",
+      "semanticNeighbours": "Semantically similar",
       "openEntry": "Open this entry in its book",
       "bindingType": "Type",
       "boundBooks": "Bound books ({{count}})"

@@ -73,8 +73,9 @@ import random
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, AsyncIterator, ClassVar, Dict, Iterable, List, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 
 import aiodocker
@@ -104,6 +105,8 @@ from nekro_agent.schemas.console import (
 )
 from nekro_agent.schemas.errors import (
     ConflictError,
+    NapCatOperationError,
+    NapCatStateError,
     NotFoundError,
     OperationFailedError,
     PermissionDeniedError,
@@ -172,6 +175,13 @@ NAPCAT_WEBUI_PORT = 6099
 NAPCAT_AUTH_SALT = ".napcat"
 """NapCat 容器内 WebUI 端口，见 docker/docker-compose-x-napcat.yml"""
 
+NAPCAT_QUICK_LOGIN_ENV = "ACCOUNT"
+"""NapCat 镜像（mlikiowa/napcat-docker）的快速登录账号环境变量：入口脚本有它就以 `-q <账号>` 启动 QQ"""
+
+NAPCAT_AUTO_LOGIN_KEY = "autoLoginAccount"
+"""NapCat `webui.json` 里的自动登录账号。环境变量只在建容器时生效，账号是建好容器之后扫码才知道的，
+所以账号一绑定就把它写进这里，容器下次启动时用登录缓存自动登上（见 `_write_auto_login_account`）"""
+
 WEBUI_HOST_PORT_RANGE_START = 36000
 WEBUI_HOST_PORT_RANGE_END = 36999
 
@@ -180,7 +190,11 @@ INSTANCE_KEY_PATTERN = re.compile(r"^[a-z0-9_]{1,32}$")
 
 IMAGE_TAG_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
 
-_CONTAINER_ID_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_IGNORED_NETWORKS = frozenset({"bridge", "host", "none"})
+"""不能给 NapCat 用的网络：默认网桥上没有容器名 DNS，host / none 不是可加入的用户网络"""
+
+_NA_MANAGED_NETWORK_MARKERS = ("nekro_sandbox_net", "nekro_cc_net")
+"""NA 自己建、自己接入的隔离网络（沙盒、CC 工作区）。它们是给别的容器隔离用的，NapCat 不该接到那上面"""
 
 _DOCKER_STATE_MAP: Dict[str, ContainerState] = {
     "running": ContainerState.RUNNING,
@@ -278,7 +292,16 @@ _QRCODE_URL_PATTERN = re.compile(r"https?://[^\s\"'<>\\]+")
 # NapCat 当前输出的登录链接域名是 txz.qq.com，历史版本用过 qm/id/qr.qq.com，全部保留
 _QRCODE_URL_HINTS = ("qrcode", "qr.qq.com", "qm.qq.com", "id.qq.com", "txz.qq.com", "ssl.ptlogin2")
 
-_resolved_nekro_network: str = ""
+
+@dataclass(frozen=True)
+class NekroNetworkTarget:
+    """内置 NapCat 要接入的网络，以及 NA 在这张网络上可被解析到的主机名"""
+
+    network: str
+    host: str
+
+
+_resolved_network_target: Optional[NekroNetworkTarget] = None
 _resolve_network_lock = asyncio.Lock()
 
 
@@ -309,7 +332,9 @@ def build_unshortened_container_name(instance_key: str) -> str:
     key = validate_instance_key(instance_key)
     name = f"{deployment_scope()}{CONTAINER_NAME_TEMPLATE.format(instance_key=key)}"
     if not _DOCKER_NAME_PATTERN.match(name):
-        raise ValidationError(reason=f"生成的容器名 {name!r} 不符合 Docker 命名字符集，请检查 NEKRO_INSTANCE_NAME 的取值")
+        raise ValidationError(
+            reason=f"生成的容器名 {name!r} 不符合 Docker 命名字符集，请检查 NEKRO_INSTANCE_NAME 的取值"
+        )
     return name
 
 
@@ -353,7 +378,9 @@ def build_container_name(instance_key: str) -> str:
         return name
     short = _shorten_container_name(deployment_scope(), validate_instance_key(instance_key))
     if not _DOCKER_NAME_PATTERN.match(short):
-        raise ValidationError(reason=f"生成的容器名 {short!r} 不符合 Docker 命名字符集，请检查 NEKRO_INSTANCE_NAME 的取值")
+        raise ValidationError(
+            reason=f"生成的容器名 {short!r} 不符合 Docker 命名字符集，请检查 NEKRO_INSTANCE_NAME 的取值"
+        )
     return short
 
 
@@ -456,7 +483,9 @@ class ContainerMetadata(BaseModel):
     webui_port: Optional[int] = Field(default=None)
     image: str = Field(default="")
     access_token: str = Field(default="")
-    desired_state: str = Field(default="", description="走 docker-guard 时记录的期望状态（running / stopped），空 = 没记录")
+    desired_state: str = Field(
+        default="", description="走 docker-guard 时记录的期望状态（running / stopped），空 = 没记录"
+    )
 
 
 def _load_metadata(instance: DBAdapterInstance) -> Dict[str, Any]:
@@ -590,38 +619,218 @@ async def _docker_client() -> AsyncIterator[aiodocker.Docker]:
         await client.close()
 
 
-async def _resolve_nekro_network(docker: aiodocker.Docker) -> str:
-    """探测 NA 自身所在的 nekro_network，使新建的 NapCat 能通过容器名互访。
+class NekroNetworkUnresolvedError(NapCatOperationError):
+    """认不出 NA 自己在哪张网络上：不再静默回落到写死的 `nekro_network`
 
-    结果缓存于模块变量，同一进程内只探测一次。
+    回落的后果是 NapCat 建在一张不存在的网络上（Docker 报 `network ... not found`），或者接到一张
+    NA 不在的网络上、永远连不回来——两种都比「建容器时说清楚为什么建不了」难查得多。
     """
-    global _resolved_nekro_network
 
-    if _resolved_nekro_network:
-        return _resolved_nekro_network
+    http_status: ClassVar[int] = 409
+
+    def __init__(self, reason_zh: str, reason_en: str):
+        super().__init__(
+            operation_zh="确定内置 NapCat 要接入的 Docker 网络",
+            operation_en="Choosing the Docker network for the built-in NapCat",
+            reason_zh=reason_zh,
+            reason_en=reason_en,
+        )
+
+
+_SHORT_CONTAINER_ID = re.compile(r"^[0-9a-f]{12}$")
+
+
+def _real_aliases(endpoint: Any, self_names: Iterable[str]) -> List[str]:
+    """一张网络上 NA 的「真别名」：去掉容器名、短 ID 这类 Docker 自己补上的名字
+
+    只看 `Aliases`，不看 `DNSNames`：Docker API 1.45 起 `DNSNames` 在任何用户网络上都带容器名与短 ID，
+    手工 `docker network connect` 接上去的也有；1.45 之前 `Aliases` 也总带 12 位短 ID。两种都不能当
+    「compose 接的网」的证据，只有 compose 写进去的服务名这类别名才算。
+    """
+    if not isinstance(endpoint, dict):
+        return []
+    ignored = {str(name) for name in self_names if name}
+    return [
+        str(alias)
+        for alias in endpoint.get("Aliases") or []
+        if str(alias) and str(alias) not in ignored and not _SHORT_CONTAINER_ID.match(str(alias))
+    ]
+
+
+def select_napcat_network(
+    networks: Dict[str, Any], preferred: str = "", self_names: Iterable[str] = ()
+) -> Tuple[str, List[str]]:
+    """从 NA 容器 inspect 结果的 `NetworkSettings.Networks` 里选出给 NapCat 用的那张网络
+
+    纯函数，表驱动用例直接打它。返回 `(选中的网络名, 候选列表)`；选不出唯一一张时网络名为空串。
+
+    规则（按 NA **实际加入**的网络来选，不按名字后缀猜）：
+
+    1. `preferred`（`NEKRO_NAPCAT_NETWORK`）非空：NA 也在这张网络上就用它，不在就不选（调用方报错）；
+    2. 去掉 `bridge` / `host` / `none` 和 NA 自己建的隔离网络（沙盒、CC 工作区）；
+    3. 只剩一张就是它；
+    4. 剩好几张时，只留 NA 在上面**有真别名**的那些（compose 给服务接网时会写服务名别名，手工
+       `docker network connect` 接上去的没有；容器名、短 ID 由 `self_names` 与形态排除，见 `_real_aliases`）；
+       还剩唯一一张就是它，否则选不出。
+
+    之前的判据是「名字以 `nekro_network` 结尾」：设了 `INSTANCE_NAME` 时 compose 网络叫
+    `${INSTANCE_NAME}nekro_network` 还能碰上，dev compose 的 `nekro_dev_network`、自己写的编排文件就全落空，
+    落空后回落到写死的 `nekro_network`。
+    """
+    names = [str(name) for name in networks]
+    if preferred:
+        return (preferred if preferred in names else ""), names
+
+    candidates = [
+        name
+        for name in names
+        if name not in _IGNORED_NETWORKS and not any(marker in name for marker in _NA_MANAGED_NETWORK_MARKERS)
+    ]
+    if len(candidates) == 1:
+        return candidates[0], candidates
+    names_of_self = list(self_names)
+    aliased = [name for name in candidates if _real_aliases(networks.get(name), names_of_self)]
+    if len(aliased) == 1:
+        return aliased[0], candidates
+    return "", candidates
+
+
+def select_self_host_on_network(info: Dict[str, Any], network: str, configured: str) -> str:
+    """NA 在 `network` 上能被 NapCat 解析到的主机名
+
+    纯函数。配置的主机名（`resolve_self_hostname()`，默认来自 compose 的 `NEKRO_SELF_HOSTNAME`）确实是
+    NA 在这张网络上的名字（容器名 / 网络别名 / DNS 名之一）就照用，行为与之前一致；对不上就改用 NA 的
+    **容器名**——Docker 的内嵌 DNS 在任何用户网络上都解析容器名，这是唯一一个不依赖部署方配置的名字。
+
+    之前反连地址只看配置：编排文件里容器名不是 `nekro_agent`、又没传 `NEKRO_SELF_HOSTNAME` 时，
+    回落值 `nekro_agent` 在网络里根本解析不到，NapCat 永远连不回来。
+    """
+    container_name = str(info.get("Name") or "").lstrip("/")
+    endpoint = ((info.get("NetworkSettings") or {}).get("Networks") or {}).get(network) or {}
+    known = {container_name}
+    if isinstance(endpoint, dict):
+        known.update(str(alias) for alias in endpoint.get("Aliases") or [])
+        known.update(str(alias) for alias in endpoint.get("DNSNames") or [])
+    known.discard("")
+    if configured and configured in known:
+        return configured
+    return container_name or configured
+
+
+async def _resolve_self_container_info(docker: aiodocker.Docker) -> Optional[Dict[str, Any]]:
+    """inspect NA 自己这个容器；认不出返回 None
+
+    认自己的线索复用沙盒网络隔离那一份（`sandbox.network_guard.parse_self_container_ids`：mountinfo 里的
+    完整 ID → 主机名 → cgroup），主机名是 12 位短 ID 还是被 `hostname:` 改过都认得出。
+    """
+    # 延迟导入：network_guard 体量大，且只有建容器时才用得到
+    from nekro_agent.services.sandbox.network_guard import resolve_self_container
+
+    container = await resolve_self_container(docker)
+    if container is None:
+        return None
+    return await container.show()
+
+
+async def _resolve_nekro_network(docker: aiodocker.Docker) -> NekroNetworkTarget:
+    """探测内置 NapCat 该接入的网络，以及 NA 在那张网络上的主机名
+
+    成功的结果缓存在模块变量里，同一进程只探测一次；**失败不缓存、也不回落**，抛
+    `NekroNetworkUnresolvedError` 把原因带给建容器的人。
+
+    Raises:
+        NekroNetworkUnresolvedError: 认不出 NA 自己的容器，或选不出唯一一张网络
+    """
+    global _resolved_network_target
+
+    if _resolved_network_target is not None:
+        return _resolved_network_target
 
     async with _resolve_network_lock:
-        if _resolved_nekro_network:
-            return _resolved_nekro_network
+        if _resolved_network_target is not None:
+            return _resolved_network_target
 
         try:
-            container_id = Path("/etc/hostname").read_text(encoding="utf-8").strip()
-            if not _CONTAINER_ID_PATTERN.match(container_id):
-                logger.warning(f"[网络探测] /etc/hostname 内容 {container_id!r} 不是有效容器 ID，跳过 inspect")
-            else:
-                info = await (await docker.containers.get(container_id)).show()
-                networks = info.get("NetworkSettings", {}).get("Networks", {})
-                for network_name in networks:
-                    if network_name.endswith("nekro_network"):
-                        _resolved_nekro_network = network_name
-                        logger.info(f"[网络探测] 已发现 nekro_network: {network_name!r}")
-                        return _resolved_nekro_network
+            info = await _resolve_self_container_info(docker)
         except (OSError, DockerError) as e:
-            logger.warning(f"[网络探测] 探测失败，回退默认网络名: {e}")
+            logger.warning(f"[网络探测] inspect NA 自身容器失败: {e}")
+            raise NekroNetworkUnresolvedError(
+                reason_zh=f"读不到 NA 自己的容器信息（{e}）。请确认 NA 挂着 Docker 套接字，走 docker-guard 时 NA 容器带 nekro.* 标签",
+                reason_en=f"could not inspect NekroAgent's own container ({e}). Make sure NekroAgent can reach the Docker socket "
+                "and, behind docker-guard, that its container carries a nekro.* label",
+            ) from e
+        if info is None:
+            raise NekroNetworkUnresolvedError(
+                reason_zh="认不出 NA 自己是哪个容器。请确认 NA 跑在 Docker 里并挂着 Docker 套接字；也可以设 NEKRO_NAPCAT_NETWORK 指定网络",
+                reason_en="could not tell which container NekroAgent runs in. Make sure it runs in Docker with the socket mounted, "
+                "or set NEKRO_NAPCAT_NETWORK",
+            )
 
-        _resolved_nekro_network = "nekro_network"
-        logger.warning("[网络探测] 未找到匹配网络，使用默认值: nekro_network")
-        return _resolved_nekro_network
+        networks = (info.get("NetworkSettings") or {}).get("Networks") or {}
+        preferred = OsEnv.NAPCAT_NETWORK.strip()
+        self_id = str(info.get("Id") or "")
+        self_names = (str(info.get("Name") or "").lstrip("/"), self_id, self_id[:12])
+        network, candidates = select_napcat_network(networks, preferred, self_names)
+        if not network:
+            listed = "、".join(candidates) or "（无）"
+            listed_en = ", ".join(candidates) or "(none)"
+            if preferred:
+                reason_zh = f"NEKRO_NAPCAT_NETWORK 指定的网络 {preferred} 上没有 NA；NA 现在在这些网络上：{listed}"
+                reason_en = (
+                    f"NekroAgent is not on the network {preferred} set by NEKRO_NAPCAT_NETWORK; it is on: {listed_en}"
+                )
+            elif not candidates:
+                reason_zh = "NA 只在 Docker 默认网桥上，没有加入任何自建网络，NapCat 无法按容器名连回 NA。请用随项目发布的 compose 部署，或把 NA 接入一张自建网络"
+                reason_en = "NekroAgent is only on Docker's default bridge, so NapCat cannot reach it by name. Deploy with the bundled compose file or attach NekroAgent to a user-defined network"
+            else:
+                reason_zh = f"NA 同时在好几张网络上（{listed}），选不出唯一一张。请设 NEKRO_NAPCAT_NETWORK 指定其中一张"
+                reason_en = f"NekroAgent is on several networks ({listed_en}) and none stands out. Set NEKRO_NAPCAT_NETWORK to one of them"
+            logger.warning(f"[网络探测] {reason_zh}")
+            raise NekroNetworkUnresolvedError(reason_zh=reason_zh, reason_en=reason_en)
+
+        configured = resolve_self_hostname()
+        host = select_self_host_on_network(info, network, configured)
+        if host != configured:
+            logger.warning(
+                f"[网络探测] 配置的主机名 {configured!r} 不是 NA 在网络 {network!r} 上的名字，"
+                f"内置 NapCat 改用 NA 的容器名 {host!r} 反连（想固定用别的名字，设 NEKRO_SELF_HOSTNAME 为 NA 在该网络上的别名）",
+            )
+        _resolved_network_target = NekroNetworkTarget(network=network, host=host)
+        logger.info(f"[网络探测] 内置 NapCat 接入网络 {network!r}，反连 NA 用主机名 {host!r}")
+        return _resolved_network_target
+
+
+def resolved_self_hostname() -> str:
+    """反连地址的主机名：本进程已经探测出网络时用探测结果，否则按配置（`resolve_self_hostname()`）"""
+    if _resolved_network_target is not None:
+        return _resolved_network_target.host
+    return resolve_self_hostname()
+
+
+async def _probe_network_target_quietly() -> Optional[NekroNetworkTarget]:
+    """重启 / 重新下发配置前顺手探测一次；探测不出来只记日志，按配置的主机名照旧下发
+
+    建容器时探测失败要报错（见 `create_container`）；重启的是一个已经接好网的容器，
+    这时因为探测不出来就拒绝重启，只会让一次临时的 Docker 抖动变成重启失败。
+    """
+    if not OsEnv.RUN_IN_DOCKER:
+        return None
+    try:
+        async with _docker_client() as docker:
+            return await _resolve_nekro_network(docker)
+    except (NekroNetworkUnresolvedError, DockerError, OSError) as e:
+        logger.warning(f"[网络探测] 本次没探测出 NA 所在网络，反连地址按配置的主机名下发: {e}")
+        return None
+
+
+async def reverse_connect_hostname() -> str:
+    """要写进协议端配置的反连主机名：先顺手探测一次网络，再按 `resolved_self_hostname()` 取
+
+    给 qbob 这类不归 NA 建容器、但同样要连回 NA 的协议端用：配置的主机名在网络上解析不到时，
+    和内置 NapCat 一样改用 NA 的容器名。探测不出来时按配置的主机名，与之前一致。
+    """
+    await _probe_network_target_quietly()
+    return resolved_self_hostname()
 
 
 async def _inspect_container(docker: aiodocker.Docker, container_name: str) -> Optional[Dict[str, Any]]:
@@ -883,8 +1092,22 @@ async def get_container_info(instance: DBAdapterInstance) -> Optional[ContainerI
         state=_map_state(str(state_section.get("Status", ""))),
         image=str(info.get("Config", {}).get("Image", "")) or metadata.image,
         webui_port=_read_host_port(info) or metadata.webui_port,
-        started_at=str(state_section.get("StartedAt")) or None,
+        started_at=normalize_docker_time(state_section.get("StartedAt")),
     )
+
+
+def normalize_docker_time(raw: Any) -> Optional[str]:
+    """Docker 时间戳 → 前端可显示的值；没启动过的「零时间」与缺失一律 None
+
+    从没成功启动过的容器 `State.StartedAt` 是 `0001-01-01T00:00:00Z`，原样交出去前端会显示成
+    `12/31/1`；字段缺失时之前的 `str(None)` 还会得到字符串 `"None"`。
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.startswith("0001-01-01"):
+        return None
+    return text
 
 
 def _read_host_port(info: Dict[str, Any]) -> Optional[int]:
@@ -952,6 +1175,33 @@ async def _ensure_image(docker: aiodocker.Docker, image: str, auto_pull: bool) -
         raise OperationFailedError(operation=f"拉取镜像 {image}", detail=str(e)) from e
 
 
+def _docker_failure(operation_zh: str, operation_en: str, error: DockerError) -> NapCatOperationError:
+    """把 Docker 的报错翻成用户看得懂的一句话（原文附在后面，排障用）"""
+    raw = str(getattr(error, "message", "") or error).strip()
+    lowered = raw.lower()
+    if error.status == 404 and "network" in lowered:
+        reason_zh = f"容器要接入的 Docker 网络不存在（{raw}）。确认 NA 所在的网络，必要时设 NEKRO_NAPCAT_NETWORK 后重试"
+        reason_en = f"the Docker network for the container does not exist ({raw}). Check which network NekroAgent is on, set NEKRO_NAPCAT_NETWORK if needed, then retry"
+    elif error.status == 409:
+        reason_zh = f"同名容器已存在（{raw}）。先在本页删除旧容器再创建"
+        reason_en = (
+            f"a container with the same name already exists ({raw}). Delete the old container on this page first"
+        )
+    elif "port is already allocated" in lowered or "address already in use" in lowered:
+        reason_zh = f"WebUI 端口被占用（{raw}）。删除容器后重新创建会换一个端口"
+        reason_en = f"the WebUI port is taken ({raw}). Delete and recreate the container to get another port"
+    else:
+        reason_zh = f"Docker 返回错误：{raw}"
+        reason_en = f"Docker returned an error: {raw}"
+    return NapCatOperationError(
+        operation_zh=operation_zh,
+        operation_en=operation_en,
+        reason_zh=reason_zh,
+        reason_en=reason_en,
+        detail=raw,
+    )
+
+
 async def create_container(
     instance: DBAdapterInstance,
     image_tag: str = DEFAULT_IMAGE_TAG,
@@ -965,6 +1215,14 @@ async def create_container(
     instance_key = validate_instance_key(instance.instance_key)
     container_name = build_container_name(instance_key)
     image = build_image_reference(image_tag)
+
+    # 先确定要接入的网络：认不出来就在这里带着原因失败，而不是建一个接在不存在的网络上、
+    # 启动时才 404 的容器（之前回落到写死的 `nekro_network`）。探测结果同时决定反连地址的主机名，
+    # 所以要在下面落网络配置之前做
+    network_target: Optional[NekroNetworkTarget] = None
+    if OsEnv.RUN_IN_DOCKER:
+        async with _docker_client() as docker:
+            network_target = await _resolve_nekro_network(docker)
 
     qq_state_dir = get_qq_state_dir(instance_key)
     config_dir = get_napcat_config_dir(instance_key)
@@ -1025,15 +1283,30 @@ async def create_container(
             },
         }
 
-        if OsEnv.RUN_IN_DOCKER:
-            container_config["HostConfig"]["NetworkMode"] = await _resolve_nekro_network(docker)
+        if network_target is not None:
+            container_config["HostConfig"]["NetworkMode"] = network_target.network
+
+        # 账号已知（重建容器、换镜像）时带上快速登录参数：NapCat 镜像的入口脚本把 `ACCOUNT` 交给 QQ 的
+        # `-q`，容器 / 宿主重启后用 `napcat_data/<实例>/QQ` 里的登录缓存直接登上，不用再扫码
+        account = instance.provider_account_id.strip()
+        if account.isdigit():
+            container_config["Env"] = [f"{NAPCAT_QUICK_LOGIN_ENV}={account}"]
 
         try:
             container = await docker.containers.create(config=container_config, name=container_name)
+        except DockerError as e:
+            raise _docker_failure("创建容器", "Creating the container", e) from e
+        try:
             await container.start()
         except DockerError as e:
-            raise OperationFailedError(operation=f"创建容器 '{container_name}'", detail=str(e)) from e
+            # 建出来了、起不来（典型是网络不存在的 404）：把半成品删掉。留着的话控制台看到一个 `created`
+            # 状态的容器，新建向导停在「启动容器」一直转圈，再点创建又撞名 409
+            with contextlib.suppress(DockerError):
+                await container.delete(force=True)
+            logger.warning(f"NapCat 容器 {container_name} 启动失败，已删除刚建出来的容器: {e}")
+            raise _docker_failure("启动容器", "Starting the container", e) from e
 
+    forget_webui_credential(instance_key)
     metadata_patch: Dict[str, Any] = {"container_name": container_name, "webui_port": webui_port, "image": image}
     if docker_guard_in_path():
         metadata_patch["desired_state"] = DESIRED_RUNNING
@@ -1119,6 +1392,7 @@ async def delete_container(instance: DBAdapterInstance) -> None:
         except DockerError as e:
             raise OperationFailedError(operation="删除容器", detail=str(e)) from e
 
+    forget_webui_credential(instance.instance_key)
     delete_patch: Dict[str, Any] = {"container_name": ""}
     if docker_guard_in_path():
         delete_patch["desired_state"] = DESIRED_STOPPED
@@ -1151,7 +1425,11 @@ async def _reconcile_one(instance_id: int, current: float) -> Optional[str]:
     if info.state == ContainerState.RUNNING:
         # 退避只在「跑满一段时间」之后才清零：刚拉起就又崩的容器（崩溃循环）要接着退避，
         # 否则每个探活周期都拉起一次，等于把 Docker 的 restart 风暴搬到了 NA 里
-        if state is not None and state.started_at is not None and current - state.started_at >= RECONCILE_STABLE_SECONDS:
+        if (
+            state is not None
+            and state.started_at is not None
+            and current - state.started_at >= RECONCILE_STABLE_SECONDS
+        ):
             _reconcile_state.pop(key, None)
         return None
     if info.state in (ContainerState.RESTARTING, ContainerState.PAUSED):
@@ -1222,10 +1500,14 @@ async def reconcile_container_liveness(now: Optional[float] = None) -> List[str]
 
     async def bounded(instance_id: int, key: str) -> Optional[str]:
         try:
-            return await asyncio.wait_for(_reconcile_one(instance_id, current), timeout=RECONCILE_INSTANCE_TIMEOUT_SECONDS)
+            return await asyncio.wait_for(
+                _reconcile_one(instance_id, current), timeout=RECONCILE_INSTANCE_TIMEOUT_SECONDS
+            )
         except asyncio.TimeoutError:
             state = _reconcile_state.get(key)
-            delay = min(RECONCILE_MAX_DELAY_SECONDS, state.delay * 2 if state and state.delay else RECONCILE_MIN_DELAY_SECONDS)
+            delay = min(
+                RECONCILE_MAX_DELAY_SECONDS, state.delay * 2 if state and state.delay else RECONCILE_MIN_DELAY_SECONDS
+            )
             _reconcile_state[key] = _ReconcileState(current + delay, delay, None)
             logger.warning(
                 f"[保活] 实例 {key} 的容器检查 / 拉起超过 {RECONCILE_INSTANCE_TIMEOUT_SECONDS:.0f}s 未返回，放弃本轮（{delay:.0f}s 后重试）",
@@ -1315,7 +1597,9 @@ async def _audit_one_container(docker: aiodocker.Docker, item: DockerContainer, 
             "请在控制台把该实例的容器「删除」再「创建」一次（数据目录保留）",
         )
         return
-    logger.warning(f"[RestartPolicy] 已把 NapCat 容器 {name!r}（实例 {instance_key}）的 RestartPolicy 从 {policy_name} 改成 no，改由 NA 经 docker-guard 保活")
+    logger.warning(
+        f"[RestartPolicy] 已把 NapCat 容器 {name!r}（实例 {instance_key}）的 RestartPolicy 从 {policy_name} 改成 no，改由 NA 经 docker-guard 保活"
+    )
 
     instance = await DBAdapterInstance.filter(instance_key=instance_key).exclude(status="deleted").first()
     if instance is not None and not read_container_metadata(instance).desired_state:
@@ -1560,8 +1844,12 @@ def build_managed_entry(instance: DBAdapterInstance) -> NetworkEntry:
     `NEKRO_SELF_HOSTNAME=${NEKRO_SELF_HOSTNAME:-${INSTANCE_NAME:-}nekro_agent}`（逐字等于容器名），
     「部署前缀」与「反连地址可解析」同时成立（`tests/test_compose_self_hostname.py` 钉住）。
     端口走 `resolve_self_listen_port()`。
+
+    NA 在 Docker 里、本进程已经探测过自己所在的网络时（建 / 重启容器前都会探测），主机名以探测结果为准
+    （`resolved_self_hostname()`）：配置的名字在那张网络上解析不到时改用 NA 的容器名，见
+    `select_self_host_on_network`。
     """
-    host = resolve_self_hostname()
+    host = resolved_self_hostname()
     return NetworkEntry(
         type=MANAGED_ENTRY_TYPE,
         name=MANAGED_ENTRY_NAME,
@@ -1704,7 +1992,9 @@ def _validate_entry_shape(entry: NetworkEntry, index: int) -> None:
     """单条配置的结构校验：名称合法、client 有合法 url、server 有合法端口"""
     label = f"第 {index + 1} 条连接"
     if not _ENTRY_NAME_PATTERN.match(entry.name.strip()):
-        raise ValidationError(reason=f"{label}的名称 '{entry.name}' 非法，仅允许字母、数字、下划线、点与短横线，最长 64 位")
+        raise ValidationError(
+            reason=f"{label}的名称 '{entry.name}' 非法，仅允许字母、数字、下划线、点与短横线，最长 64 位"
+        )
     if entry.heart_interval_ms <= 0 or entry.reconnect_interval_ms <= 0:
         raise ValidationError(reason=f"{label}的心跳间隔与重连间隔必须为正整数")
 
@@ -1725,7 +2015,9 @@ def _validate_entry_shape(entry: NetworkEntry, index: int) -> None:
             reason=f"{label}的地址 '{entry.url}' 非法，必须是完整的 {' / '.join(f'{s}://' for s in schemes)} 地址"
         ) from e
     if parsed.scheme.lower() not in schemes or not parsed.hostname:
-        raise ValidationError(reason=f"{label}的地址 '{entry.url}' 非法，必须是完整的 {' / '.join(f'{s}://' for s in schemes)} 地址")
+        raise ValidationError(
+            reason=f"{label}的地址 '{entry.url}' 非法，必须是完整的 {' / '.join(f'{s}://' for s in schemes)} 地址"
+        )
 
 
 def _split_outbound_client_url(url: str) -> Tuple[str, str, Optional[int]]:
@@ -1811,8 +2103,10 @@ async def _validate_entries(entries: List[NetworkEntry]) -> None:
         _validate_entry_shape(entry, index)
 
         name = entry.name.strip()
-        if not entry.managed_by_nekro and entry.type == MANAGED_ENTRY_TYPE and (
-            name == MANAGED_ENTRY_NAME or name in LEGACY_MANAGED_ENTRY_NAMES
+        if (
+            not entry.managed_by_nekro
+            and entry.type == MANAGED_ENTRY_TYPE
+            and (name == MANAGED_ENTRY_NAME or name in LEGACY_MANAGED_ENTRY_NAMES)
         ):
             raise ValidationError(reason=f"名称 '{name}' 由 NekroAgent 托管连接保留，请为自建连接换一个名称")
 
@@ -1906,8 +2200,13 @@ async def resync_network_config(instance: DBAdapterInstance) -> None:
     用于创建 / 重启容器：托管条目按最新部署参数（服务名、端口、令牌）重建，用户自建的
     连接一条不动地带过去。不重跑出站地址校验——那是写入时的准入检查，重启时再做一次
     只会让一次临时 DNS 故障变成重启失败。
+
+    落盘前先探测一次 NA 所在的网络（失败只记日志），托管条目的主机名才能用上探测结果；
+    账号已知时顺手补上 NapCat 的自动登录账号（`_write_auto_login_account`），重启后不用再扫码。
     """
     _require_builtin_napcat(instance)
+    await _probe_network_target_quietly()
+    _write_auto_login_account(instance)
     current = await read_network_config(instance)
     entries = _normalize_entries(instance, current.entries)
     _persist_network_config(instance, current.model_copy(update={"entries": entries}))
@@ -1939,7 +2238,8 @@ class _LoginStatusPayload(BaseModel):
 
 
 class _QuickLoginEntry(BaseModel):
-    uin: str = ""
+    # 与 `_QQLoginInfoPayload.uin` 同理：上游可能给 JSON number，按 str 严格校验会整条抛错
+    uin: Union[int, str] = ""
     isQuickLogin: bool = False
 
 
@@ -1959,6 +2259,34 @@ class _QQLoginInfoPayload(BaseModel):
     uin: Union[int, str] = ""
     nick: str = ""
     online: Optional[bool] = None
+
+
+def _write_auto_login_account(instance: DBAdapterInstance) -> bool:
+    """把实例绑定的账号写进 NapCat `webui.json` 的自动登录账号，返回这次有没有改文件
+
+    只合并这一个键、其余原样保留（令牌等）；文件还不存在（容器第一次启动前）或不是合法 JSON 时什么都不做——
+    前者由建容器时的 `ACCOUNT` 环境变量兜住，后者不该由 NA 去「修」。写入用临时文件 + 替换，NapCat 读不到半截文件。
+    任何失败只记日志：这是「重启后免扫码」的便利，不能让绑定或重启失败。
+    """
+    account = instance.provider_account_id.strip()
+    if not account.isdigit():
+        return False
+    path = get_napcat_config_dir(instance.instance_key) / "webui.json"
+    try:
+        if not path.is_file():
+            return False
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict) or parsed.get(NAPCAT_AUTO_LOGIN_KEY) == account:
+            return False
+        parsed[NAPCAT_AUTO_LOGIN_KEY] = account
+        temp = path.with_name(f".{path.name}.nekro-tmp")
+        temp.write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp, path)
+    except (OSError, ValueError) as e:
+        logger.warning(f"把账号 {account} 写进实例 {instance.instance_key} 的 NapCat 自动登录配置失败: {e}")
+        return False
+    logger.info(f"已把账号 {account} 写进实例 {instance.instance_key} 的 NapCat 自动登录配置，容器重启后自动登录")
+    return True
 
 
 def _read_webui_token(instance_key: str) -> str:
@@ -2095,11 +2423,57 @@ async def _webui_session(
         return
     base_url = await _webui_base_url(instance)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        credential = await _webui_login(client, base_url, token)
+        credential = await _cached_webui_credential(client, instance.instance_key, base_url, token)
         if not credential:
             yield None
             return
         yield client, base_url, credential
+
+
+WEBUI_CREDENTIAL_TTL_SECONDS = 20 * 60
+"""WebUI 凭证在 NA 这边最多复用多久（到期或校验不过就重新登录）"""
+
+_webui_credentials: Dict[str, Tuple[str, str, str, float]] = {}
+"""实例标识 -> (WebUI 令牌摘要, 基地址, 凭证, 到期 monotonic)"""
+
+
+async def _cached_webui_credential(client: httpx.AsyncClient, instance_key: str, base_url: str, token: str) -> str:
+    """取一个可用的 WebUI 凭证：缓存里有、令牌与地址没变、`/api/auth/check` 还认它就复用，否则重新登录
+
+    ## 为什么要缓存
+
+    NapCat WebUI 对 `/api/auth/login` 有频率限制（`webui.json` 的 `loginRate`，每分钟几次）。之前每一次调用都
+    重新登录，而扫码弹窗每 3 秒轮询一次：登录很快被限流，于是 WebUI「不可用」——二维码退回去从容器日志里抠
+    （可能是重启前的旧码），快速登录直接报「NapCat WebUI 不可用」（500）。校验凭证不走登录接口，不受这个限制。
+    """
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cached = _webui_credentials.get(instance_key)
+    if cached is not None:
+        cached_digest, cached_base, credential, expires = cached
+        if cached_digest == digest and cached_base == base_url and time.monotonic() < expires:
+            if await _webui_credential_valid(client, base_url, credential):
+                return credential
+        _webui_credentials.pop(instance_key, None)
+    credential = await _webui_login(client, base_url, token)
+    if credential:
+        _webui_credentials[instance_key] = (
+            digest,
+            base_url,
+            credential,
+            time.monotonic() + WEBUI_CREDENTIAL_TTL_SECONDS,
+        )
+    return credential
+
+
+async def _webui_credential_valid(client: httpx.AsyncClient, base_url: str, credential: str) -> bool:
+    """`POST /api/auth/check`：NapCat 认不认这个凭证（接口不存在、网络失败一律按不认，退回重新登录）"""
+    envelope = await _webui_call(client, base_url, "POST", "/api/auth/check", credential)
+    return envelope is not None and envelope.code == 0
+
+
+def forget_webui_credential(instance_key: str) -> None:
+    """容器重建 / 删除之后，缓存的凭证对新容器无效"""
+    _webui_credentials.pop(instance_key, None)
 
 
 # ---------------------------------------------------------------------------
@@ -2173,6 +2547,11 @@ async def bind_login_account(instance: DBAdapterInstance, account_id: str) -> bo
     写之前过一遍 `find_account_binding_conflict`，判据与创建/改绑侧完全相同。冲突时**不写**
     并留一条 WARNING：此时正确的出路是认领流程（人来决定历史归谁），不是让自动回写
     再造一行同账号的绑定。
+
+    唯一的例外：挡路的是**这次登录在入站链路上刚刚自动登记出来的待认领行**
+    （`_is_auto_registered_for_this_login`）——NapCat 连上之后十几秒才公布账号，入站推导等不到时
+    就会先登记出这么一行。这时直接走认领流程把它并进来（`_merge_auto_registered_login`），
+    不再要人工去点「并入」。
     """
     account = _normalize_account_id(account_id)
     if not account:
@@ -2180,7 +2559,7 @@ async def bind_login_account(instance: DBAdapterInstance, account_id: str) -> bo
 
     # 延迟导入：`instance_manager` 会反向 import 本模块（`build_instance_info` 取容器状态），
     # 模块级导入会成环
-    from nekro_agent.services.console.instance_manager import sync_account_binding_status
+    from nekro_agent.services.console.instance_manager import request_protocol_reconnect, sync_account_binding_status
 
     fresh = await DBAdapterInstance.get_or_none(id=instance.id)
     if fresh is None:
@@ -2190,6 +2569,8 @@ async def bind_login_account(instance: DBAdapterInstance, account_id: str) -> bo
     bound = fresh.provider_account_id.strip()
     if bound == account:
         await sync_account_binding_status(fresh)
+        if _is_builtin_napcat(fresh):
+            _write_auto_login_account(fresh)
         return True
     if bound:
         logger.warning(
@@ -2209,6 +2590,8 @@ async def bind_login_account(instance: DBAdapterInstance, account_id: str) -> bo
         account,
         exclude_id=fresh.id,
     )
+    if holder is not None and _is_auto_registered_for_this_login(holder, account):
+        return await _merge_auto_registered_login(holder, fresh, account)
     if holder is not None:
         logger.warning(
             f"账号 {account} 已绑定到实例 '{holder.instance_key}'，跳过对 '{fresh.instance_key}' 的回写；"
@@ -2225,7 +2608,68 @@ async def bind_login_account(instance: DBAdapterInstance, account_id: str) -> bo
     # 账号绑定关系变了就必须让入站路由缓存失效，与 `update_instance` 同一条规矩
     clear_instance_cache()
     await sync_account_binding_status(fresh)
+    if _is_builtin_napcat(fresh):
+        # 容器下次启动（重启 / 宿主重启）时用登录缓存自动登上，不用再扫码
+        _write_auto_login_account(fresh)
+    # 协议端若在回写之前就连上来了（握手时账号还没绑定），那条连接上超级用户命令判不可信：断开让它重连
+    request_protocol_reconnect(fresh)
     logger.info(f"内置 NapCat 登录成功，已把账号 {account} 回写到实例 {fresh.instance_key}")
+    return True
+
+
+def _is_auto_registered_for_this_login(holder: DBAdapterInstance, account: str) -> bool:
+    """挡住回写的那一行，是不是这次登录在入站链路上刚刚自动登记出来的待认领行
+
+    三条都要满足：它还是待认领、账号就是这个号、本进程在窗口内亲手为这个号登记的就是它
+    （`core/instance.py:was_auto_registered_recently`）。调用方此刻手里还有第四条：发起登录的内置容器
+    自己答出登录的就是这个号——同一个号同时只能在一处登录，所以这一行的连接就是这台容器的。
+    任何一条不满足都按老规矩拒绝回写、交给人工认领。
+    """
+    from nekro_agent.adapters.onebot_v11.core.instance import was_auto_registered_recently
+
+    return (
+        holder.status.strip().lower() == "unclaimed"
+        and holder.provider_account_id.strip() == account
+        and was_auto_registered_recently(account, holder.instance_key)
+    )
+
+
+async def _merge_auto_registered_login(holder: DBAdapterInstance, target: DBAdapterInstance, account: str) -> bool:
+    """把这次登录自动登记出来的待认领行并进发起登录的内置实例（与总后台「并入既有实例」同一条路径）
+
+    之前这里只能拒绝：NapCat 连上之后十几秒才公布账号，入站推导等不到就先登记成 `ob{QQ}`，之后扫码轮询
+    拿到账号回写时被「已绑定到 ob{QQ}」挡住，只能人工并入。待认领行刚登记出来，没有人为它做过任何决定，
+    历史（若已经有几条消息）随并入一起搬过去。并入失败（例如某个频道搬不动）就留给人工，返回 False。
+    """
+    from nekro_agent.adapters.onebot_v11.core.instance import forget_auto_registration
+    from nekro_agent.services.console.instance_manager import adopt_unclaimed_instance
+
+    try:
+        outcome = await adopt_unclaimed_instance(
+            holder,
+            target,
+            delete_ssh_credentials=True,
+            delete_plugin_settings=True,
+            delete_config_overrides=True,
+            actor="内置 NapCat 登录归属",
+        )
+    except Exception as e:  # noqa: BLE001 - 并不进去就按老规矩留给人工，不能让扫码轮询 / 入站链路报错
+        logger.warning(
+            f"账号 {account} 的待认领行 {holder.instance_key} 自动并入 {target.instance_key} 失败，请在总后台手动并入: "
+            f"{type(e).__name__}: {e}",
+        )
+        return False
+    if not outcome.account_moved:
+        logger.warning(
+            f"账号 {account} 的待认领行 {holder.instance_key} 自动并入 {target.instance_key} 没有完成（有会话没搬动），"
+            "请在总后台重试并入",
+        )
+        return False
+    forget_auto_registration(account)
+    _write_auto_login_account(outcome.target)
+    logger.info(
+        f"内置 NapCat 登录成功：账号 {account} 先被登记成待认领行 {holder.instance_key}，已自动并入 {target.instance_key}"
+    )
     return True
 
 
@@ -2287,49 +2731,90 @@ async def claim_account_from_builtin_login(adapter_key: str, account_id: str) ->
     for index, delay in enumerate((0.0, *LOGIN_ATTRIBUTION_RETRY_DELAYS)):
         if delay:
             await asyncio.sleep(delay)
-
-        candidates = await _list_login_attribution_candidates(adapter_key)
-        if not candidates:
-            return None
-
-        probed = await asyncio.gather(
-            *(read_container_login_account(candidate) for candidate in candidates),
-            return_exceptions=True,
-        )
-
-        matched: List[DBAdapterInstance] = []
-        pending = False
-        for candidate, result in zip(candidates, probed, strict=True):
-            if isinstance(result, BaseException):
-                logger.warning(f"读取实例 {candidate.instance_key} 的登录账号失败: {result}")
-                pending = True
-                continue
-            if result == account:
-                matched.append(candidate)
-            elif not result:
-                # 容器不可达、或登录收尾还没公布账号 —— 两者都值得再等一拍
-                pending = True
-
-        if len(matched) == 1:
-            owner = matched[0]
-            if not await bind_login_account(owner, account):
-                return None
-            # 手上这份候选快照是遍历开始时读的，账号列还是空的；回读一行交出去，
-            # 免得调用方拿着一个"看起来没绑账号"的对象继续往下走
-            return await DBAdapterInstance.get_or_none(id=owner.id)
-        if len(matched) > 1:
-            logger.warning(
-                f"账号 {account} 同时被多个内置容器报告为已登录，无法确定归属，按未认领协议端处理: "
-                f"{[item.instance_key for item in matched]}",
-            )
-            return None
-        if not pending:
-            # 候选全都明确答出了别的账号，再等也不会变
+        verdict, owner = await _attribute_login_once(adapter_key, account)
+        if verdict == _ATTRIBUTION_PENDING:
+            continue
+        if verdict == _ATTRIBUTION_SETTLED:
             logger.debug(f"账号 {account} 未匹配到任何内置 NapCat 容器（第 {index + 1} 轮，无待定候选）")
-            return None
+        return owner
 
     logger.debug(f"账号 {account} 在全部重试轮次内都未匹配到内置 NapCat 容器")
     return None
+
+
+_ATTRIBUTION_DONE = "done"
+"""有了结论：唯一命中（已尝试回写）、没有候选、或多个容器报同一个号"""
+_ATTRIBUTION_PENDING = "pending"
+"""还有候选答不上（容器不可达 / 登录收尾还没公布账号），值得再等"""
+_ATTRIBUTION_SETTLED = "settled"
+"""候选全都明确答出了别的账号，再等也不会变"""
+
+LOGIN_FOLLOW_UP_INTERVAL_SECONDS = 3.0
+LOGIN_FOLLOW_UP_WINDOW_SECONDS = 120.0
+"""登记成待认领之后的后台跟进：每隔几秒问一轮，最多跟这么久（实测 NapCat 连上之后约 17 秒才公布账号）"""
+
+
+async def _attribute_login_once(adapter_key: str, account: str) -> Tuple[str, Optional[DBAdapterInstance]]:
+    """问一轮全部候选容器「你登录的是不是这个号」，唯一命中就回写；返回 (结论, 回写成功的实例)"""
+    candidates = await _list_login_attribution_candidates(adapter_key)
+    if not candidates:
+        return _ATTRIBUTION_DONE, None
+
+    probed = await asyncio.gather(
+        *(read_container_login_account(candidate) for candidate in candidates),
+        return_exceptions=True,
+    )
+
+    matched: List[DBAdapterInstance] = []
+    pending = False
+    for candidate, result in zip(candidates, probed, strict=True):
+        if isinstance(result, BaseException):
+            logger.warning(f"读取实例 {candidate.instance_key} 的登录账号失败: {result}")
+            pending = True
+            continue
+        if result == account:
+            matched.append(candidate)
+        elif not result:
+            # 容器不可达、或登录收尾还没公布账号 —— 两者都值得再等一拍
+            pending = True
+
+    if len(matched) == 1:
+        owner = matched[0]
+        if not await bind_login_account(owner, account):
+            return _ATTRIBUTION_DONE, None
+        # 手上这份候选快照是遍历开始时读的，账号列还是空的；回读一行交出去，
+        # 免得调用方拿着一个"看起来没绑账号"的对象继续往下走
+        return _ATTRIBUTION_DONE, await DBAdapterInstance.get_or_none(id=owner.id)
+    if len(matched) > 1:
+        logger.warning(
+            f"账号 {account} 同时被多个内置容器报告为已登录，无法确定归属，按未认领协议端处理: "
+            f"{[item.instance_key for item in matched]}",
+        )
+        return _ATTRIBUTION_DONE, None
+    return (_ATTRIBUTION_PENDING if pending else _ATTRIBUTION_SETTLED), None
+
+
+async def follow_up_builtin_login(adapter_key: str, account_id: str) -> Optional[DBAdapterInstance]:
+    """协议端已经被登记成待认领之后，在后台接着等「某个内置 NapCat 公布它登录的是这个号」
+
+    入站链路上的归属推导只等得起几秒（`LOGIN_ATTRIBUTION_BUDGET_SECONDS`），而 NapCat 先开反向 WS、
+    后公布登录账号，实测差十几秒。等不到时 `resolve_instance_key` 先登记成 `ob{QQ}`，再排这个后台任务：
+    每 `LOGIN_FOLLOW_UP_INTERVAL_SECONDS` 问一轮，等到唯一命中就回写——回写时挡路的正是刚登记的那一行，
+    `bind_login_account` 会把它自动并进发起登录的实例。没有候选 / 候选都答了别的号时立刻结束。
+    扫码弹窗开着时它的轮询会更早做成同一件事，两边共用 `bind_login_account`，谁先到都只落一次。
+    """
+    account = _normalize_account_id(account_id)
+    if not account:
+        return None
+    deadline = time.monotonic() + LOGIN_FOLLOW_UP_WINDOW_SECONDS
+    while True:
+        await asyncio.sleep(LOGIN_FOLLOW_UP_INTERVAL_SECONDS)
+        verdict, owner = await _attribute_login_once(adapter_key, account)
+        if verdict != _ATTRIBUTION_PENDING:
+            return owner
+        if time.monotonic() >= deadline:
+            logger.info(f"账号 {account} 在 {LOGIN_FOLLOW_UP_WINDOW_SECONDS:.0f}s 内都没有内置 NapCat 认领，保持待认领")
+            return None
 
 
 # ---------------------------------------------------------------------------
@@ -2379,45 +2864,114 @@ async def get_login_qrcode(instance: DBAdapterInstance) -> LoginQrCodeResponse:
         if session is not None:
             client, base_url, credential = session
 
-            # CheckLoginStatus 同时给出登录态与二维码链接，NapCat 并没有独立的取二维码接口
+            # CheckLoginStatus 同时给出登录态与二维码链接
             status = await _webui_call(client, base_url, "POST", "/api/QQLogin/CheckLoginStatus", credential)
             if status is not None and status.code == 0 and isinstance(status.data, dict):
                 login_status = _LoginStatusPayload.model_validate(status.data)
                 if login_status.isLogin:
+                    # 「已登录」以容器答得出账号为准：`isLogin` 先变真、账号后公布，中间那几秒不能报成功
                     account = await _read_login_uin(client, base_url, credential)
-                    bound = await bind_login_account(instance, account) if account else False
+                    if not account:
+                        return LoginQrCodeResponse(message="扫码已确认，NapCat 正在完成登录，请稍候…")
+                    bound = await bind_login_account(instance, account)
                     return LoginQrCodeResponse(
-                        message=f"账号 {account} 已登录并绑定到本实例" if bound else "账号已登录，无需扫码",
+                        message=f"账号 {account} 已登录并绑定到本实例" if bound else f"账号 {account} 已登录，无需扫码",
                         bound_account_id=account if bound else "",
+                        logged_in_account_id=account,
                     )
                 if login_status.qrcodeurl:
-                    # loginError 常见取值是"二维码已过期，请刷新"，此时 NapCat 会自行重新出码，
-                    # 原样透出让用户知道该点刷新，而不是干等
+                    # loginError 常见取值是"二维码已过期，请刷新"：原样透出，并标出「要刷新」
                     message = login_status.loginError or "请使用手机 QQ 扫码登录"
                     return LoginQrCodeResponse(
                         available=True,
                         qrcode_url=login_status.qrcodeurl,
                         message=message,
+                        qrcode_expired=bool(login_status.loginError),
+                    )
+                if login_status.loginError:
+                    # 没有码、只有错误：连续几次没人扫之后 NapCat 会停在这里，不会自己再出码
+                    return LoginQrCodeResponse(
+                        message=f"{login_status.loginError}（点「刷新二维码」重新出码）",
+                        qrcode_expired=True,
                     )
 
-    # 兜底：WebUI 不可用（令牌未生成 / 接口形态变化）时从日志提取
-    log_lines = await _read_container_logs(instance, tail=QRCODE_LOG_SCAN_LINES)
+    # 兜底：WebUI 不可用（令牌未生成 / 接口形态变化）时从日志提取。只看**这次启动以来**的日志：
+    # 容器重启之后旧日志还在，之前会把重启前那张早就失效的码当成可扫的码交出去
+    log_lines = await _read_container_logs(instance, tail=QRCODE_LOG_SCAN_LINES, since_start=True)
     qrcode_url = _extract_qrcode_url_from_logs(log_lines)
     if qrcode_url:
         return LoginQrCodeResponse(
             available=True,
             qrcode_url=qrcode_url,
-            message="已从容器日志提取二维码链接",
+            message="已从容器日志提取二维码链接（可能已过期，扫不上就点「刷新二维码」）",
         )
 
-    return LoginQrCodeResponse(message="暂时无法获取二维码，请稍后重试或检查 NapCat WebUI 是否就绪")
+    return LoginQrCodeResponse(message="二维码还没生成。容器刚启动时要等十几秒；一直没有就点「刷新二维码」")
 
 
-async def _read_container_logs(instance: DBAdapterInstance, tail: int) -> List[str]:
-    """读取容器日志；失败返回空列表，不打断调用方"""
+async def refresh_login_qrcode(instance: DBAdapterInstance) -> str:
+    """让 NapCat 重新出一张二维码，返回给用户看的说明
+
+    NapCat 连续换几次码没人扫之后会停下来，之后既不出新码、轮询也拉不到；之前「刷新二维码」只是让前端再
+    轮询一次，于是只能去重启容器。现在按顺序：
+
+    1. 已经登录了：如实回答，什么都不动；
+    2. 请 WebUI 重新出码（`/api/QQLogin/RefreshQRcode`，较新的 NapCat 有这个接口）；
+    3. 接口没有 / 不成功：重启容器，让 NapCat 从头走一遍登录流程（重启前照常重新下发网络配置），并告诉用户。
+    """
+    _require_builtin_napcat(instance)
+
+    info = await get_container_info(instance)
+    if info is None or info.state == ContainerState.ABSENT:
+        raise NapCatStateError(
+            operation_zh="刷新二维码",
+            operation_en="Refreshing the QR code",
+            reason_zh="容器不存在，请先创建容器",
+            reason_en="the container does not exist; create it first",
+        )
+
+    if info.state == ContainerState.RUNNING:
+        async with _webui_session(instance) as session:
+            if session is not None:
+                client, base_url, credential = session
+                account = await _read_login_uin(client, base_url, credential)
+                if account:
+                    await bind_login_account(instance, account)
+                    return f"账号 {account} 已经登录，不需要刷新二维码"
+                refreshed = await _webui_call(client, base_url, "POST", "/api/QQLogin/RefreshQRcode", credential)
+                if refreshed is not None and refreshed.code == 0:
+                    return "已请 NapCat 重新出码，几秒后显示新二维码"
+
+    await restart_container(instance)
+    logger.info(f"实例 {instance.instance_key} 的 NapCat 扫码流程已停，已重启容器重新出码")
+    return "NapCat 的扫码流程已经停了，已重启容器重新出码；大约半分钟后出现新二维码"
+
+
+def docker_time_to_epoch(raw: Any) -> Optional[int]:
+    """Docker 的 RFC3339 时间戳（可带纳秒）→ Unix 秒；零时间、缺失、解析不了返回 None"""
+    text = normalize_docker_time(raw)
+    if text is None:
+        return None
     try:
-        async with _owned_container(instance.instance_key) as (container, _info):
-            return list(await container.log(stdout=True, stderr=True, tail=tail))
+        parsed = datetime.strptime(text[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return int(parsed.timestamp())
+
+
+async def _read_container_logs(instance: DBAdapterInstance, tail: int, *, since_start: bool = False) -> List[str]:
+    """读取容器日志；失败返回空列表，不打断调用方
+
+    `since_start=True` 只要这次启动以来的日志（Docker 的日志跨重启保留，旧的二维码链接还在里面）。
+    """
+    try:
+        async with _owned_container(instance.instance_key) as (container, info):
+            kwargs: Dict[str, Any] = {"stdout": True, "stderr": True, "tail": tail}
+            if since_start:
+                started = docker_time_to_epoch((info.get("State") or {}).get("StartedAt"))
+                if started is not None:
+                    kwargs["since"] = started
+            return list(await container.log(**kwargs))
     except (DockerError, OSError, NotFoundError, PermissionDeniedError) as e:
         logger.warning(f"读取实例 {instance.instance_key} 容器日志失败: {e}")
         return []
@@ -2447,26 +3001,51 @@ async def quick_login(instance: DBAdapterInstance) -> str:
 
     info = await get_container_info(instance)
     if info is None or info.state != ContainerState.RUNNING:
-        raise OperationFailedError(operation="快速登录", detail="容器未运行")
+        raise _quick_login_error("容器没有在运行，请先启动容器", "the container is not running; start it first")
 
     async with _webui_session(instance) as session:
         if session is None:
-            raise OperationFailedError(operation="快速登录", detail="NapCat WebUI 不可用")
+            raise _quick_login_error(
+                "连不上 NapCat 的 WebUI。容器可能刚启动、还没就绪，稍等十几秒再试；一直不行就重启容器",
+                "cannot reach NapCat's WebUI. The container may still be starting; wait a few seconds and retry, "
+                "or restart the container",
+            )
         client, base_url, credential = session
 
-        uin = instance.provider_account_id.strip()
-        if not uin:
-            listing = await _webui_call(client, base_url, "GET", "/api/QQLogin/GetQuickLoginListNew", credential)
-            if listing is not None and listing.code == 0 and isinstance(listing.data, list):
-                for raw in listing.data:
-                    if not isinstance(raw, dict):
-                        continue
+        # 已经登录了：NapCat 会以「已登录」拒绝快速登录，之前这一步直接报 500。现在如实回答并顺手回写
+        current = await _read_login_uin(client, base_url, credential)
+        if current:
+            bound = await bind_login_account(instance, current)
+            return f"账号 {current} 已经登录" + ("，并已绑定到本实例" if bound else "")
+
+        cached_accounts: Optional[List[str]] = None
+        listing = await _webui_call(client, base_url, "GET", "/api/QQLogin/GetQuickLoginListNew", credential)
+        if listing is not None and listing.code == 0 and isinstance(listing.data, list):
+            cached_accounts = []
+            for raw in listing.data:
+                if not isinstance(raw, dict):
+                    continue
+                try:
                     entry = _QuickLoginEntry.model_validate(raw)
-                    if entry.isQuickLogin and entry.uin:
-                        uin = entry.uin
-                        break
+                except ValueError:
+                    continue
+                entry_uin = _normalize_account_id(entry.uin)
+                if entry.isQuickLogin and entry_uin:
+                    cached_accounts.append(entry_uin)
+
+        uin = instance.provider_account_id.strip()
+        if uin and cached_accounts is not None and uin not in cached_accounts:
+            raise _quick_login_error(
+                f"账号 {uin} 在容器里没有可用的登录缓存（可能已过期或被清掉），请扫码登录",
+                f"account {uin} has no usable login cache in the container (it may have expired); scan the QR code instead",
+            )
+        if not uin and cached_accounts:
+            uin = cached_accounts[0]
         if not uin:
-            raise OperationFailedError(operation="快速登录", detail="没有可用的历史登录账号，请先扫码登录")
+            raise _quick_login_error(
+                "容器里没有可用的历史登录账号，请先扫码登录",
+                "there is no cached account in the container; scan the QR code first",
+            )
 
         result = await _webui_call(
             client,
@@ -2476,16 +3055,35 @@ async def quick_login(instance: DBAdapterInstance) -> str:
             credential,
             json_body={"uin": uin},
         )
-        if result is None or result.code != 0:
-            detail = result.message if result is not None else "NapCat 无响应"
-            raise OperationFailedError(operation="快速登录", detail=detail)
+        if result is None:
+            raise NapCatOperationError(
+                operation_zh="快速登录",
+                operation_en="Quick login",
+                reason_zh="NapCat 没有响应，稍后再试；一直不行就重启容器",
+                reason_en="NapCat did not respond; retry later or restart the container",
+            )
+        if result.code != 0:
+            said = result.message or f"code={result.code}"
+            raise NapCatOperationError(
+                operation_zh="快速登录",
+                operation_en="Quick login",
+                reason_zh=f"NapCat 拒绝了快速登录（{said}）。登录缓存可能已失效，请扫码登录",
+                reason_en=f"NapCat refused the quick login ({said}). The login cache may have expired; scan the QR code instead",
+                detail=said,
+            )
 
         # 只认容器自己答出来的账号；答不上（登录还在途）就不写，见 docstring
         confirmed = await _read_login_uin(client, base_url, credential)
 
     bound = await bind_login_account(instance, confirmed) if confirmed else False
 
-    logger.info(f"实例 {instance.instance_key} 已通过快速登录恢复账号 {uin}")
+    logger.info(f"实例 {instance.instance_key} 已触发账号 {uin} 的快速登录")
     if bound:
-        return f"已触发账号 {confirmed} 的快速登录，并已绑定到本实例"
-    return f"已触发账号 {uin} 的快速登录"
+        return f"账号 {confirmed} 已快速登录，并已绑定到本实例"
+    return f"已请求账号 {uin} 快速登录，登录完成需要十几秒，稍后看连接状态"
+
+
+def _quick_login_error(reason_zh: str, reason_en: str) -> NapCatStateError:
+    return NapCatStateError(
+        operation_zh="快速登录", operation_en="Quick login", reason_zh=reason_zh, reason_en=reason_en
+    )

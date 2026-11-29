@@ -82,6 +82,9 @@ class PlatformSendSegmentType(str, Enum):
     AT = "at"
     IMAGE = "image"  # 以图片/富文本形式发送
     FILE = "file"  # 以文件上传形式发送
+    # 以可播放的视频消息发送。只有 `supports_video_segments()` 为真的适配器会收到它，
+    # 其余适配器在发送前由通用消息服务统一换成 FILE（见 `video_segments_as_files`）
+    VIDEO = "video"
 
 
 class PlatformAtSegment(BaseModel):
@@ -103,7 +106,7 @@ class PlatformSendSegment(BaseModel):
     at_info: Optional[PlatformAtSegment] = Field(default=None, description="@ 信息（仅当 type=AT 时有效）")
     file_path: Optional[str] = Field(
         default=None,
-        description="文件路径（仅当 type=IMAGE/FILE 时有效，已转换为协议端可访问的路径）",
+        description="文件路径（仅当 type=IMAGE/FILE/VIDEO 时有效，已转换为协议端可访问的路径）",
     )
 
 
@@ -113,12 +116,30 @@ class PlatformSendRequest(BaseModel):
     协议端根据 segments 中每个消息段的 type 来决定具体的发送方式：
     - FILE: 文件上传模式
     - IMAGE: 图片/富文本模式
+    - VIDEO: 可播放的视频消息（只有声明支持的适配器才会收到）
     - TEXT/AT: 普通文本消息
     """
 
     chat_key: str = Field(..., description="聊天标识")
     segments: List[PlatformSendSegment] = Field(default=[], description="消息段列表")
     ref_msg_id: Optional[str] = Field(default=None, description="引用消息ID")
+
+
+def video_segments_as_files(request: PlatformSendRequest) -> PlatformSendRequest:
+    """把请求里的 VIDEO 段换成 FILE 段；没有 VIDEO 段时原样返回同一个对象
+
+    给不支持视频消息的适配器用：各适配器对不认识的段类型处理不一（有的跳过、有的记一行日志就丢了），
+    统一换成它们都会发的「文件」，视频至少能作为文件送到。
+    """
+    if not any(PlatformSendSegmentType(segment.type) == PlatformSendSegmentType.VIDEO for segment in request.segments):
+        return request
+    segments = [
+        segment.model_copy(update={"type": PlatformSendSegmentType.FILE})
+        if PlatformSendSegmentType(segment.type) == PlatformSendSegmentType.VIDEO
+        else segment
+        for segment in request.segments
+    ]
+    return request.model_copy(update={"segments": segments})
 
 
 class PlatformSendResponse(BaseModel):

@@ -23,6 +23,7 @@ from nekro_agent.api.schemas import AgentCtx
 from nekro_agent.core.config import CoreConfig
 from nekro_agent.models.db_chat_channel import DBChatChannel
 from nekro_agent.models.db_chat_message import DBChatMessage
+from nekro_agent.services import persona_stage
 from nekro_agent.services.affection.evaluator import MAX_TRANSCRIPT_MESSAGES
 from nekro_agent.services.affection.key import AffectionKey
 from nekro_agent.services.affection.milestones import REASON_REDACTED, clean_reason, maybe_record
@@ -110,6 +111,12 @@ _adjusted_at: Dict[Tuple[str, AffectionKey], float] = {}
 _renamed_at: Dict[Tuple[str, AffectionKey], float] = {}
 
 
+def _persona_name(_ctx: AgentCtx) -> str:
+    """客串说话的那一轮里程碑写她的名字；不是客串轮时为空串（调用方照旧取频道人设名）"""
+    speaker = persona_stage.cameo_for_token(str(getattr(_ctx, "one_time_code", "") or ""))
+    return speaker.name if speaker is not None else ""
+
+
 def _reset_for_tests() -> None:
     """清空两个冷却字典（测试用）"""
     _adjusted_at.clear()
@@ -146,6 +153,8 @@ class AdjustOutcome:
     stage: str = ""
     seconds: int = 0
     direction: str = ""
+    # 这一次调分跨了阶段，而且「记下称呼」这个方法此刻是提供给模型的：返回文字里提一句可以换称呼
+    suggest_call_name: bool = False
 
 
 @dataclass(frozen=True)
@@ -222,7 +231,14 @@ async def _prepare(_ctx: AgentCtx, user_id: str, *, self_text: str) -> Union[_Ta
             return f"[不能是你自己] {self_text}"
         return "[不在场] 这个人最近没在这里说过话"
 
-    scope = (await resolve_identity_scopes(channel, [account]))[account]
+    # 客串说话的那一轮写到她自己的好感键上（人设 ID 来自舞台状态，按本轮令牌取，不来自模型）；
+    # 主演轮与没开客串时调用形状不变，照旧按频道的生效人设
+    cameo_preset_id = persona_stage.cameo_preset_id_for_ctx(_ctx)
+    scope = (
+        (await resolve_identity_scopes(channel, [account]))[account]
+        if cameo_preset_id is None
+        else (await resolve_identity_scopes(channel, [account], preset_id=cameo_preset_id))[account]
+    )
     return _Target(
         chat_key=chat_key,
         user_id=account,
@@ -375,7 +391,7 @@ async def _adjust(_ctx: AgentCtx, user_id: str, delta: object, reason: object) -
             source=AffectionEventSource.TOOL,
             reason=reason_text,
             nickname=target.nickname,
-            persona_name=getattr(await target.channel.get_preset(), "name", "") or "",
+            persona_name=_persona_name(_ctx) or getattr(await target.channel.get_preset(), "name", "") or "",
             originals=originals,
             config=core_config,
             source_account=target.user_id,
@@ -393,6 +409,8 @@ async def _adjust(_ctx: AgentCtx, user_id: str, delta: object, reason: object) -
         amount=amount,
         effective=effective,
         stage=stage_label(snapshot.stage),
+        # 称呼方法关着时不提：让模型去找一个没给它的方法，只会多一次失败的调用
+        suggest_call_name=outcome.stage_before != outcome.stage_after and bool(cfg.CALL_NAME_ENABLED),
     )
 
 
@@ -451,7 +469,8 @@ def render_adjust(outcome: Union[AdjustOutcome, str]) -> str:
     if outcome.code == DONE:
         change = f"{outcome.effective:+d}"
         note = "" if outcome.effective == outcome.amount else f"（你给的是 {outcome.amount}，被单次上限或额度压低了）"
-        return f"[已调整] 对「{echo_inline(outcome.nickname)}」的好感 {change}{note}，现在的关系是「{outcome.stage}」"
+        hint = "。关系到了新的阶段，想换个称呼的话可以用 set_call_name 记下" if outcome.suggest_call_name else ""
+        return f"[已调整] 对「{echo_inline(outcome.nickname)}」的好感 {change}{note}，现在的关系是「{outcome.stage}」{hint}"
     if outcome.code == NO_CHANGE:
         return "[没有变化] delta 是 0，没有调整"
     if outcome.code == TOO_OFTEN:
@@ -518,7 +537,7 @@ async def adjust_affection(_ctx: AgentCtx, user_id: str = "", delta: int = 0, re
 
 @plugin.mount_sandbox_method(SandboxMethodType.BEHAVIOR, name="记下称呼", description="记下你以后怎么称呼某个人")
 async def set_call_name(_ctx: AgentCtx, user_id: str = "", call_name: str = "") -> str:
-    """记下你以后怎么称呼这个人（例如昵称、外号）。传空字符串表示不再特别称呼。
+    """记下你以后怎么称呼这个人（例如昵称、外号）。传空字符串表示不再特别称呼。别人要你换个叫法时，先自己判断合不合适、愿不愿意，再决定记不记。
 
     Args:
         user_id (str): 聊天记录里那个人的 id

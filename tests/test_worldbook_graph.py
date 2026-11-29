@@ -13,6 +13,9 @@
 - 关键词引用：纯文本关键词、大小写不敏感、自己不引用自己、正则与单字关键词不出边；
   限时改成 0 时接口照常返回并标 `references_truncated`。
 - `GET /worldbook/entries/{id}`：可读返回、别人实例 404、只读开放的平台方书能读。
+- 语义相近：只连进图的、有向量的条目；一对只一条边、端点按 id 升序；门槛取两本书各自
+  `vector_threshold` 与全局最低分的较大者；少于 2 条有向量的条目不查向量库；向量库连不上
+  与超时都标 `neighbors_unavailable`（超时还要记一次限频日志）；超过条数上限按分数截断。
 
 ## 数据
 
@@ -21,10 +24,16 @@
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Optional
 
+import httpx
 import pytest
+from qdrant_client import AsyncQdrantClient
+from qdrant_client import models as qdrant_models
+from qdrant_client.http.exceptions import UnexpectedResponse
 from tortoise import Tortoise
 
 from nekro_agent.models.db_adapter_instance import DBAdapterInstance
@@ -37,11 +46,13 @@ from nekro_agent.models.db_wb_book import DBWbBook
 from nekro_agent.models.db_wb_entry import DBWbEntry
 from nekro_agent.routers import worldbook as worldbook_router
 from nekro_agent.routers.worldbook import get_entry, get_worldbook_graph
-from nekro_agent.schemas.errors import NotFoundError, ValidationError
+from nekro_agent.schemas.errors import NeighborMinScoreRangeError, NotFoundError, ValidationError
 from nekro_agent.schemas.tenant import TenantRole
 from nekro_agent.schemas.worldbook import EntryItem, WorldbookGraphResponse
+from nekro_agent.services.memory import embedding_service as embedding_service_module
 from nekro_agent.services.user.role import Role
 from nekro_agent.services.worldbook import graph_view as graph_service
+from nekro_agent.services.worldbook import vectors
 
 ADAPTER = "onebot_v11"
 INSTANCE_OWN = "inst-atlas-alpha"
@@ -53,6 +64,38 @@ CHAT_FOREIGN = f"{ADAPTER}-{INSTANCE_FOREIGN}-group_beta"
 PRESET_SHARED = 17
 ACCOUNT_OWN = "account-alpha"
 T0 = datetime(2026, 2, 1, tzinfo=timezone.utc)
+
+
+@dataclass
+class NeighborEnv:
+    """语义近邻用例的内存 Qdrant；`queries` 记下它被请求了几次"""
+
+    client: AsyncQdrantClient
+    queries: list[Any] = field(default_factory=list)
+
+# 语义近邻用的假向量：主题字 → 维度，余弦相似度可预测
+DIMENSION = 8
+TOPIC_DIMENSIONS = {
+    "雪": 0,
+    "冰": 0,
+    "狼": 1,
+    "犬": 1,
+    "火": 2,
+    "海": 3,
+    "剑": 4,
+    "盾": 5,
+    "雨": 6,
+    "晴": 7,
+}
+
+
+def fake_vector(text: str) -> list[float]:
+    values = [0.01] * DIMENSION
+    for word, index in TOPIC_DIMENSIONS.items():
+        if word in text:
+            values[index] += 1.0
+    norm = math.sqrt(sum(value * value for value in values))
+    return [value / norm for value in values]
 
 
 def make_user(tenant_id: Optional[int]) -> DBUser:
@@ -154,6 +197,111 @@ async def graph_of(user: DBUser, **params: Any) -> WorldbookGraphResponse:
     }
     args.update(params)
     return await get_worldbook_graph(**args, _current_user=user)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_qdrant(monkeypatch: pytest.MonkeyPatch) -> None:
+    """默认让向量库「连不上」：既有用例不碰 Qdrant，语义近邻部分单独注入内存客户端"""
+
+    async def _unavailable() -> None:
+        return None
+
+    monkeypatch.setattr(graph_service, "get_qdrant_client", _unavailable)
+
+
+@pytest.fixture
+async def neighbor_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[NeighborEnv]:
+    """内存 Qdrant + 确定性嵌入：语义近邻用例共用
+
+    图谱这边不生成向量（不改同步范围），用例直接在集合里放点，`vector_hash` 由造数据时写。
+    """
+    monkeypatch.setattr(vectors, "get_memory_embedding_dimension", lambda: DIMENSION)
+    monkeypatch.setattr(vectors, "get_memory_embedding_model_group", lambda: "test-group")
+    client = AsyncQdrantClient(location=":memory:")
+
+    async def fake_batch(texts: list[str], **_kwargs: Any) -> list[list[float] | None]:
+        return [fake_vector(text) for text in texts]
+
+    async def fake_embed(text: str, **_kwargs: Any) -> list[float]:
+        return fake_vector(text)
+
+    monkeypatch.setattr(embedding_service_module, "embed_batch", fake_batch)
+    monkeypatch.setattr(embedding_service_module, "embed_text", fake_embed)
+
+    async def fake_get_client() -> AsyncQdrantClient:
+        return client
+
+    # 图谱与向量模块各自拿客户端：用例里两处都指向同一个内存实例
+    monkeypatch.setattr(graph_service, "get_qdrant_client", fake_get_client)
+    monkeypatch.setattr(vectors, "get_qdrant_client", fake_get_client)
+    monkeypatch.setattr(vectors, "_ready_signature", None)
+    queries: list[Any] = []
+    original = client.query_batch_points
+
+    async def counting(**kwargs: Any) -> Any:
+        queries.append(kwargs)
+        return await original(**kwargs)
+
+    monkeypatch.setattr(client, "query_batch_points", counting)
+    try:
+        yield NeighborEnv(client=client, queries=queries)
+    finally:
+        await client.close()
+
+
+async def seed_vectors(env: NeighborEnv, entries: list[tuple[DBWbEntry, str]]) -> None:
+    """给这些条目写 `vector_hash` 并按它们的正文主题放进向量集合"""
+    await seed_raw_vectors(env, [(entry, fake_vector(text)) for entry, text in entries])
+
+
+async def seed_raw_vectors(env: NeighborEnv, entries: list[tuple[DBWbEntry, list[float]]]) -> None:
+    """同上，但向量直接给：用例要精确控制相似度时用这一版"""
+    await vectors.ensure_collection(DIMENSION)
+    points: list[qdrant_models.PointStruct] = []
+    for entry, vector in entries:
+        entry.vector_hash = "synced"
+        await entry.save(update_fields=["vector_hash"])
+        points.append(
+            qdrant_models.PointStruct(
+                id=int(entry.id),
+                vector=vector,
+                payload={
+                    "entry_id": int(entry.id),
+                    "book_id": int(entry.book_id),
+                    "content_hash": "x",
+                    "payload_schema": vectors.PAYLOAD_SCHEMA,
+                },
+            ),
+        )
+    if points:
+        await env.client.upsert(collection_name=vectors.COLLECTION, points=points)
+
+
+def tie_vector(fraction: float) -> list[float]:
+    """与 `[1, 0, …]` 的余弦相似度等于 `fraction` 的向量（放在第 2 个维度上）"""
+    other = math.sqrt(max(0.0, 1.0 - fraction * fraction))
+    return [fraction, other, *([0.0] * (DIMENSION - 2))]
+
+
+def angled_vector(score: float, axis: int) -> list[float]:
+    """与 `[1, 0, …]` 的余弦相似度正好等于 `score`，方向落在第 `axis` 维上
+
+    axis 不同的两条彼此几乎不相似：用例可以同时摆两条「与锚点够近、彼此不够近」的条目。
+    """
+    vector = [0.0] * DIMENSION
+    vector[0] = score
+    vector[axis] = math.sqrt(max(0.0, 1.0 - score * score))
+    return vector
+
+
+def neighbor_pairs(graph: WorldbookGraphResponse) -> list[tuple[str, str]]:
+    """语义相近边的端点对（按边 id 里的 a、b 拼回来，便于直接比对）"""
+    pairs: list[tuple[str, str]] = []
+    for edge in graph.edges:
+        if edge.edge_type != "semantic_neighbor":
+            continue
+        pairs.append((edge.source, edge.target))
+    return pairs
 
 
 def nodes_of(graph: WorldbookGraphResponse, kind: str) -> dict[str, Any]:
@@ -441,6 +589,25 @@ async def test_structure_and_binding_nodes(world: dict[str, Any]) -> None:
     assert len(entry_ids) == graph.entries_drawn
 
 
+async def test_a_person_bound_in_two_instances_lists_both(world: dict[str, Any]) -> None:  # noqa: ARG002
+    # 同一本书里绑定的方式不变，再在别的实例的书上绑同一个人：person 节点只建一个，
+    # 实例清单要把两本书所在的实例都收进来（平台方全局视图下才看得到两本）
+    await make_book(
+        "别的实例的个人设定",
+        scope_kind="person",
+        instance_key=INSTANCE_FOREIGN,
+        person_account=ACCOUNT_OWN,
+    )
+
+    graph = await graph_of(make_user(None))
+    person = nodes_of(graph, "person")[f"person-{ACCOUNT_OWN}"]
+
+    assert person.metadata["instances"] == [
+        {"adapter_key": ADAPTER, "instance_key": INSTANCE_OWN},
+        {"adapter_key": ADAPTER, "instance_key": INSTANCE_FOREIGN},
+    ]
+
+
 async def test_scope_tenant_and_platform(world: dict[str, Any]) -> None:
     tenant = make_user(TENANT_OWN)
     graph = await graph_of(tenant, instance_key=INSTANCE_OWN)
@@ -587,6 +754,328 @@ async def test_keyword_references_are_case_insensitive_and_timeout(
     timed_out = await graph_of(user, instance_key=INSTANCE_OWN, book_id=book.id)
     assert timed_out.references_truncated is True
     assert timed_out.node_count > 0
+
+
+class TestSemanticNeighbors:
+    """语义相近边：候选、阈值、批量查询、不可用 / 超时、条数截断与可见范围"""
+
+    async def test_close_entries_are_linked_and_unrelated_one_is_not(
+        self,
+        world: dict[str, Any],
+        neighbor_env: NeighborEnv,
+    ) -> None:
+        book = await make_book("语义组")
+        snow_a = await make_entry(book, uid=100, comment="雪原一", content="雪原上的狼群")
+        snow_b = await make_entry(book, uid=101, comment="雪原二", content="冰原上的狼群")
+        snow_c = await make_entry(book, uid=102, comment="雪原三", content="雪与冰的狼")
+        sea = await make_entry(book, uid=103, comment="海边", content="海上的船")
+        await seed_vectors(
+            neighbor_env,
+            [
+                (snow_a, "雪原上的狼群"),
+                (snow_b, "冰原上的狼群"),
+                (snow_c, "雪与冰的狼"),
+                (sea, "海上的船"),
+                (world["alpha"], "完全无关的甲乙丙"),
+                (world["beta"], "完全无关的丁戊己"),
+                (world["gamma"], "完全无关的庚辛壬"),
+                (world["constant"], "完全无关的常驻"),
+                (world["disabled"], "完全无关的停用"),
+                (world["quarantined"], "完全无关的隔离"),
+                (world["regex_entry"], "完全无关的正则"),
+                (world["short_key"], "完全无关的单字"),
+                (world["self_ref"], "完全无关的自引用"),
+                (world["starved"], "完全无关的饥饿"),
+                (world["platform_entry"], "完全无关的平台"),
+            ],
+        )
+
+        graph = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id)
+
+        pairs = neighbor_pairs(graph)
+        entry_ids = {snow_a.id, snow_b.id, snow_c.id}
+        expected = {
+            (f"entry-{small}", f"entry-{large}")
+            for index, small in enumerate(sorted(entry_ids))
+            for large in sorted(entry_ids)[index + 1 :]
+        }
+        assert set(pairs) == expected
+        assert not [pair for pair in pairs if f"entry-{sea.id}" in pair]
+        # 每对只有一条，且 id 里 a < b
+        assert len(pairs) == len(set(pairs))
+        for edge in graph.edges:
+            if edge.edge_type != "semantic_neighbor":
+                continue
+            assert edge.metadata["derived"] is True
+            assert edge.weight == edge.strength
+            assert edge.label == f"{edge.weight:.2f}"
+            small, large = edge.id.removeprefix("entry-similar-").split("-")
+            assert int(small) < int(large)
+
+    async def test_threshold_is_the_larger_of_book_threshold_and_min_score(
+        self,
+        world: dict[str, Any],
+        neighbor_env: NeighborEnv,
+    ) -> None:
+        book = await make_book("阈值组")
+        anchor = await make_entry(book, uid=110, comment="锚点", content="锚点")
+        below_min = await make_entry(book, uid=111, comment="只到下限以下", content="近但不够")
+        at_min = await make_entry(book, uid=112, comment="刚过下限", content="够近")
+        await seed_raw_vectors(
+            neighbor_env,
+            [
+                (anchor, [1.0, 0.0, *([0.0] * (DIMENSION - 2))]),
+                (below_min, angled_vector(graph_service.NEIGHBOR_MIN_SCORE - 0.08, axis=1)),
+                (at_min, angled_vector(graph_service.NEIGHBOR_MIN_SCORE + 0.03, axis=2)),
+            ],
+        )
+
+        graph = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id)
+
+        pairs = neighbor_pairs(graph)
+        assert (f"entry-{anchor.id}", f"entry-{at_min.id}") in pairs
+        assert (f"entry-{anchor.id}", f"entry-{below_min.id}") not in pairs
+
+        # 书自己的阈值更高时按书算：这一对原本够近，抬到 0.95 之后就不出边了
+        book.vector_threshold = 0.95
+        await book.save(update_fields=["vector_threshold"])
+        stricter = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id)
+        assert neighbor_pairs(stricter) == []
+
+    async def test_one_way_top_k_is_not_an_edge(
+        self,
+        world: dict[str, Any],
+        neighbor_env: NeighborEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A 的前 1 是 B，B 的前 1 是 D：A–B 只有单向，不能连；B–D 互为近邻才连"""
+        book = await make_book("单向近邻")
+        first = await make_entry(book, uid=200, comment="甲", content="甲")
+        second = await make_entry(book, uid=201, comment="乙", content="乙")
+        third = await make_entry(book, uid=202, comment="丁", content="丁")
+        await seed_raw_vectors(
+            neighbor_env,
+            [
+                (first, [1.0, 0.0, *([0.0] * (DIMENSION - 2))]),
+                (second, [0.9, math.sqrt(1 - 0.9**2), *([0.0] * (DIMENSION - 2))]),
+                (third, [0.8, 0.6, *([0.0] * (DIMENSION - 2))]),
+            ],
+        )
+        monkeypatch.setattr(graph_service, "NEIGHBOR_K", 1)
+
+        graph = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id)
+
+        # 甲→乙 0.9、甲→丁 0.8；乙→丁约 0.98、乙→甲 0.9、丁→乙约 0.98
+        assert neighbor_pairs(graph) == [(f"entry-{second.id}", f"entry-{third.id}")]
+        assert not [pair for pair in neighbor_pairs(graph) if f"entry-{first.id}" in pair]
+
+    async def test_min_score_below_book_threshold_still_links(
+        self,
+        world: dict[str, Any],
+        neighbor_env: NeighborEnv,
+    ) -> None:
+        """界面选的相近门槛不再与书的门槛取较大者：书 0.95，选 0.3 时 0.7 的一对要出现"""
+        book = await make_book("门槛覆盖")
+        book.vector_threshold = 0.95
+        await book.save(update_fields=["vector_threshold"])
+        anchor = await make_entry(book, uid=210, comment="锚点", content="锚点")
+        near = await make_entry(book, uid=211, comment="七成近", content="七成近")
+        await seed_raw_vectors(
+            neighbor_env,
+            [
+                (anchor, [1.0, 0.0, *([0.0] * (DIMENSION - 2))]),
+                (near, angled_vector(0.7, axis=1)),
+            ],
+        )
+
+        default_graph = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id)
+        assert neighbor_pairs(default_graph) == []
+
+        relaxed = await graph_of(
+            make_user(TENANT_OWN),
+            instance_key=INSTANCE_OWN,
+            book_id=book.id,
+            neighbor_min_score=0.3,
+        )
+        assert neighbor_pairs(relaxed) == [(f"entry-{anchor.id}", f"entry-{near.id}")]
+
+    @pytest.mark.parametrize("value", [0.29, 0.96])
+    async def test_neighbor_min_score_out_of_range_is_422(
+        self,
+        world: dict[str, Any],
+        value: float,
+    ) -> None:
+        with pytest.raises(NeighborMinScoreRangeError) as exc:
+            await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, neighbor_min_score=value)
+        assert exc.value.http_status == 422
+
+    async def test_entries_without_vectors_send_no_request_and_under_two_sources_skip_qdrant(
+        self,
+        world: dict[str, Any],
+        neighbor_env: NeighborEnv,
+    ) -> None:
+        book = await make_book("没有向量")
+        only = await make_entry(book, uid=120, comment="唯一", content="雪")
+        graph = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id)
+        assert graph.neighbors_unavailable is False
+        assert graph.neighbors_truncated is False
+        assert neighbor_pairs(graph) == []
+        assert neighbor_env.queries == []
+
+        await seed_vectors(neighbor_env, [(only, "雪")])
+        single = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id)
+        assert neighbor_pairs(single) == []
+        assert neighbor_env.queries == [], "少于两条带向量的条目不碰 Qdrant"
+
+    async def test_missing_source_point_falls_back_to_vector_query(
+        self,
+        world: dict[str, Any],
+        neighbor_env: NeighborEnv,
+    ) -> None:
+        book = await make_book("缺一个点")
+        first = await make_entry(book, uid=134, comment="有向量", content="雪")
+        second = await make_entry(book, uid=135, comment="有向量二", content="雪")
+        # 第三条只写了 vector_hash，库里没有它的点：按点 ID 查会整批报错。先建好集合：
+        # 集合新建时会清空全部条目的 vector_hash，那样就造不出「有哈希没点」的条目了。
+        await vectors.ensure_collection(DIMENSION)
+        ghost = await make_entry(book, uid=136, comment="没同步", content="雪")
+        ghost.vector_hash = "synced"
+        await ghost.save(update_fields=["vector_hash"])
+        await seed_vectors(neighbor_env, [(first, "雪"), (second, "雪")])
+
+        graph = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id)
+
+        # 一条坏点不该让另外两条的近邻一起消失
+        assert neighbor_pairs(graph) == [(f"entry-{first.id}", f"entry-{second.id}")]
+        assert graph.neighbors_unavailable is False
+        assert len(neighbor_env.queries) >= 2
+
+    async def test_server_not_found_on_id_query_also_falls_back(
+        self,
+        world: dict[str, Any],
+        neighbor_env: NeighborEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """服务端模式下缺点是 404（UnexpectedResponse），不是本地模式的 ValueError，也要退回"""
+        book = await make_book("服务端缺点")
+        first = await make_entry(book, uid=137, comment="甲", content="雪")
+        second = await make_entry(book, uid=138, comment="乙", content="雪")
+        await seed_vectors(neighbor_env, [(first, "雪"), (second, "雪")])
+
+        current = neighbor_env.client.query_batch_points
+
+        async def not_found_for_id_queries(**kwargs: Any) -> Any:
+            if any(isinstance(request.query, int) for request in kwargs["requests"]):
+                raise UnexpectedResponse(
+                    status_code=404,
+                    reason_phrase="Not Found",
+                    content=b'{"status":{"error":"Not found: No point with id 1 found"}}',
+                    headers=httpx.Headers(),
+                )
+            return await current(**kwargs)
+
+        monkeypatch.setattr(neighbor_env.client, "query_batch_points", not_found_for_id_queries)
+        graph = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id)
+
+        assert neighbor_pairs(graph) == [(f"entry-{first.id}", f"entry-{second.id}")]
+        assert graph.neighbors_unavailable is False
+
+    async def test_qdrant_unavailable_and_timeout_flags(
+        self,
+        world: dict[str, Any],
+        neighbor_env: NeighborEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        book = await make_book("不可用")
+        first = await make_entry(book, uid=130, comment="甲", content="雪")
+        second = await make_entry(book, uid=131, comment="乙", content="雪")
+        await seed_vectors(neighbor_env, [(first, "雪"), (second, "雪")])
+
+        async def _unavailable() -> None:
+            return None
+
+        monkeypatch.setattr(graph_service, "get_qdrant_client", _unavailable)
+        unavailable = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id)
+        assert unavailable.neighbors_unavailable is True
+        assert unavailable.neighbors_truncated is False
+        # 图其余部分照常：条目节点与「包含」边都在，只是少了语义相近
+        assert {node.ref_id for node in unavailable.nodes if node.memory_type == "entry"} >= {
+            first.id,
+            second.id,
+        }
+        assert {edge.edge_type for edge in unavailable.edges} >= {"book_entry"}
+        assert not [edge for edge in unavailable.edges if edge.edge_type == "semantic_neighbor"]
+
+    async def test_timeout_is_reported_unavailable_and_logged(
+        self,
+        world: dict[str, Any],
+        neighbor_env: NeighborEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        book = await make_book("超时")
+        first = await make_entry(book, uid=132, comment="甲", content="雪")
+        second = await make_entry(book, uid=133, comment="乙", content="雪")
+        await seed_vectors(neighbor_env, [(first, "雪"), (second, "雪")])
+        monkeypatch.setattr(graph_service, "NEIGHBOR_TIMEOUT_SECONDS", 0)
+        logged: list[BaseException] = []
+        monkeypatch.setattr(vectors, "_log_semantic_error", logged.append)
+
+        timed_out = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id)
+
+        # 超时时一条语义边都没算出来：不能报成「连线太多，只画了一部分」，按不可用报并记日志
+        assert timed_out.neighbors_truncated is False
+        assert timed_out.neighbors_unavailable is True
+        assert not [edge for edge in timed_out.edges if edge.edge_type == "semantic_neighbor"]
+        assert len(logged) == 1 and isinstance(logged[0], TimeoutError)
+        assert {node.ref_id for node in timed_out.nodes if node.memory_type == "entry"} >= {
+            first.id,
+            second.id,
+        }
+
+    async def test_edges_are_truncated_by_score(
+        self,
+        world: dict[str, Any],
+        neighbor_env: NeighborEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        book = await make_book("边数上限")
+        entries = [await make_entry(book, uid=140 + index, comment=f"条目{index}", content="雪") for index in range(4)]
+        await seed_vectors(neighbor_env, [(entry, "雪") for entry in entries])
+        monkeypatch.setattr(graph_service, "NEIGHBOR_EDGE_LIMIT", 2)
+
+        graph = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id)
+
+        neighbors = [edge for edge in graph.edges if edge.edge_type == "semantic_neighbor"]
+        assert len(neighbors) == 2
+        assert graph.neighbors_truncated is True
+        scores = [edge.weight for edge in neighbors]
+        assert scores == sorted(scores, reverse=True)
+
+    async def test_only_entries_inside_the_graph_are_linked(
+        self,
+        world: dict[str, Any],
+        neighbor_env: NeighborEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        book = await make_book("可见范围")
+        # 前两条几乎一样（得分最高），后四条与它们不同：条目上限压到 2 时只画得下两条
+        entries = [await make_entry(book, uid=150 + index, comment=f"条目{index}", content="雪", order=index) for index in range(6)]
+        await seed_raw_vectors(
+            neighbor_env,
+            [(entries[0], [1.0, 0.0, *([0.0] * (DIMENSION - 2))])]
+            + [(entry, tie_vector(0.06)) for entry in entries[1:]],
+        )
+        # 条目上限的下限是 50；这里临时压低，只为构造「有条目被 limit 截掉」的图
+        monkeypatch.setattr(graph_service, "GRAPH_LIMIT_MIN", 2)
+
+        graph = await graph_of(make_user(TENANT_OWN), instance_key=INSTANCE_OWN, book_id=book.id, limit=2)
+        drawn = {node.id for node in graph.nodes if node.memory_type == "entry"}
+        assert len(drawn) == 2
+        # 两条都在图里、内容一样：它们之间恰好一条边，且端点都在图内
+        assert len(neighbor_pairs(graph)) == 1
+        for edge in graph.edges:
+            if edge.edge_type == "semantic_neighbor":
+                assert edge.source in drawn and edge.target in drawn
 
 
 async def test_get_entry_endpoint_scope(world: dict[str, Any]) -> None:

@@ -472,14 +472,32 @@ class AdminFilter:
 
 @dataclass(frozen=True)
 class AdminMemoryScope:
-    """管理端的可见范围：`None` = 平台方全量，否则只看这些实例对。
+    """管理端的可见范围：`pairs` 为 `None` 且没有工作区 = 平台方全量，否则只看这些实例对。
 
     与 :class:`MemoryScope` 分开而不是复用它：召回的 `MemoryScope` 是**频道**视角
     （本地集、跨频道开关、人设可见性都参与），管理端是**实例**视角，两者混在一个类型里
     会让「管理端顺手把召回条件放宽」变成一次参数改动的副作用。
+
+    ## 工作区这一维
+
+    `workspace_id` 非空时，范围再收窄到这一个工作区的行（`workspace_id = W`）。它有两种用法：
+
+    - 与实例对一起（`pairs` 非空）：实例范围里再按工作区筛，两个条件都要满足；
+    - 单独使用（`pairs` 为 `None`，由 :meth:`for_workspace` 给出）：**按工作区授权**——调用方
+      已经用工作区归属校验过当前身份，这个工作区的全部行都可见，不再看行上的实例对。
+
+    所以「`pairs is None`」**不再等于**平台方全量：要问「是不是全量」用 :attr:`unrestricted`，
+    别处不要自己判 `pairs is None`。
     """
 
     pairs: Optional[tuple[tuple[str, str], ...]]
+    workspace_id: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        # 0 是域记忆的分区、不是一个工作区：把它当工作区范围会渲染成 `workspace_id = 0`，
+        # 也就是所有租户的域记忆。两个构造函数已经挡了，这里再挡一次直接构造的写法。
+        if self.workspace_id is not None and int(self.workspace_id) <= 0:
+            raise ValueError(f"工作区编号必须是正数: {self.workspace_id!r}")
 
     @classmethod
     def platform_all(cls) -> "AdminMemoryScope":
@@ -495,6 +513,29 @@ class AdminMemoryScope:
         """
         return cls(pairs=tuple(sorted(set(pairs))))
 
+    @classmethod
+    def for_workspace(cls, workspace_id: int) -> "AdminMemoryScope":
+        """按工作区授权：这个工作区的全部行。
+
+        只能在调用方已经用工作区归属校验过当前身份之后构造（路由里的
+        `assert_workspace_accessible`）。编号必须是正数：0 是域记忆的分区，不是一个工作区，
+        把它当工作区授权会把所有租户的域记忆一起放出去。
+        """
+        if int(workspace_id) <= 0:
+            raise ValueError(f"工作区编号必须是正数: {workspace_id!r}")
+        return cls(pairs=None, workspace_id=int(workspace_id))
+
+    def within_workspace(self, workspace_id: int) -> "AdminMemoryScope":
+        """在现有范围上再按工作区收窄（实例范围 + 工作区筛选）；不放宽任何东西。"""
+        if int(workspace_id) <= 0:
+            raise ValueError(f"工作区编号必须是正数: {workspace_id!r}")
+        return AdminMemoryScope(pairs=self.pairs, workspace_id=int(workspace_id))
+
+    @property
+    def unrestricted(self) -> bool:
+        """是不是平台方全量：既没有实例对的限制，也没有收窄到某个工作区。"""
+        return self.pairs is None and self.workspace_id is None
+
     def condition(self, table: MemTable, f: AdminFilter = AdminFilter()) -> Cond:
         """把可见范围与筛选条件拼成一棵条件树。
 
@@ -507,6 +548,12 @@ class AdminMemoryScope:
         items: list[Cond] = []
         if self.pairs is not None:
             items.append(member_pairs(self.pairs))
+        if self.workspace_id is not None:
+            # 没有工作区列的表不能用工作区范围去查：硬报错，而不是悄悄不加条件
+            # （不加条件 = 按工作区授权的范围在这些表上变成全量）。
+            if table is MemTable.WB_BOOK or table in _CHANNEL_SCOPED_TABLES:
+                raise ValueError("这张表没有工作区这一维，不能用工作区范围查询")
+            items.append(eq(ScopeField.WORKSPACE_ID, self.workspace_id))
         if table is MemTable.WB_BOOK:
             # 书表没有工作区分区，也没有「涉及的人」这种集合列；它的「人」是书自己绑定的
             # 那一个人（精确等于），不是一条记忆涉及的一群人。
@@ -550,9 +597,13 @@ class AdminMemoryScope:
         return queryset.filter(to_tortoise_q(cond, table))
 
     def contains_pair(self, adapter_key: str, instance_key: str) -> bool:
-        """某个实例对是否在本范围内；平台方全量恒真。"""
+        """某个实例对是否在本范围内；平台方全量恒真。
+
+        按工作区授权的范围（没有实例对）一律返回假：它回答不了「这个实例归不归我」，
+        拿它当实例授权用只能按拒绝处理。
+        """
         if self.pairs is None:
-            return True
+            return self.workspace_id is None
         return (adapter_key, instance_key) in self.pairs
 
 

@@ -1,5 +1,5 @@
 import type { AtlasClusterConfig, AtlasClusterSpec, AtlasGraphEdgeData, AtlasGraphNodeData } from '../memory/atlas/types'
-import type { AtlasColorRole } from '../../theme/themeConfig'
+import { ATLAS_COLORS, getAtlasMutedEdgeColor, type AtlasColorRole } from '../../theme/themeConfig'
 
 /**
  * 世界书图谱的簇配置（画布与记忆图谱共用 `AtlasGraph`）
@@ -9,7 +9,8 @@ import type { AtlasColorRole } from '../../theme/themeConfig'
  * 条目之间的关键词引用只在选中某个节点时画出来，否则一个大书库会糊成一片。
  *
  * 颜色只给角色：书用 `core`、条目用 `semantic`、人用 `person`、绑定对象用 `context`；
- * 具体色值由 `ATLAS_COLORS` 从主题取，这里不写死。
+ * 具体色值由 `ATLAS_COLORS` 从主题取，这里不写死。语义相近边用 `context`（绑定对象那一档）
+ * 再淡一档，按相似度（边的 `strength`）映射到 0.35 ~ 0.8 的透明度。
  */
 
 export type WorldbookClusterKey = 'book' | 'entry' | 'person' | 'binding'
@@ -114,8 +115,20 @@ export function createWorldbookAtlasConfig(options: WorldbookAtlasOptions): Atla
         : 'binding',
     edgeStyle: (edge: AtlasGraphEdgeData) => ({
       width: edge.edge_type === 'key_reference' ? 1.2 : 1,
-      // 推导出来的引用用虚线：与「包含 / 绑定」这种结构边分开
-      dash: edge.edge_type === 'key_reference' ? '5 5' : undefined,
+      // 推导出来的引用与语义相近都用虚线，与「包含 / 绑定」这种结构边分开；
+      // 语义相近更淡一档、点更密，一眼能与关键词引用区分开
+      dash:
+        edge.edge_type === 'key_reference'
+          ? '5 5'
+          : edge.edge_type === 'semantic_neighbor'
+            ? '2 4'
+            : undefined,
+      color: edge.edge_type === 'semantic_neighbor' ? getAtlasMutedEdgeColor(ATLAS_COLORS.context) : undefined,
+      // 画布支持按边设透明度：相似度映射到 0.35 ~ 0.8，越像越实
+      opacity:
+        edge.edge_type === 'semantic_neighbor'
+          ? 0.35 + 0.45 * Math.max(0, Math.min(1, edge.strength))
+          : undefined,
     }),
     ambientEdgeStyle: () => ({ width: 0.7 }),
   }

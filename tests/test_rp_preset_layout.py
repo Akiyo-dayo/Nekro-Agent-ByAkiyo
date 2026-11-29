@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from nekro_agent.services.tavern.rp_layout import build_layout
+from nekro_agent.services.tavern.rp_layout import build_layout, wrap_post_history
 from nekro_agent.services.tavern.rp_preset import RpSegment, parse_preset
 from tests.rp_preset_fixtures import custom, standard_preset, with_prompts, wrapped_preset
 
@@ -273,3 +273,157 @@ class TestBlankAndDisabled:
         assert identifiers.count("worldInfoAfter") == 1
         by_id = {str(item["identifier"]): item for item in layout.used}
         assert by_id["worldInfoAfter"]["chars"] == len("WB_BLOCK")
+
+
+def _tail_preset(*tail: tuple[str, str, str]) -> dict[str, Any]:
+    """聊天记录之后依次排 `(标识, 角色, 正文)` 的样本"""
+    prompts = [custom("main", "MAIN"), {**custom("chatHistory"), "marker": True}]
+    prompts.extend(custom(identifier, content, role=role) for identifier, role, content in tail)
+    order = [{"identifier": prompt["identifier"], "enabled": True} for prompt in prompts]
+    return with_prompts(prompts, order)
+
+
+class TestTailMessages:
+    """聊天记录之后的段按角色成消息：开头的 user 段并进聊天记录，其后各自成条，相邻同角色合并"""
+
+    def test_user_and_system_segments_all_merge_into_the_history_message(self) -> None:
+        layout = _layout(_tail_preset(("a", "system", "A"), ("b", "user", "B")))
+
+        assert layout.tail_text == "A\n\nB"
+        assert layout.tail_messages == ()
+        assert layout.prefill_text == ""
+        assert [item["where"] for item in layout.used if item["identifier"] in ("a", "b")] == ["tail", "tail"]
+
+    def test_trailing_assistant_is_a_message_of_its_own_and_counts_as_prefill(self) -> None:
+        layout = _layout(_tail_preset(("a", "user", "A"), ("p", "assistant", "P {{char}}")))
+
+        assert layout.tail_text == "A"
+        assert layout.tail_messages == (("assistant", "P 角色名"),)
+        assert layout.prefill_text == "P 角色名"
+        where = {item["identifier"]: item["where"] for item in layout.used}
+        assert where["a"] == "tail"
+        assert where["p"] == "message:assistant"
+
+    def test_assistant_in_the_middle_splits_the_tail_and_is_not_a_prefill(self) -> None:
+        layout = _layout(
+            _tail_preset(("a", "user", "A"), ("mid", "assistant", "MID"), ("c", "system", "C"), ("d", "user", "D")),
+        )
+
+        assert layout.tail_text == "A"
+        # 后出现的 system 按 user 发，并且与相邻的 user 段并成一条
+        assert layout.tail_messages == (("assistant", "MID"), ("user", "C\n\nD"))
+        assert layout.prefill_text == ""
+        where = {item["identifier"]: item["where"] for item in layout.used}
+        assert where == {"main": "system", "a": "tail", "mid": "message:assistant", "c": "message:user", "d": "message:user"}
+
+    def test_adjacent_assistant_segments_merge_into_one_message(self) -> None:
+        layout = _layout(_tail_preset(("p1", "assistant", "P1"), ("p2", "assistant", "P2")))
+
+        assert layout.tail_text == ""
+        assert layout.tail_messages == (("assistant", "P1\n\nP2"),)
+        assert layout.prefill_text == "P1\n\nP2"
+
+    def test_roles_always_alternate_and_never_start_with_user(self) -> None:
+        layout = _layout(
+            _tail_preset(
+                ("u1", "user", "U1"),
+                ("a1", "assistant", "A1"),
+                ("a2", "assistant", "A2"),
+                ("u2", "user", "U2"),
+                ("u3", "system", "U3"),
+                ("a3", "assistant", "A3"),
+            ),
+        )
+
+        roles = [role for role, _text in layout.tail_messages]
+        assert roles == ["assistant", "user", "assistant"]
+        assert all(first != second for first, second in zip(roles, roles[1:], strict=False))
+
+    def test_slot_text_goes_before_the_trailing_assistant_run(self) -> None:
+        """没有 jailbreak 段时槽位文本追加在后置段末尾，但预填始终是最后一条"""
+        layout = _layout(
+            _tail_preset(("a", "user", "A"), ("p", "assistant", "P")),
+            post_history_slot="SLOT",
+        )
+
+        assert layout.tail_text == "A\n\nSLOT"
+        assert layout.tail_messages == (("assistant", "P"),)
+        assert layout.prefill_text == "P"
+
+    def test_slot_text_after_a_middle_assistant_stays_at_the_end(self) -> None:
+        layout = _layout(
+            _tail_preset(("mid", "assistant", "MID"), ("c", "user", "C")),
+            post_history_slot="SLOT",
+        )
+
+        assert layout.tail_text == ""
+        assert layout.tail_messages == (("assistant", "MID"), ("user", "C\n\nSLOT"))
+
+    def test_empty_segments_do_not_break_a_run(self) -> None:
+        layout = _layout(_tail_preset(("a", "user", "A"), ("blank", "assistant", "  \n"), ("b", "user", "B")))
+
+        assert layout.tail_text == "A\n\nB"
+        assert layout.tail_messages == ()
+
+    def test_char_description_after_chat_history_is_sent_not_dropped(self) -> None:
+        """人设类占位段挪到聊天记录之后：卡片描述照样发出，落在它排的位置上"""
+        layout = _layout(_tail_preset(("charDescription", "system", ""), ("jailbreak", "system", "JB")))
+
+        assert layout.system_block == "MAIN"
+        assert layout.tail_text == "DESC 角色名\n\nJB"
+        assert layout.tail_messages == ()
+        where = {item["identifier"]: item["where"] for item in layout.used}
+        assert where["charDescription"] == "tail"
+        assert where["jailbreak"] == "tail"
+
+    def test_all_card_placeholders_after_chat_history_follow_their_roles(self) -> None:
+        layout = _layout(
+            _tail_preset(
+                ("charPersonality", "system", ""),
+                ("mid", "assistant", "MID"),
+                ("scenario", "user", ""),
+                ("dialogueExamples", "system", ""),
+            ),
+        )
+
+        assert layout.tail_text == "PERSONALITY"
+        assert layout.tail_messages == (("assistant", "MID"), ("user", "SCENARIO\n\nEXAMPLES"))
+        where = {item["identifier"]: item["where"] for item in layout.used}
+        assert where["charPersonality"] == "tail"
+        assert where["scenario"] == "message:user"
+        assert where["dialogueExamples"] == "message:user"
+
+    def test_card_placeholder_after_chat_history_that_ends_the_tail_as_assistant_is_the_prefill(self) -> None:
+        layout = _layout(_tail_preset(("a", "user", "A"), ("charDescription", "assistant", "")))
+
+        assert layout.tail_text == "A"
+        assert layout.tail_messages == (("assistant", "DESC 角色名"),)
+        assert layout.prefill_text == "DESC 角色名"
+
+    def test_empty_card_field_after_chat_history_produces_nothing(self) -> None:
+        layout = _layout(_tail_preset(("scenario", "system", ""),), fields=_fields(scenario=""))
+
+        assert layout.tail_text == ""
+        assert "scenario" not in {item["identifier"] for item in layout.used}
+
+    def test_worldbook_placeholder_after_chat_history_keeps_the_block_in_the_system(self) -> None:
+        """世界书只放一处：排在聊天记录之后的世界书占位段给空，块仍接在系统块里"""
+        layout = _layout(
+            _tail_preset(("worldInfoAfter", "system", ""), ("charDescription", "system", "")),
+            worldbook_block="WB_BLOCK",
+        )
+
+        assert layout.system_block == "MAIN\nWB_BLOCK"
+        assert layout.tail_text == "DESC 角色名"
+        assert "WB_BLOCK" not in layout.tail_text
+
+    def test_report_and_layout_agree_on_which_placeholders_carry_card_fields(self) -> None:
+        """导入报告说「照发」的占位段，与排布真的填字段的占位段是同一份"""
+        from nekro_agent.services.tavern import rp_layout, rp_preset
+
+        assert set(rp_layout._FIELD_BY_PLACEHOLDER) == set(rp_preset._CARD_FIELD_PLACEHOLDERS)
+
+    def test_wrap_post_history_uses_the_round_token(self) -> None:
+        assert wrap_post_history("tok", "TEXT") == (
+            "<tok | PostHistoryInstructions source:host>\nTEXT\n<tok | /PostHistoryInstructions>"
+        )

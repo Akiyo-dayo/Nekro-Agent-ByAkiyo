@@ -28,8 +28,10 @@ from nekro_agent.services.memory.rebuild_state_store import (
     MemoryRebuildChannelState,
     MemoryRebuildJobState,
     RebuildChannelStatus,
+    RebuildSnapshot,
     create_job_state,
     write_job_channels,
+    write_job_state,
 )
 
 WS = 9411
@@ -54,6 +56,13 @@ def rebuild_env(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rebuild_module, "REBUILD_TRANSIENT_RETRY_DELAYS", (0.01,))
     monkeypatch.setattr(rebuild_module, "REBUILD_CANCEL_POLL_SECONDS", 0.01)
     monkeypatch.setattr(config, "MEMORY_ENABLE_SYSTEM", True)
+    # 闸开时重建会先看频道聊天记忆开关（关着就拒绝），这里测的是游标推进，开着
+    monkeypatch.setattr(config, "MEMORY_ENABLE_FOR_CHAT", True)
+
+    async def probe_ok(*_args: Any, **_kwargs: Any) -> rebuild_module.RebuildProbeOutcome:
+        return rebuild_module.RebuildProbeOutcome(ok=True)
+
+    monkeypatch.setattr(rebuild_module, "probe_rebuild_model", probe_ok)
 
     async def fake_ensure(_state: MemoryRebuildJobState, _channels: MemoryRebuildChannelsFile) -> int:
         return 0
@@ -88,6 +97,33 @@ async def _memory_state() -> Dict[str, Any]:
     state = data.get("memory_state", {})
     assert isinstance(state, dict)
     return state
+
+
+def _make_legacy_job_with_snapshot(
+    state: MemoryRebuildJobState,
+    channels: MemoryRebuildChannelsFile,
+) -> None:
+    """把任务改成「升级前就开始」的旧任务：快照已建、状态文件里没有 include_channels 键。
+
+    闸开时新建的任务不再回放绑定频道，而游标推进发生在频道回放完成时；要从旧任务的
+    续跑口进，读成 True 之后才会照旧回放频道。
+    """
+    state.snapshot = RebuildSnapshot(
+        cutoff=None,
+        channel_count=len(channels.channels),
+        message_count_total=sum(channel.message_count_total for channel in channels.channels.values()),
+        semantic_log_count_total=0,
+    )
+    state.checkpoints.snapshot_built = True
+    state.checkpoints.channels_initialized = True
+    state.progress.total_channels = len(channels.channels)
+    write_job_state(state)
+    payload = json.loads(store.get_job_state_path(state.job_id).read_text(encoding="utf-8"))
+    payload.pop("include_channels", None)
+    store.get_job_state_path(state.job_id).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
 
 
 def _install_consolidation(monkeypatch: pytest.MonkeyPatch, result: ConsolidationResult) -> None:
@@ -149,6 +185,11 @@ async def test_workspace_rebuild_advances_live_cursor(
     )
     state = create_job_state(WS, requested_by="test", request_id=None, cutoff=None)
     write_job_channels(state.job_id, channels)
+    if gate_open:
+        # 闸开时新建的任务不回放绑定频道；这条用例测的是「工作区重建完成后推进实时游标」
+        # 这条路径，所以造一个升级前就开始、快照已建且状态文件里没有 include_channels 键
+        # 的旧任务：读成 True 之后照旧回放频道，游标照旧推进。
+        _make_legacy_job_with_snapshot(state, channels)
     _install_consolidation(
         monkeypatch,
         ConsolidationResult(messages_processed=UPPER, last_processed_message_db_id=UPPER),
@@ -178,6 +219,10 @@ async def test_failed_channel_does_not_advance_live_cursor(
     )
     state = create_job_state(WS, requested_by="test", request_id=None, cutoff=None)
     write_job_channels(state.job_id, channels)
+    if gate_open:
+        # 闸开时新建的任务不回放绑定频道，失败也就无从谈起；这条用例测的是「频道回放失败
+        # 时不推进游标」，所以从旧任务的续跑口进，读成 True 之后照旧回放频道。
+        _make_legacy_job_with_snapshot(state, channels)
     _install_consolidation(monkeypatch, ConsolidationResult(failed_reason="timeout"))
 
     await rebuild_workspace_memories(state.job_id)

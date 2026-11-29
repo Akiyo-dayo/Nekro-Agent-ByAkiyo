@@ -2,7 +2,8 @@
 
 所有上游调用都打桩：这里要钉的是**消息列表的形态**与状态机，不连网。四条边界：
 模型组声明关着 / 刚被拒的 TTL 内不发；请求形态被拒（400 / 413 / 415 / 422）时同组去掉
-预填重发一次且只插一次；401 / 429 不触发这条修复；成功时把续写接回预填、回显不叠两遍。
+预填重发一次且只插一次；401 是凭据被拒（永久失败，同一把 Key 的后续尝试会跳过）、
+429 是限流（照旧重试），两者都不触发这条修复；成功时把续写接回预填、回显不叠两遍。
 
 `prefill=None` 必须与改造前逐字相同——它现在是默认值，运行时接线之外的调用点都走这条。
 """
@@ -15,7 +16,9 @@ import pytest
 
 from nekro_agent.core.config import CoreConfig, ModelConfigGroup
 from nekro_agent.services.agent import run_agent
+from nekro_agent.services.agent.claude_native import ClaudeAPIError
 from nekro_agent.services.agent.creator import OpenAIChatMessage
+from nekro_agent.services.agent.gemini_native import GeminiAPIError
 from nekro_agent.services.agent.model_capability import (
     is_capability_marked,
     note_capability_unsupported,
@@ -313,14 +316,9 @@ class TestSendAgentRequest:
         assert is_capability_marked(config.MODEL_GROUPS["primary"], PREFILL_CAPABILITY) is False
         assert spec.state == "sent"
 
-    @pytest.mark.parametrize("status", [401, 429])
-    async def test_other_client_errors_do_not_trigger_the_repair(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        status: int,
-    ) -> None:
+    async def test_a_429_does_not_trigger_the_repair(self, monkeypatch: pytest.MonkeyPatch) -> None:
         config = _config()
-        calls = _install(monkeypatch, [_UpstreamRejected(status), "续写"])
+        calls = _install(monkeypatch, [_UpstreamRejected(429), "续写"])
 
         await run_agent.send_agent_request(
             _messages(),
@@ -331,6 +329,80 @@ class TestSendAgentRequest:
 
         assert [call["model"] for call in calls] == ["primary-model", "fallback"]
         assert is_capability_marked(config.MODEL_GROUPS["primary"], PREFILL_CAPABILITY) is False
+
+    async def test_a_401_is_not_retried_on_the_same_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """凭据被拒是永久失败：主组与备用组是同一把 Key 时，备用组那一次注定同样失败，
+        直接跳过（见 `drop_doomed_attempts`）。这条原来断言「401 也照样切备用组」"""
+        config = _config()
+        calls = _install(monkeypatch, [_UpstreamRejected(401)])
+
+        with pytest.raises(run_agent.AllLLMRequestsFailedError):
+            await run_agent.send_agent_request(
+                _messages(),
+                config,
+                chat_key="onebot_v11-group_1",
+                prefill=PrefillSpec("开头"),
+            )
+
+        assert [call["model"] for call in calls] == ["primary-model"]
+        assert is_capability_marked(config.MODEL_GROUPS["primary"], PREFILL_CAPABILITY) is False
+
+    @pytest.mark.parametrize(
+        "rejection",
+        [
+            GeminiAPIError(400, "API key not valid. Please pass a valid API key.", status_label="INVALID_ARGUMENT"),
+            ClaudeAPIError(
+                400,
+                "Your credit balance is too low to access the Anthropic API.",
+                status_label="invalid_request_error",
+            ),
+        ],
+    )
+    async def test_a_credential_or_balance_400_is_not_blamed_on_the_prefill(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        rejection: Exception,
+    ) -> None:
+        """Key 无效、余额不足也回 400，但它们是永久失败：去掉预填重发还是同一个拒绝，
+        不能把模型组记成「不支持预填」，也不能为此再插一次同组重发"""
+        config = _config()
+        calls = _install(monkeypatch, [rejection])
+
+        with pytest.raises(run_agent.AllLLMRequestsFailedError):
+            await run_agent.send_agent_request(
+                _messages(),
+                config,
+                chat_key="onebot_v11-group_1",
+                prefill=PrefillSpec("开头"),
+            )
+
+        assert [call["model"] for call in calls] == ["primary-model"]
+        assert is_capability_marked(config.MODEL_GROUPS["primary"], PREFILL_CAPABILITY) is False
+
+    async def test_claude_native_merges_the_prefill_it_actually_sent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Claude 原生去掉了预填末尾的换行，续写是接着「<thinking>」写的：拼回去不能多出一个换行"""
+        config = _config()
+        config.MODEL_GROUPS["primary"] = ModelConfigGroup(
+            CHAT_MODEL="primary-model",
+            BASE_URL=BASE_URL,
+            API_KEY="sk-test",
+            MODEL_TYPE="chat",
+            ENABLE_VISION=False,
+            PREFILL_MODE="assistant",
+            API_FORMAT="anthropic",
+        )
+        _install(monkeypatch, ["\n思考</thinking>"])
+        spec = PrefillSpec("<thinking>\n")
+
+        response, _group_used, _errors = await run_agent.send_agent_request(
+            _messages(),
+            config,
+            chat_key="onebot_v11-group_1",
+            prefill=spec,
+        )
+
+        assert response.response_content == "<thinking>\n思考</thinking>"
+        assert spec.state == "sent"
 
     async def test_echoed_prefill_is_not_duplicated(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _install(monkeypatch, ["开头续写"])

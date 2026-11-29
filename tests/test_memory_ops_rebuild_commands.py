@@ -136,6 +136,39 @@ class TestMemoryRebuildCommand:
         assert "失败频道: 1 个" in responses[-1].message
         assert "onebot_v11-ops-rebuild-group_2: 模型超时" in responses[-1].message
 
+    async def test_reports_skipped_channels_when_domain_scope_is_on(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """闸开时工作区重建不回放频道，结果里要说清聊天记忆去哪重建"""
+
+        def fake_start(*_args: Any, **_kwargs: Any) -> Any:
+            return type("Started", (), {"job_id": "job-1", "reused": False, "status": "running"})()
+
+        async def fake_status(_workspace_id: int) -> MemoryRebuildStatus:
+            return MemoryRebuildStatus(
+                workspace_id=WORKSPACE_ID,
+                job_id="job-1",
+                is_running=False,
+                status="completed",
+                total_channels=0,
+                completed_channels=0,
+                total_messages_processed=0,
+                include_channels=False,
+                channels=[],
+            )
+
+        monkeypatch.setattr(rebuild_module, "start_workspace_memory_rebuild", fake_start)
+        monkeypatch.setattr(rebuild_module, "get_workspace_memory_rebuild_status", fake_status)
+        monkeypatch.setattr(ops, "REBUILD_COMMAND_POLL_INTERVAL_SECONDS", 0.0)
+
+        responses = await _collect(ops.MemoryRebuildCommand(), workspace_id=WORKSPACE_ID, args_str="-y")
+
+        assert responses[-1].status == CommandResponseStatus.SUCCESS
+        assert "成功频道" not in responses[-1].message
+        assert "失败频道" not in responses[-1].message
+        assert "「记忆」页按频道或实例重建" in responses[-1].message
+
     async def test_reports_reused_job(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def fake_start(_workspace_id: int, *, requested_by: str | None = None) -> Any:
             del requested_by
@@ -260,6 +293,67 @@ class TestMemoryRebuildChannelCommand:
         assert "已回放消息: 3 条" in responses[-1].message
         assert "新写段落: 2 条" in responses[-1].message
         assert "结果: 完成" in responses[-1].message
+
+    async def test_partial_skips_are_reported_as_a_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """部分批次被沉淀跳过仍算完成，但结果里要有警告：这几批的消息没有写出记忆"""
+        monkeypatch.setattr("nekro_agent.services.memory.feature_flags.is_domain_scope_enabled", lambda: True)
+
+        async def fake_estimate(chat_key: str) -> RebuildEstimate:
+            return RebuildEstimate(chat_key=chat_key, message_count=30, estimated_calls=4, cutoff=None)
+
+        async def fake_rebuild(_chat_key: str) -> MemoryRebuildResult:
+            return MemoryRebuildResult(
+                paragraphs_deleted=4,
+                channels_total=1,
+                channels_completed=1,
+                messages_processed=30,
+                episodic_paragraphs_created=2,
+                skipped_batches=2,
+                last_skip_reason="content_blocked",
+            )
+
+        monkeypatch.setattr(rebuild_module, "estimate_domain_channel_rebuild", fake_estimate)
+        monkeypatch.setattr(rebuild_module, "rebuild_domain_channel", fake_rebuild)
+
+        responses = await _collect(ops.MemoryRebuildChannelCommand(), chat_key=CHAT_KEY, args_str="-y")
+
+        assert responses[-1].status == CommandResponseStatus.SUCCESS
+        assert "警告: 有 2 批被沉淀跳过" in responses[-1].message
+        assert rebuild_module.describe_skip_reason("content_blocked") in responses[-1].message
+        assert "结果: 完成（部分批次被跳过）" in responses[-1].message
+
+    @pytest.mark.parametrize("args_str", ["", "-y"])
+    async def test_chat_memory_off_is_refused_at_the_estimate(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        args_str: str,
+    ) -> None:
+        """关着时重建只删不写：估算阶段就说清并拒绝，加了 -y 也不执行"""
+        monkeypatch.setattr("nekro_agent.services.memory.feature_flags.is_domain_scope_enabled", lambda: True)
+        calls = {"rebuild": 0}
+
+        async def fake_estimate(chat_key: str) -> RebuildEstimate:
+            return RebuildEstimate(
+                chat_key=chat_key,
+                message_count=30,
+                estimated_calls=4,
+                cutoff=None,
+                chat_memory_enabled=False,
+            )
+
+        async def fake_rebuild(_chat_key: str) -> MemoryRebuildResult:
+            calls["rebuild"] += 1
+            return MemoryRebuildResult()
+
+        monkeypatch.setattr(rebuild_module, "estimate_domain_channel_rebuild", fake_estimate)
+        monkeypatch.setattr(rebuild_module, "rebuild_domain_channel", fake_rebuild)
+
+        responses = await _collect(ops.MemoryRebuildChannelCommand(), chat_key=CHAT_KEY, args_str=args_str)
+
+        assert calls["rebuild"] == 0
+        assert responses[-1].status == CommandResponseStatus.ERROR
+        assert "聊天记忆没有开启" in responses[-1].message
+        assert "需回放消息: 30 条" in responses[-1].message
 
     async def test_reports_partial_channel_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("nekro_agent.services.memory.feature_flags.is_domain_scope_enabled", lambda: True)

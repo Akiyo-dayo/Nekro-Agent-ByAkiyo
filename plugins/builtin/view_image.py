@@ -34,8 +34,10 @@ from nekro_agent.api.plugin import (
 from nekro_agent.api.schemas import AgentCtx
 from nekro_agent.core.config import ModelConfigGroup
 from nekro_agent.core.config import config as core_config
+from nekro_agent.schemas.errors import ChannelNotFoundError, ModelGroupNotFoundError, ValidationError
 from nekro_agent.services.agent.creator import ContentSegment, OpenAIChatMessage
 from nekro_agent.services.agent.openai import gen_openai_chat_response
+from nekro_agent.services.model_group_service import assert_runtime_group_allowed, resolve_ctx_tenant_id
 from nekro_agent.services.usage import LLMUsageContext, LLMUsageScene, usage_scope
 from nekro_agent.tools.path_convertor import convert_to_host_path
 from nekro_agent.tools.tenant_egress import is_tenant_owned_group
@@ -102,6 +104,29 @@ def get_model_group_info(model_name: str) -> ModelConfigGroup:
         raise ValueError(f"模型组 '{model_name}' 不存在，请确认配置正确") from e
 
 
+UNAVAILABLE_VISION_GROUP = "配置的视觉模型组不存在或不可用，请在查看图片插件配置里换一个可用的视觉模型组"
+
+
+async def _assert_vision_group_allowed(_ctx: AgentCtx, name: str) -> None:
+    """按当前频道所属租户，判一次视觉模型组能不能用
+
+    `VISION_MODEL` 能按实例覆盖，也会沿用平台方的全局值；插件配置不走运行时的模型组闸门，
+    不判的话租户频道会花平台方私有组的 Key。判定在 `model_group_service.assert_runtime_group_allowed`，
+    这里只把结果翻译成本插件的提示：看不到与不存在同一句话，且不带组名。
+    """
+    try:
+        tenant_id = await resolve_ctx_tenant_id(_ctx)
+    except ChannelNotFoundError:
+        # 不当成平台方放行：平台方能用的模型组更多
+        raise ValueError("找不到当前聊天频道，无法确定能用哪个视觉模型组") from None
+    try:
+        await assert_runtime_group_allowed(name, tenant_id)
+    except ModelGroupNotFoundError:
+        raise ValueError(UNAVAILABLE_VISION_GROUP) from None
+    except ValidationError:
+        raise ValueError("视觉模型组的接口地址被出站防护拒绝，请检查该模型组的接口地址") from None
+
+
 # @plugin.mount_sandbox_method(
 #     SandboxMethodType.MULTIMODAL_AGENT,
 #     name="查看图片",
@@ -144,6 +169,8 @@ async def view_image(_ctx: AgentCtx, images: List[str]) -> UntrustedToolResult |
     if not vision_model_name:
         raise ValueError("未配置有效的视觉模型 (VISION_MODEL)，无法使用图片观察工具。")
 
+    # 读图、发请求之前先判归属：租户看不到的组按「不存在」报，不带组名
+    await _assert_vision_group_allowed(_ctx, vision_model_name)
     vision_model_group = get_model_group_info(vision_model_name)
 
     if vision_model_group.MODEL_TYPE != "chat":

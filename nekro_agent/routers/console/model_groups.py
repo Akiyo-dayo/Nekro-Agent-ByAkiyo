@@ -83,9 +83,9 @@ class ModelGroupPayload(BaseModel):
     # 预填方式落在模型组上而不是槽位配置上：它决定「这个组的请求末尾要不要跟一条
     # assistant 消息」，同一个频道换组就跟着换。
     prefill_mode: Optional[Literal["off", "assistant", "deepseek"]] = Field(default=None, description="预填方式")
-    api_format: Optional[Literal["openai", "gemini"]] = Field(
+    api_format: Optional[Literal["openai", "gemini", "anthropic"]] = Field(
         default=None,
-        description="聊天接口格式：openai=OpenAI 兼容（默认）/ gemini=Gemini 原生",
+        description="聊天接口格式：openai=OpenAI 兼容（默认）/ gemini=Gemini 原生 / anthropic=Claude 原生（Anthropic Messages）",
     )
     # 世界书每轮预算按上下文长度的百分比算；分词系数让 token 计数贴近这个模型自己的分词器
     context_length: Optional[int] = Field(

@@ -127,9 +127,12 @@ export default function SetupGuide({ status, loading, error, onRetry }: SetupGui
   const effectiveGroup = status?.update_model_group_effective?.trim() ?? ''
   const configuredGroup = status?.update_model_group?.trim() ?? ''
   const usesFallback = status?.update_uses_fallback ?? true
+  // 组名有了但对这个实例用不了（不可见、不存在、不是对话模型）：更新器每次都会是 no_model_group，不能算就绪
+  const groupUnusable =
+    effectiveGroup.length > 0 && status?.update_model_group_usable === false
 
   const templateDone = pluginReady && templateCount > 0
-  const modelDone = pluginReady && effectiveGroup.length > 0
+  const modelDone = pluginReady && effectiveGroup.length > 0 && !groupUnusable
   const firstStateDone = pluginReady && channelCount > 0
   const allDone = pluginReady && templateDone && modelDone && firstStateDone
 
@@ -152,13 +155,15 @@ export default function SetupGuide({ status, loading, error, onRetry }: SetupGui
   } else if (failed) {
     content = <QueryErrorState error={error} onRetry={onRetry} compact />
   } else {
-    const modelDescription = !modelDone
-      ? t('setup.steps.modelGroup.missing')
-      : usesFallback
-        ? t('setup.steps.modelGroup.fallback', { group: effectiveGroup })
-        : t('setup.steps.modelGroup.configured', {
-            group: configuredGroup || effectiveGroup,
-          })
+    const modelDescription = groupUnusable
+      ? t('setup.steps.modelGroup.unusable', { group: effectiveGroup })
+      : !modelDone
+        ? t('setup.steps.modelGroup.missing')
+        : usesFallback
+          ? t('setup.steps.modelGroup.fallback', { group: effectiveGroup })
+          : t('setup.steps.modelGroup.configured', {
+              group: configuredGroup || effectiveGroup,
+            })
 
     const steps = (
       <>

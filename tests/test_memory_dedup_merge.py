@@ -127,7 +127,7 @@ class TestSoftMerge:
 
         assert len(await _active()) == 2
 
-    async def test_sensitive_flag_is_inherited_both_ways(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_the_sensitive_flag_is_inherited_both_ways(self, monkeypatch: pytest.MonkeyPatch) -> None:
         chat_key = "onebot_v11-quality-group_d6"
         await _setup(chat_key, monkeypatch)
         await _run(chat_key, monkeypatch, _item(SHORT, persons=["P1"], sensitive=True))

@@ -53,8 +53,12 @@ class PromptCompiler:
         rp_block: str = "",
         rp_tail: Optional[str] = None,
         rp_depth_blocks: Optional[List[Tuple[int, str]]] = None,
+        stage_prompt: str = "",
     ):
         self.affection_prompt = affection_prompt
+        # 多角色同台的舞台说明（`services/persona_stage.py`），放在人设节之后。默认空串，模板不输出它，
+        # 别处的构造点不传，输出与改造前逐字相同。
+        self.stage_prompt = stage_prompt
         # 插件要求插进聊天记录某个深度的块；只在本轮第一次渲染历史时插（见 `render_history_data`）。
         self.plugin_depth_blocks: List[Tuple[int, str]] = list(plugin_depth_blocks or [])
         # 角色扮演预设排好的系统块。非空时替换人设节，世界书已经包含在块里，模板不再单独输出。
@@ -136,6 +140,7 @@ class PromptCompiler:
                 stable_prefix_order=effective_stable_prefix_order,
                 deferred_prompt=deferred_prompt,
                 rp_block=self.rp_block,
+                stage_prompt=self.stage_prompt,
             ),
             default_env,
         )

@@ -394,6 +394,54 @@ class TestPersonsEndpoint:
         with pytest.raises(ValidationError):
             await memory_admin.list_memory_persons(_current_user=_tenant())
 
+    async def test_a_person_carries_the_instances_their_paragraphs_come_from(self, world: World) -> None:  # noqa: ARG002
+        # u1 在 b1 也有一段：平台方全局视图应当看到两个实例
+        await _paragraph(instance_key="b1", chat_key=CHAT_B1, persons=("u1",))
+
+        everything = await memory_admin.list_memory_persons(page_size=100, _current_user=_platform())
+        rows = {item.account: item for item in everything.items}
+        assert [(pair.adapter_key, pair.instance_key) for pair in rows["u1"].instances] == [
+            (ADAPTER, "a1"),
+            (ADAPTER, "b1"),
+        ]
+        assert [(pair.adapter_key, pair.instance_key) for pair in rows["u3"].instances] == [(ADAPTER, "a1")]
+
+        # 租户只看得到 a1：b1 那一段不能从实例清单里漏出来
+        mine = await memory_admin.list_memory_persons(
+            instance_key="a1",
+            adapter_key=ADAPTER,
+            page_size=100,
+            _current_user=_tenant(),
+        )
+        mine_rows = {item.account: item for item in mine.items}
+        assert [(pair.adapter_key, pair.instance_key) for pair in mine_rows["u1"].instances] == [(ADAPTER, "a1")]
+
+    async def test_the_instances_of_the_whole_page_come_from_one_batch(
+        self,
+        world: World,  # noqa: ARG002
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        batches: list[list[str]] = []
+        original = DBMemParagraphPerson.filter
+
+        def spy(*args: object, **kwargs: object):  # noqa: ANN202 - 原样转交给模型的查询
+            accounts = kwargs.get("account__in")
+            if isinstance(accounts, list):
+                batches.append(accounts)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(DBMemParagraphPerson, "filter", spy)
+        await memory_admin.list_memory_persons(
+            instance_key="a1",
+            adapter_key=ADAPTER,
+            page_size=100,
+            _current_user=_platform(),
+        )
+
+        # 整页的人一次交进去：不是每人一次查询
+        assert len(batches) == 1
+        assert set(batches[0]) == {"u1", "u2", "u3", "u4", "u9"}
+
 
 class TestPersonResolutionBatches:
     async def test_large_batches_are_split_and_deduplicated(
@@ -575,15 +623,14 @@ class TestPromptRoundSummaryTime:
         assert gone.summary["state"] == "deleted"
         assert (gone.summary["content"], gone.summary["create_time"]) == ("", None)
 
-    @pytest.mark.parametrize("mismatch", ["chat", "preset"])
-    async def test_a_summary_of_another_chat_or_preset_is_not_shown(self, world: World, mismatch: str) -> None:  # noqa: ARG002
-        # 脏数据：明细行指着的摘要行属于别的频道（别的租户的）或别的人设。明细行本身可见，
+    async def test_a_summary_of_another_chat_is_not_shown(self, world: World) -> None:  # noqa: ARG002
+        # 脏数据：明细行指着的摘要行属于别的频道（别的租户的）。明细行本身可见，
         # 摘要正文与时间都不能借它带出来
         other = await DBMemChannelSummary.create(
-            chat_key=CHAT_B1 if mismatch == "chat" else CHAT_A1,
+            chat_key=CHAT_B1,
             adapter_key=ADAPTER,
-            instance_key="b1" if mismatch == "chat" else "a1",
-            preset_id=7 if mismatch == "chat" else 8,
+            instance_key="b1",
+            preset_id=7,
             version=1,
             content="别处的摘要。",
         )
@@ -612,3 +659,35 @@ class TestPromptRoundSummaryTime:
             _current_user=_platform(),
         )
         assert {item.id: item.summary_created_at for item in listed.items}[row.id] is None
+
+    async def test_a_cameo_round_shows_the_lead_s_summary(self, world: World) -> None:  # noqa: ARG002
+        # 客串轮：明细记的是客串人设（8），注入的是同频道主演（7）的摘要。那一版就是 Bot 这一轮
+        # 真看到的，不能显示成「已不保留」；同频道各人设的摘要管理员在摘要页本来就看得到
+        lead = await DBMemChannelSummary.create(
+            chat_key=CHAT_A1, adapter_key=ADAPTER, instance_key="a1", preset_id=7, version=1, content="主演的摘要。",
+        )
+        row = await DBMemPromptRound.create(
+            round_id="r-cameo",
+            chat_key=CHAT_A1,
+            adapter_key=ADAPTER,
+            instance_key="a1",
+            preset_id=8,
+            summary_state="injected",
+            summary_id=lead.id,
+            summary_version=1,
+            summary_chars=6,
+            started_at=_T0,
+            finished_at=_T0,
+        )
+
+        detail = await memory_admin.get_prompt_round(row.id, _current_user=_platform())
+        assert detail.summary["state"] == "current"
+        assert detail.summary["content"] == "主演的摘要。"
+
+        listed = await memory_admin.list_prompt_rounds(
+            chat_key=CHAT_A1,
+            instance_key="a1",
+            adapter_key=ADAPTER,
+            _current_user=_platform(),
+        )
+        assert {item.id: item.summary_created_at for item in listed.items}[row.id] == lead.create_time

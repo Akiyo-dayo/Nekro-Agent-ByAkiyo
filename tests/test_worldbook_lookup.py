@@ -10,19 +10,26 @@
 3. 每轮次数上限由核心侧强制，两个方法共用，用完不再查库，收尾后重新计数；
 4. token 上限下全文 / 预览 / 截断的取舍，以及租户把上限调低后按低的算；
 5. 六种拒绝原因都让查询拒绝、`collect` 返回空表；
-6. 查询原文、标题与正文不进日志；查过的条目进提示词明细并参与撞甲计数。
+6. 查询原文、标题与正文不进日志；查过的条目进提示词明细并参与撞甲计数；
+7. 语义一路：开关关着 / 没有候选时结果与纯关键词完全一致且一次嵌入请求都不发；只被语义
+   命中的条目能进结果；两路都命中的排在只命中一路的前面；模板条目不会从语义一路进来；
+   低于所属书阈值与库里残留的孤儿点被丢掉；嵌入超时或出错退回纯关键词；多本书只查一次
+   向量库。
 """
 
 from __future__ import annotations
 
 import json
+import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Optional
 
 import pytest
+from qdrant_client import AsyncQdrantClient
+from qdrant_client import models as qdrant_models
 from tortoise import Tortoise
 
 from nekro_agent.core.config import config
@@ -35,8 +42,9 @@ from nekro_agent.models.db_wb_entry import DBWbEntry
 from nekro_agent.schemas.agent_ctx import AgentCtx
 from nekro_agent.services.affection.suppression import lift_narrative_suppression, suppress_narrative
 from nekro_agent.services.agent.session_token import register_session_token
+from nekro_agent.services.memory import embedding_service as embedding_service_module
 from nekro_agent.services.memory import prompt_rounds
-from nekro_agent.services.worldbook import lookup, template_lite
+from nekro_agent.services.worldbook import lookup, template_lite, vectors
 from nekro_agent.services.worldbook import service as wb_service
 from nekro_agent.services.worldbook import variables as wb_variables
 from plugins.builtin.worldbook_tools import main as plugin_main
@@ -53,6 +61,38 @@ CODE = "lookup-round-code-1"
 BASE_TIMESTAMP = int(time.time()) - 5
 WINDOW_START_TIMESTAMP = BASE_TIMESTAMP - 10
 
+# 查询工具语义一路的假向量：同义词映射到同一维，余弦相似度可预测。
+DIMENSION = 8
+TOPIC_DIMENSIONS = {
+    "守塔人": 0,
+    "塔主": 0,
+    "苍蓝塔": 1,
+    "雪": 2,
+    "海": 3,
+    "剑": 4,
+    "盾": 5,
+    "火": 6,
+    "水": 7,
+}
+
+
+def _fake_vector(text: str) -> list[float]:
+    values = [0.01] * DIMENSION
+    for word, index in TOPIC_DIMENSIONS.items():
+        if word in text:
+            values[index] += 1.0
+    norm = math.sqrt(sum(value * value for value in values))
+    return [value / norm for value in values]
+
+
+@dataclass
+class SemanticEnv:
+    """查询工具语义一路的内存 Qdrant 环境与调用记录"""
+
+    client: AsyncQdrantClient
+    embed_calls: list[str] = field(default_factory=list)
+    searches: list[dict[str, Any]] = field(default_factory=list)
+
 
 def _config(**overrides: Any) -> SimpleNamespace:
     """频道生效配置的最小替身：开关、两项查询上限与预算口径都齐"""
@@ -62,6 +102,7 @@ def _config(**overrides: Any) -> SimpleNamespace:
         "WORLDBOOK_BUDGET_CAP_TOKENS": 0,
         "WORLDBOOK_LOOKUP_MAX_TOKENS": 3000,
         "WORLDBOOK_LOOKUP_MAX_CALLS_PER_ROUND": 4,
+        "WORLDBOOK_VECTOR_ENABLED": False,
         "AI_CHAT_CONTEXT_EXPIRE_SECONDS": 10**9,
         "USE_MODEL_GROUP": "",
         "FALLBACK_MODEL_GROUP": "",
@@ -138,6 +179,8 @@ async def _entry(
     order: int = 100,
     status: str = "active",
     enabled: bool = True,
+    vectorized: bool = False,
+    vector_hash: str = "",
 ) -> DBWbEntry:
     return await DBWbEntry.create(
         book=book,
@@ -150,6 +193,8 @@ async def _entry(
         order=order,
         enabled=enabled,
         status=status,
+        vectorized=vectorized,
+        vector_hash=vector_hash,
         ext={},
     )
 
@@ -407,6 +452,89 @@ def _set_config(
         return cfg
 
     monkeypatch.setattr(channel, "get_effective_config", _effective.__get__(channel, DBChatChannel))
+
+
+@pytest.fixture
+async def semantic_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SemanticEnv]:
+    """内存 Qdrant + 确定性假嵌入：查询工具语义一路的用例共用
+
+    只打这两处替身：嵌入函数与 Qdrant 客户端。其余（作用域、渲染、token 上限）都走真代码。
+    """
+    monkeypatch.setattr(vectors, "get_memory_embedding_model_group", lambda: "test-group")
+    client = AsyncQdrantClient(location=":memory:")
+    calls: list[str] = []
+
+    async def fake_embed(text: str, **_kwargs: Any) -> list[float]:
+        calls.append(text)
+        return _fake_vector(text)
+
+    async def fake_batch(texts: list[str], **_kwargs: Any) -> list[list[float] | None]:
+        calls.extend(texts)
+        return [_fake_vector(text) for text in texts]
+
+    monkeypatch.setattr(embedding_service_module, "embed_text", fake_embed)
+    monkeypatch.setattr(embedding_service_module, "embed_batch", fake_batch)
+
+    async def fake_get_client() -> AsyncQdrantClient:
+        return client
+
+    monkeypatch.setattr(vectors, "get_qdrant_client", fake_get_client)
+    searches: list[dict[str, Any]] = []
+    original_search = client.search
+
+    async def counting_search(**kwargs: Any) -> Any:
+        searches.append(kwargs)
+        return await original_search(**kwargs)
+
+    monkeypatch.setattr(client, "search", counting_search)
+    try:
+        yield SemanticEnv(client=client, embed_calls=calls, searches=searches)
+    finally:
+        await client.close()
+
+
+async def _seed_point(
+    env: SemanticEnv,
+    *,
+    entry_id: int,
+    book_id: int,
+    text: str,
+) -> None:
+    """直接在向量集合里放一个点：只装 Query API 要读的载荷，同步链路不参与"""
+    await vectors.ensure_collection(DIMENSION)
+    await env.client.upsert(
+        collection_name=vectors.COLLECTION,
+        points=[
+            qdrant_models.PointStruct(
+                id=entry_id,
+                vector=_fake_vector(text),
+                payload={
+                    "entry_id": entry_id,
+                    "book_id": book_id,
+                    "content_hash": "x",
+                    "payload_schema": vectors.PAYLOAD_SCHEMA,
+                },
+            ),
+        ],
+    )
+
+
+async def _vector_entry(
+    env: SemanticEnv,
+    book: DBWbBook,
+    *,
+    uid: int,
+    text: str,
+    **kwargs: Any,
+) -> DBWbEntry:
+    """库里与 Qdrant 里各建一份：`vector_hash` 非空才算候选
+
+    先建集合再建条目：集合是新建的时候会清空全部条目的 `vector_hash`（库里一个点都没有）。
+    """
+    await vectors.ensure_collection(DIMENSION)
+    entry = await _entry(book, uid=uid, content=text, vectorized=True, vector_hash="synced", **kwargs)
+    await _seed_point(env, entry_id=entry.id, book_id=book.id, text=text)
+    return entry
 
 
 def _ids(items: Any) -> set[int]:
@@ -1035,6 +1163,302 @@ class TestPromptRoundDetails:
         # 常驻条目只计数，不隔离
         assert constant.blocked_round_hits == 1
         assert constant.status == "active"
+
+
+class TestSemanticLookup:
+    """查询工具的语义一路：开关、候选、阈值、孤儿点、失败回落与融合顺序
+
+    这里的关键词命中都是真实打分的结果（条目正文 / 关键词自己写），语义一路用内存 Qdrant
+    里手放的点模拟「已同步」；两路互不依赖，断言才能分别钉住。
+    """
+
+    async def test_switch_off_keeps_keyword_only_result(
+        self,
+        world: World,
+        semantic_env: SemanticEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # 「灯塔守卫」与「守塔人」同义，但开关关着：只应有真实关键词命中
+        await _vector_entry(semantic_env, world.books["both"], uid=60, text="灯塔守卫")
+        _set_config(monkeypatch, world.channel, _config(WORLDBOOK_VECTOR_ENABLED=False))
+
+        result = await lookup.search(_ctx(world.channel), "苍蓝塔", 10)
+
+        assert isinstance(result, lookup.LookupResult)
+        assert semantic_env.embed_calls == []
+        assert semantic_env.searches == []
+        assert [item.id for item in result.items] == [
+            world.entries["both_hit"].id,
+            world.entries["lookup_hit"].id,
+        ]
+        assert [item.content for item in result.items] == [
+            "苍蓝塔的守塔人叫赤羽。",
+            "苍蓝塔在旧城北面。",
+        ]
+
+    @pytest.mark.parametrize("vectorized", [True, False])
+    async def test_no_vectorized_non_template_entry_sends_no_embedding(
+        self,
+        world: World,
+        semantic_env: SemanticEnv,
+        monkeypatch: pytest.MonkeyPatch,
+        vectorized: bool,
+    ) -> None:
+        # 唯一带向量的条目是模板：模板原文不能参与打分，语义一路不该发请求。
+        # （两个参数把「有向量但模板」与「根本没有向量」两种空候选都覆盖到。）
+        _set_config(monkeypatch, world.channel, _config(WORLDBOOK_VECTOR_ENABLED=True))
+        template = await DBWbEntry.get(id=world.entries["template"].id)
+        template.vectorized = vectorized
+        template.vector_hash = "synced"
+        await template.save(update_fields=["vectorized", "vector_hash"])
+        await _seed_point(semantic_env, entry_id=template.id, book_id=template.book_id, text="苍蓝塔")
+
+        result = await lookup.search(_ctx(world.channel), "苍蓝塔", 10)
+
+        assert isinstance(result, lookup.LookupResult)
+        assert semantic_env.embed_calls == []
+        assert semantic_env.searches == []
+        assert [item.id for item in result.items] == [
+            world.entries["both_hit"].id,
+            world.entries["lookup_hit"].id,
+        ]
+
+    async def test_semantic_only_hit_reaches_the_result(
+        self,
+        world: World,
+        semantic_env: SemanticEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # 关键词是「塔主」，查询说「守塔人」：字面一个都不命中，只能靠语义
+        keeper = await _vector_entry(
+            semantic_env,
+            world.books["both"],
+            uid=61,
+            text="塔主是赤羽。",
+        )
+        _set_config(monkeypatch, world.channel, _config(WORLDBOOK_VECTOR_ENABLED=True))
+
+        result = await lookup.search(_ctx(world.channel), "守塔人在哪", 5)
+
+        assert isinstance(result, lookup.LookupResult)
+        by_id = {item.id: item for item in result.items}
+        assert keeper.id in by_id
+        assert by_id[keeper.id].content == "塔主是赤羽。"
+        # 窗口里有消息，所以除了查询词自己那一路，还会多走一路「查询词 + 最近几句」
+        assert len(semantic_env.searches) == 2
+        assert semantic_env.embed_calls[-1].startswith("守塔人在哪")
+
+    async def test_both_channels_rank_ahead_of_one_channel_only(
+        self,
+        world: World,
+        semantic_env: SemanticEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        keyword_only = await _entry(
+            world.books["both"],
+            uid=62,
+            keys=("守塔人",),
+            content="只有关键词命中的条目。",
+            order=140,
+        )
+        both = await _vector_entry(semantic_env, world.books["both"], uid=63, text="守塔人和塔主是同一批人")
+        semantic_only = await _vector_entry(semantic_env, world.books["both"], uid=64, text="塔主")
+        _set_config(monkeypatch, world.channel, _config(WORLDBOOK_VECTOR_ENABLED=True))
+        lookup.reset_lookup_state()
+
+        result = await lookup.search(_ctx(world.channel), "守塔人", 10)
+
+        assert isinstance(result, lookup.LookupResult)
+        ids = [item.id for item in result.items]
+        # 两路都命中的 RRF 分是两路名次折算之和，一定高于只命中一路的
+        assert both.id in ids
+        assert ids.index(both.id) < ids.index(semantic_only.id)
+        assert ids.index(both.id) < ids.index(keyword_only.id)
+
+    async def test_template_entries_never_come_in_through_semantics(
+        self,
+        world: World,
+        semantic_env: SemanticEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        template = await DBWbEntry.get(id=world.entries["template"].id)
+        template.vector_hash = "synced"
+        template.content = "<% if (getvar('hero')) { %><%= getvar('hero') %>守着苍蓝塔。<% } %>"
+        await template.save(update_fields=["vector_hash", "content"])
+        # 这个点的向量与查询几乎一样：如果模板进了语义候选，它一定排第一
+        await _seed_point(semantic_env, entry_id=template.id, book_id=template.book_id, text="苍蓝塔")
+        _set_config(monkeypatch, world.channel, _config(WORLDBOOK_VECTOR_ENABLED=True))
+        lookup.reset_lookup_state()
+
+        result = await lookup.search(_ctx(world.channel), "苍蓝塔", 10)
+
+        assert isinstance(result, lookup.LookupResult)
+        assert template.id not in _ids(result.items)
+        assert "守着" not in json.dumps(result.as_dict(), ensure_ascii=False)
+
+    async def test_below_book_threshold_and_orphan_points_are_dropped(
+        self,
+        world: World,
+        semantic_env: SemanticEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        world.books["both"].vector_threshold = 0.9
+        await world.books["both"].save(update_fields=["vector_threshold"])
+        near = await _vector_entry(semantic_env, world.books["both"], uid=65, text="守塔人")
+        # 阈值之下：点存在、候选也在，但相似度不够
+        far = await _vector_entry(semantic_env, world.books["both"], uid=66, text="海")
+        # 孤儿点：库里已删，Qdrant 里还在
+        await _seed_point(semantic_env, entry_id=987_654, book_id=world.books["both"].id, text="守塔人")
+        _set_config(monkeypatch, world.channel, _config(WORLDBOOK_VECTOR_ENABLED=True))
+        lookup.reset_lookup_state()
+
+        result = await lookup.search(_ctx(world.channel), "守塔人", 5)
+
+        assert isinstance(result, lookup.LookupResult)
+        ids = _ids(result.items)
+        assert near.id in ids
+        assert far.id not in ids
+        assert 987_654 not in ids
+        # 「苍蓝塔的守塔人叫赤羽。」是真实关键词命中，另一条只可能是语义带进来的
+        assert ids == {near.id, world.entries["both_hit"].id}
+
+    async def test_embedding_error_or_timeout_falls_back_to_keywords(
+        self,
+        world: World,
+        semantic_env: SemanticEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await _vector_entry(semantic_env, world.books["both"], uid=67, text="塔主")
+        _set_config(monkeypatch, world.channel, _config(WORLDBOOK_VECTOR_ENABLED=True))
+
+        async def failing_embed(_text: str, **_kwargs: Any) -> list[float]:
+            raise RuntimeError("上游不可用")
+
+        monkeypatch.setattr(embedding_service_module, "embed_text", failing_embed)
+        failed = await lookup.search(_ctx(world.channel), "苍蓝塔", 10)
+
+        assert isinstance(failed, lookup.LookupResult)
+        assert [item.id for item in failed.items] == [
+            world.entries["both_hit"].id,
+            world.entries["lookup_hit"].id,
+        ]
+
+    async def test_timeout_falls_back_to_keywords(
+        self,
+        world: World,
+        semantic_env: SemanticEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await _vector_entry(semantic_env, world.books["both"], uid=68, text="塔主")
+        _set_config(monkeypatch, world.channel, _config(WORLDBOOK_VECTOR_ENABLED=True))
+        vectors._query_cache.clear()  # noqa: SLF001
+        monkeypatch.setattr(vectors, "SEMANTIC_TIMEOUT_SECONDS", 0.01)
+
+        async def slow_embed(text: str, **_kwargs: Any) -> list[float]:
+            await _sleep_long()
+            return _fake_vector(text)
+
+        monkeypatch.setattr(embedding_service_module, "embed_text", slow_embed)
+        timed_out = await lookup.search(_ctx(world.channel), "苍蓝塔", 10)
+
+        assert isinstance(timed_out, lookup.LookupResult)
+        assert [item.id for item in timed_out.items] == [
+            world.entries["both_hit"].id,
+            world.entries["lookup_hit"].id,
+        ]
+
+    async def test_empty_window_keeps_one_search_and_matches_keyword_only(
+        self,
+        world: World,
+        semantic_env: SemanticEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """窗口为空时不做「查询词 + 最近几句」那一路：只查一次，结果与纯关键词一致"""
+        context_only = await _vector_entry(semantic_env, world.books["both"], uid=70, text="苍蓝塔")
+        _set_config(monkeypatch, world.channel, _config(WORLDBOOK_VECTOR_ENABLED=True))
+        lookup.reset_lookup_state()
+
+        async def empty_window(*_args: Any, **_kwargs: Any) -> list[Any]:
+            return []
+
+        monkeypatch.setattr(lookup, "load_window", empty_window)
+        with_semantic = await lookup.search(_ctx(world.channel), "守塔人在哪", 5)
+
+        assert isinstance(with_semantic, lookup.LookupResult)
+        assert len(semantic_env.searches) == 1
+        assert semantic_env.embed_calls == ["守塔人在哪"]
+        # 原文查询跟「苍蓝塔」不像；它只在上下文一路里，窗口空就进不来
+        assert context_only.id not in _ids(with_semantic.items)
+
+        _set_config(monkeypatch, world.channel, _config(WORLDBOOK_VECTOR_ENABLED=False))
+        lookup.reset_lookup_state()
+        keyword_only = await lookup.search(_ctx(world.channel), "守塔人在哪", 5)
+
+        assert isinstance(keyword_only, lookup.LookupResult)
+        assert [(item.id, item.content) for item in with_semantic.items] == [
+            (item.id, item.content) for item in keyword_only.items
+        ]
+
+    async def test_context_path_raises_a_context_only_entry_above_keyword_only(
+        self,
+        world: World,
+        semantic_env: SemanticEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """上下文一路命中的条目多一份 RRF 分，能排到只被关键词命中的条目前面"""
+        context_only = await _vector_entry(semantic_env, world.books["both"], uid=71, text="苍蓝塔")
+        keyword_only = await _entry(
+            world.books["both"],
+            uid=72,
+            keys=("守塔人",),
+            content="只有关键词命中的条目。",
+            order=90,
+        )
+        _set_config(monkeypatch, world.channel, _config(WORLDBOOK_VECTOR_ENABLED=True))
+        lookup.reset_lookup_state()
+
+        result = await lookup.search(_ctx(world.channel), "守塔人在哪", 10)
+
+        assert isinstance(result, lookup.LookupResult)
+        ids = [item.id for item in result.items]
+        assert context_only.id in ids
+        assert ids.index(context_only.id) < ids.index(keyword_only.id)
+
+    async def test_each_candidate_book_is_searched_with_its_own_threshold_and_ids(
+        self,
+        world: World,
+        semantic_env: SemanticEnv,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        in_both = await _vector_entry(semantic_env, world.books["both"], uid=69, text="塔主")
+        in_lookup = await _vector_entry(semantic_env, world.books["lookup"], uid=1, text="塔主")
+        _set_config(monkeypatch, world.channel, _config(WORLDBOOK_VECTOR_ENABLED=True))
+        lookup.reset_lookup_state()
+
+        result = await lookup.search(_ctx(world.channel), "守塔人在哪", 5)
+
+        assert isinstance(result, lookup.LookupResult)
+        # 两路（查询词、查询词 + 最近几句）× 两本书，每本书各查一次：名额按书分开，
+        # 一本书的点占不了另一本书的名额。查询向量每路只算一次。
+        assert len(semantic_env.searches) == 4
+        expected = {
+            world.books["both"].id: ({in_both.id}, float(world.books["both"].vector_threshold)),
+            world.books["lookup"].id: ({in_lookup.id}, float(world.books["lookup"].vector_threshold)),
+        }
+        for search in semantic_env.searches:
+            book_filter, id_filter = search["query_filter"].must
+            assert isinstance(book_filter.match, qdrant_models.MatchValue)
+            candidate_ids, threshold = expected[book_filter.match.value]
+            assert isinstance(id_filter, qdrant_models.HasIdCondition)
+            assert set(id_filter.has_id) >= candidate_ids
+            assert search["score_threshold"] == pytest.approx(threshold)
+        assert {in_both.id, in_lookup.id} <= _ids(result.items)
+
+
+async def _sleep_long() -> None:
+    import asyncio
+
+    await asyncio.sleep(0.1)
 
 
 class TestLogsDoNotLeakContent:

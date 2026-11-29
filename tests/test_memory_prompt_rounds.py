@@ -823,6 +823,30 @@ class TestQueries:
         assert missing_detail["summary"]["state"] == "deleted"
         assert missing_detail["summary"]["is_latest"] is False
 
+        # 客串轮：明细记的是客串人设（2），注入的是同频道主演（1）的摘要，照样显示那一版
+        row.preset_id = 2
+        row.summary_id = summary_v2.id
+        row.summary_version = summary_v2.version
+        cameo_detail = await prompt_rounds.round_detail(row)
+        assert cameo_detail["summary"]["state"] == "current"
+        assert cameo_detail["summary"]["content"] == "新版"
+
+        # 别的频道的摘要行（脏数据）仍按「已不保留」，不带出正文
+        elsewhere = await DBMemChannelSummary.create(
+            chat_key="onebot_v11-prompt-group_2",
+            adapter_key=ADAPTER,
+            instance_key=INSTANCE,
+            preset_id=2,
+            version=1,
+            content="别处",
+            last_message_db_id=3,
+        )
+        row.summary_id = elsewhere.id
+        row.summary_version = elsewhere.version
+        foreign_detail = await prompt_rounds.round_detail(row)
+        assert foreign_detail["summary"]["state"] == "deleted"
+        assert foreign_detail["summary"]["content"] == ""
+
     async def test_round_detail_carries_the_worldbook_columns(self, prompt_env: AsyncQdrantClient) -> None:
         """世界书的状态与字数原样带出（不在这里补条目状态：那要按身份判，属于路由层）"""
         row = await _create_round()

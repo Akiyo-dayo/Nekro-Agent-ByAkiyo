@@ -87,6 +87,7 @@ from nekro_agent.core.logger import get_sub_logger
 from nekro_agent.models.db_chat_channel import DBChatChannel
 from nekro_agent.models.db_chat_message import DBChatMessage
 from nekro_agent.schemas.chat_message import SELF_SENT_SENDER_ID
+from nekro_agent.services import persona_stage
 from nekro_agent.services.channel_quota.service import background_paused
 from nekro_agent.services.identity_scope import resolve_identity_scopes
 from nekro_agent.tools.tenant_egress import is_tenant_owned_group
@@ -167,6 +168,19 @@ _last_evaluated_at: Dict[str, float] = {}
 # 表现为评估偶发地"跑到一半就没了"（asyncio 只对运行中的任务持弱引用）。
 _running_channels: Dict[str, "asyncio.Task[None]"] = {}
 _last_reported_at: Dict[Tuple[str, str], float] = {}
+# 客串退场后的那次评估（K11）：(频道, 客串人设) -> 正在跑的任务；值同样兼作强引用
+_running_cameo: Dict[Tuple[str, int], "asyncio.Task[None]"] = {}
+
+# 上游不收 `response_format`（JSON 模式）的组记多久。不记的话每次评估（每频道每
+# `AFFECTION_UPDATE_MIN_INTERVAL_SECONDS` 一次）都要先发一个注定被拒的请求：用量页多一行 0 token 的
+# FAILED，openai 层多一条带堆栈的 ERROR。记几个小时而不是永久：中转站换了上游、开始支持 JSON 模式时，
+# 过一阵会自己重新试一次，不用重启进程。
+_JSON_MODE_MEMORY_SECONDS = 6 * 3600
+# (组名, 模型, 接口地址) -> 到期时间。三项任一变了（运维改了组）就是另一个键，旧记忆自然不再命中
+_json_mode_unsupported: Dict[Tuple[str, str, str], float] = {}
+# 这几个状态码表示「请求参数不收」：带着 JSON 模式被拒时，摘掉它重试一次。
+# 只认文案里的 'response_format' 不够：中转站常把它翻成别家的参数名再报错，或者只回一句笼统的 400
+_PARAM_REJECTED_STATUS_CODES = frozenset({400, 422})
 
 
 def _report_once(chat_key: str, kind: str) -> bool:
@@ -220,6 +234,52 @@ def schedule_affection_evaluation(db_chat_channel: DBChatChannel, config: CoreCo
             logger.debug(message)
 
 
+def schedule_cameo_evaluation(chat_key: str, preset_id: int, min_message_id: int) -> None:
+    """客串退场时登记一次她自己的好感评估（K11）
+
+    与主演的评估分开节流：键是 `(频道, 客串)`，同一时刻同一个客串只跑一个；不受主演那份
+    `AFFECTION_UPDATE_MIN_INTERVAL_SECONDS` 的节流（退场本身有冷却与每小时上限）。主演那两张表
+    （`_running_channels` / `_last_evaluated_at`）仍按 `chat_key`，一行不改。
+    永不抛异常、永不阻塞。
+    """
+    entry = (chat_key, int(preset_id))
+    try:
+        if entry in _running_cameo:
+            return
+        task = asyncio.create_task(_run_cameo_evaluation(chat_key, int(preset_id), int(min_message_id)))
+        _running_cameo[entry] = task
+        task.add_done_callback(lambda _task, key=entry: _running_cameo.pop(key, None))
+    except Exception as e:
+        message = f"客串好感评估登记失败: chat_key={chat_key}, preset_id={preset_id}, error={type(e).__name__}: {e}"
+        if _report_once(chat_key, "cameo_schedule_failed"):
+            logger.warning(message)
+        else:
+            logger.debug(message)
+
+
+async def _run_cameo_evaluation(chat_key: str, preset_id: int, min_message_id: int) -> None:
+    if await background_paused(chat_key):
+        logger.debug(f"频道额度已暂停，跳过客串好感评估: chat_key={chat_key}")
+        return
+    config: Optional[CoreConfig] = None
+    try:
+        channel = await DBChatChannel.filter(chat_key=chat_key).order_by("id").first()
+        if channel is None:
+            return
+        config = await channel.get_effective_config()
+        if not config.AFFECTION_ENABLE_SYSTEM:
+            return
+        applied = await evaluate_channel(channel, config, preset_id=preset_id, min_message_id=min_message_id)
+        if applied:
+            logger.debug(f"客串好感评估完成: chat_key={chat_key}, preset_id={preset_id}, 更新 {applied} 人")
+    except Exception as e:
+        message = f"客串好感评估失败，本轮未记录: chat_key={chat_key}, preset_id={preset_id}, {_describe_failure(config, e)}"
+        if _report_once(chat_key, "cameo_evaluation_failed"):
+            logger.warning(message)
+        else:
+            logger.debug(message)
+
+
 async def _run_evaluation(db_chat_channel: DBChatChannel, config: CoreConfig) -> None:
     chat_key = db_chat_channel.chat_key
     # 频道被额度暂停时这一轮不评估：评估的 token 算在这个频道头上，暂停期间继续跑等于
@@ -236,7 +296,7 @@ async def _run_evaluation(db_chat_channel: DBChatChannel, config: CoreConfig) ->
     except Exception as e:
         # 好感度不是账目，丢一轮不破坏任何不变量，下一轮会重新登记；
         # 但连续丢下去就是"功能没上线"，必须让部署者看得见
-        message = f"好感度评估失败，本轮未记录: chat_key={chat_key}, error={type(e).__name__}: {e}"
+        message = f"好感度评估失败，本轮未记录: chat_key={chat_key}, {_describe_failure(config, e)}"
         if _report_once(chat_key, "evaluation_failed"):
             logger.warning(message)
         else:
@@ -247,27 +307,61 @@ async def _run_evaluation(db_chat_channel: DBChatChannel, config: CoreConfig) ->
         _last_evaluated_at[chat_key] = time.time()
 
 
-async def evaluate_channel(db_chat_channel: DBChatChannel, config: CoreConfig) -> int:
+async def evaluate_channel(
+    db_chat_channel: DBChatChannel,
+    config: CoreConfig,
+    *,
+    preset_id: Optional[int] = None,
+    min_message_id: Optional[int] = None,
+) -> int:
     """评估一个频道最近的对话并更新好感度
+
+    Args:
+        preset_id: 只有客串退场后的那次评估传（K11）：评估的是客串自己的好感，键、人设正文、
+            里程碑里的人设名都用她的。不传时评估主演（频道的生效人设），与改造前相同。
+        min_message_id: 客串评估的窗口下界（消息表 ID，含）：她进场前最近几条到退场为止。
 
     Returns:
         实际落库的写入次数（含评估被拦后清掉旧描述的那几条）
     """
     from nekro_agent.services.agent.openai import LLMContentBlockedError
+    from nekro_agent.services.model_group_service import enforce_channel_model_group_scope
 
     chat_key = db_chat_channel.chat_key
     messages = await _recent_messages(db_chat_channel, config)
+    if min_message_id is not None:
+        messages = [message for message in messages if int(getattr(message, "id", 0) or 0) >= min_message_id]
     participants = _participants_of(messages)
     if not participants:
         return 0
+
+    # 模型组归属的运行时兜底（与 `round_prompt._build_round_prompt` 同一个函数）：存量覆盖里
+    # 越权的 `AFFECTION_MODEL_GROUP` / `USE_MODEL_GROUP` 就地回落并打 WARNING，下面才拿组名去取 Key。
+    # 放在这里而不是各个入口：主演那份 config 在主链路上已经兜过（幂等，再跑一次什么都不改），
+    # 客串退场那条（`_run_cameo_evaluation`）是从库里重新取的生效配置，没经过兜底；以后再加入口也不用各自记得调。
+    await enforce_channel_model_group_scope(
+        config,
+        instance_key=str(getattr(db_chat_channel, "instance_key", "") or ""),
+        adapter_key=str(getattr(db_chat_channel, "adapter_key", "") or ""),
+        chat_key=chat_key,
+    )
 
     one_time_code = os.urandom(8).hex()
     # 整批一次解析：域与人设与用户无关，别名合并成一次 `IN`。
     # 这是后台任务，人设不复用下面那次 `get_preset()`——省下的是两三次主键点查，
     # 换来的是"人设 → 人设标识"这条判据的第二处实现，不划算（判据只在
-    # `DBChatChannel.get_effective_preset_id` 里有一份）。
-    scopes = await resolve_identity_scopes(db_chat_channel, list(participants))
+    # `DBChatChannel.get_effective_preset_id` 里有一份）。客串评估传进来的是客串的 ID，
+    # 它只来自舞台状态（`services/persona_stage.py`）。
+    scopes = (
+        await resolve_identity_scopes(db_chat_channel, list(participants))
+        if preset_id is None
+        else await resolve_identity_scopes(db_chat_channel, list(participants), preset_id=preset_id)
+    )
     keys = {user_id: AffectionKey.of_scope(scope) for user_id, scope in scopes.items()}
+    # 文稿里哪些 Bot 行算「你」：闸开且频道配了客串（或开了 K13 那个开关）时，按每条消息落库时记下的
+    # 说话人判，别的人设说的不再标成 [you]。闸关、没配客串时逐字是改造前的文稿。
+    persona_id = next(iter(scopes.values())).preset_id if scopes else 0
+    mark_others = preset_id is not None or persona_stage.speaker_marks_enabled(config)
 
     # 只读本轮参与者里最近一次后台写入之后的对话。取的是**所有**候选人里最晚的那一次：
     # 同一轮里其他人也会因此少看一点旧对话，只影响这一轮；反过来按人分别截，
@@ -290,8 +384,17 @@ async def evaluate_channel(db_chat_channel: DBChatChannel, config: CoreConfig) -
     # `_recent_messages` 返回的是正序，第一条就是最早的；消息落库时是秒级时间戳，
     # 换成带时区的 datetime 才能与 `create_time` 直接比。
     since = datetime.fromtimestamp(messages[0].send_timestamp, tz=timezone.utc)
-    preset = await db_chat_channel.get_preset()
+    if preset_id is None:
+        preset: Any = await db_chat_channel.get_preset()
+    else:
+        from nekro_agent.models.db_preset import DBPreset
+
+        preset = await DBPreset.get_or_none(id=preset_id)
+        if preset is None:
+            logger.debug(f"客串好感评估跳过：人设已不存在: chat_key={chat_key}, preset_id={preset_id}")
+            return 0
     persona = getattr(preset, "content", "")[:MAX_PERSONA_LENGTH]
+    marking: Dict[str, Any] = {"persona_id": persona_id, "unknown_is_self": preset_id is None} if mark_others else {}
 
     def build_prompt(*, with_current: bool) -> str:
         return _build_user_prompt(
@@ -303,6 +406,7 @@ async def evaluate_channel(db_chat_channel: DBChatChannel, config: CoreConfig) -
                 for user_id, key in keys.items()
             },
             messages=messages,
+            **marking,
         )
 
     retried_without_current = False
@@ -578,8 +682,81 @@ def parse_verdict_payload(content: str) -> Dict[str, Any]:
     raise ValueError(f"回复里取不出评估结果对象: {last_error}; 回复预览={_preview(normalized)}")
 
 
+def _status_code_of(error: BaseException) -> Optional[int]:
+    """异常带着的 HTTP 状态码：`openai.APIStatusError` / Gemini、Claude 原生错误挂在 `status_code` 上，
+    `httpx.HTTPStatusError` 挂在 `response.status_code` 上；取不到为 None"""
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int):
+        return status
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _looks_like_json_mode_rejection(error: BaseException) -> bool:
+    """带着 `response_format` 被拒，像不像是「上游不收这个参数」
+
+    文案里点名了 'response_format'，或者是参数不收那几种状态码。后一条会把别的原因的 400（上下文超长之类）
+    也算进来，代价只是多一次不带它的重试；要不要**记住**这个组，看重试成没成功（见 `_request_verdicts`）。
+    """
+    return "response_format" in str(error) or _status_code_of(error) in _PARAM_REJECTED_STATUS_CODES
+
+
+def _json_mode_known_unsupported(key: Tuple[str, str, str]) -> bool:
+    expires_at = _json_mode_unsupported.get(key)
+    if expires_at is None:
+        return False
+    if time.time() >= expires_at:
+        _json_mode_unsupported.pop(key, None)
+        return False
+    return True
+
+
+def _remember_json_mode_unsupported(key: Tuple[str, str, str]) -> None:
+    if len(_json_mode_unsupported) >= _THROTTLE_MAX_ENTRIES:
+        _json_mode_unsupported.clear()
+    _json_mode_unsupported[key] = time.time() + _JSON_MODE_MEMORY_SECONDS
+
+
+def _describe_failure(config: Optional[CoreConfig], error: BaseException) -> str:
+    """评估失败告警里的定位信息：哪个组、哪个模型、什么接口格式、是不是租户出站、状态码、底层原因
+
+    只写 `type: str(e)` 定位不了：openai SDK 的连接错误文案固定是 'Connection error.'，拒绝连接、DNS 失败、
+    租户出站被拒都长这样，真实原因只挂在异常链上；多个频道、多个后台场景同时失败时，
+    这条告警和 openai 层那条 ERROR 也只能靠时间戳对。上游报错文本可能回显凭据，整段按本组的 Key / 代理脱敏。
+    这里只读配置、不发请求，自己出任何问题都不能盖掉原来那个异常。
+    """
+    from nekro_agent.services.agent.upstream_redaction import collect_llm_secret_values, redact_upstream_text
+
+    parts: List[str] = []
+    secrets: List[Optional[str]] = []
+    try:
+        if config is not None:
+            group_name = config.AFFECTION_MODEL_GROUP or config.USE_MODEL_GROUP
+            group = config.MODEL_GROUPS.get(group_name)
+            if group is None:
+                parts.append(f"模型组={group_name or '(未设置)'}（不存在）")
+            else:
+                parts.append(f"模型组={group_name}")
+                parts.append(f"模型={group.CHAT_MODEL}")
+                parts.append(f"接口格式={group.API_FORMAT or 'openai'}")
+                parts.append(f"租户出站={'是' if is_tenant_owned_group(group) else '否'}")
+                secrets = [group.API_KEY, group.CHAT_PROXY]
+        status = _status_code_of(error)
+        if status is not None:
+            parts.append(f"状态码={status}")
+        detail = f"error={type(error).__name__}: {error}"
+        cause = error.__cause__ or error.__context__
+        if cause is not None and str(cause) != str(error):
+            detail += f"（底层原因 {type(cause).__name__}: {cause}）"
+        parts.append(detail)
+        return redact_upstream_text(", ".join(parts), collect_llm_secret_values(*secrets))
+    except Exception as describe_error:  # noqa: BLE001 - 只是告警里的附加信息
+        return f"error={type(error).__name__}（失败详情整理不出来: {type(describe_error).__name__}）"
+
+
 async def _request_verdicts(config: CoreConfig, user_prompt: str, chat_key: str) -> List[Dict[str, Any]]:
-    from nekro_agent.services.agent.openai import gen_openai_chat_response, parse_extra_body
+    from nekro_agent.services.agent.openai import LLMContentBlockedError, gen_openai_chat_response, parse_extra_body
+    from nekro_agent.services.agent.upstream_redaction import collect_llm_secret_values, redact_upstream_text
     from nekro_agent.services.usage import LLMUsageContext, LLMUsageScene, usage_scope
 
     group_name = config.AFFECTION_MODEL_GROUP or config.USE_MODEL_GROUP
@@ -587,6 +764,9 @@ async def _request_verdicts(config: CoreConfig, user_prompt: str, chat_key: str)
     configured = parse_extra_body(model_group.EXTRA_BODY, source_hint=f"Affection model group: {group_name}") or {}
     # 供应商各自支持的参数不一样，模型组自己配了 response_format 就以它为准
     forced_json = "response_format" not in configured
+    # 这个组前不久已经证实不收 JSON 模式：直接不带，不再每轮先吃一个 400
+    json_mode_key = (str(group_name), str(model_group.CHAT_MODEL), str(model_group.BASE_URL))
+    use_json_mode = forced_json and not _json_mode_known_unsupported(json_mode_key)
 
     # 归属：好感评估烧的是**平台方的**模型组（`AFFECTION_MODEL_GROUP` 缺省回落到
     # `USE_MODEL_GROUP`），但它是替这个会话跑的，账要算在这个会话所属的实例/租户头上。
@@ -615,15 +795,30 @@ async def _request_verdicts(config: CoreConfig, user_prompt: str, chat_key: str)
         return response.response_content
 
     try:
-        content = await request({**configured, "response_format": {"type": "json_object"}} if forced_json else configured)
+        content = await request(
+            {**configured, "response_format": {"type": "json_object"}} if use_json_mode else configured,
+        )
+    except LLMContentBlockedError:
+        # 被内容审核拦下不是参数问题，由 `evaluate_channel` 去掉旧印象重试
+        raise
     except Exception as e:
         # 不支持 JSON 模式的供应商会直接 400。这是我们自己加的参数，不该让整个功能陪葬：
         # 摘掉它重试一次，提示词本来就要求了只回 JSON，解析层也容得下带修饰的回复。
-        if not forced_json or "response_format" not in str(e):
+        if not use_json_mode or not _looks_like_json_mode_rejection(e):
             raise
-        if _report_once(chat_key, "response_format_unsupported"):
-            logger.warning(f"模型组 {group_name} 不支持 response_format，好感度评估改用纯提示词约束: {e}")
         content = await request(configured)
+        # 摘掉之后成功了才记住：400 也可能是别的原因（那种情况上面这次重试照样失败、异常直接往上抛），
+        # 不该因此把一个其实支持 JSON 模式的组记成不支持
+        _remember_json_mode_unsupported(json_mode_key)
+        if _report_once(f"model_group:{group_name}", "response_format_unsupported"):
+            reason = redact_upstream_text(
+                f"{type(e).__name__}: {e}",
+                collect_llm_secret_values(model_group.API_KEY, model_group.CHAT_PROXY),
+            )
+            logger.warning(
+                f"模型组 {group_name}（模型 {model_group.CHAT_MODEL}）不支持 response_format，好感度评估改用纯提示词约束，"
+                f"{_JSON_MODE_MEMORY_SECONDS // 3600} 小时内不再带这个参数（触发的频道 {chat_key}）: {reason}",
+            )
 
     payload = parse_verdict_payload(content)
     users = payload.get("users")
@@ -647,7 +842,15 @@ def _build_user_prompt(
     participants: Dict[str, str],
     current_states: Dict[str, Tuple[str, str]],
     messages: List[DBChatMessage],
+    persona_id: Optional[int] = None,
+    unknown_is_self: bool = True,
 ) -> str:
+    """评估提示词
+
+    `persona_id` 给了（客串功能开着、频道要标别的人设）时，Bot 行按落库时记下的说话人判：别的人设
+    说的标成 `[名字 — another character on your account, not you]`，并多一段说明让模型只按他们
+    怎么对待「你」来评。不给时与改造前逐字相同。
+    """
     sections: List[str] = []
     if persona.strip():
         sections.append(f"# Your persona (voice reference)\n{persona.strip()}")
@@ -661,17 +864,38 @@ def _build_user_prompt(
     sections.append("# Participants\n" + "\n".join(roster_lines))
 
     transcript_lines = []
+    other_characters = False
     for message in messages:
         if str(message.sender_id) == SELF_SENT_SENDER_ID:
             speaker = "another program on your account"
         elif str(message.sender_id) in BOT_SENDER_IDS:
             speaker = "you"
+            if (
+                persona_id is not None
+                and str(message.sender_id) == "-1"
+                and str(getattr(message, "sender_name", "") or "") != "SYSTEM"
+                and persona_stage.is_other_persona(
+                    getattr(message, "speaker_preset_id", None),
+                    persona_id,
+                    unknown_is_self=unknown_is_self,
+                )
+            ):
+                name = sanitize_inline_text(str(message.sender_nickname or message.sender_name or ""), 32) or "?"
+                speaker = f"{name} — another character on your account, not you"
+                other_characters = True
         else:
             speaker = f"user_id={message.platform_userid}"
         text = sanitize_inline_text(message.content_text, MAX_TRANSCRIPT_LINE_LENGTH)
         if not text:
             continue
         transcript_lines.append(f"[{speaker}] {text}")
+    if other_characters:
+        sections.append(
+            "# Other characters on your account\n"
+            "Lines labelled as another character on your account were said by a different persona sharing "
+            "this account, not by you. Judge each person only by how they treat you; what they say to or about "
+            "the other characters does not count toward you.",
+        )
     sections.append(
         "# Recent conversation\n"
         + wrap_untrusted_block(one_time_code, "Transcript", "\n".join(transcript_lines), lines=len(transcript_lines)),
@@ -730,6 +954,8 @@ def reset_evaluation_throttle(chat_key: Optional[str] = None) -> None:
         _last_evaluated_at.clear()
         _running_channels.clear()
         _last_reported_at.clear()
+        _running_cameo.clear()
+        _json_mode_unsupported.clear()
         return
     _last_evaluated_at.pop(chat_key, None)
     _running_channels.pop(chat_key, None)

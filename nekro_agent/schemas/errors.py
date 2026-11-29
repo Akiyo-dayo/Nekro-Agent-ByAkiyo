@@ -199,6 +199,80 @@ class OperationFailedError(AppError):
         super().__init__(operation=operation, **kwargs)
 
 
+class NapCatOperationError(AppError):
+    """内置 NapCat 的操作没做成，原因要原样带给用户
+
+    `OperationFailedError` 只带一个操作名，英文界面上还会拼出「快速登录 failed」这种半中半英的提示，
+    而原因藏在不给用户看的 `detail` 里。这里操作名与原因各给中英两份，两种界面都能看到完整的一句话。
+    """
+
+    http_status: ClassVar[int] = 502
+    i18n_message: ClassVar[I18nDict] = i18n_text(
+        zh_CN="{operation_zh}失败：{reason_zh}",
+        en_US="{operation_en} failed: {reason_en}",
+    )
+
+    def __init__(self, operation_zh: str, operation_en: str, reason_zh: str, reason_en: str, **kwargs: Any):
+        super().__init__(
+            operation_zh=operation_zh,
+            operation_en=operation_en,
+            reason_zh=reason_zh,
+            reason_en=reason_en,
+            **kwargs,
+        )
+
+
+class NapCatStateError(NapCatOperationError):
+    """同上，但原因是容器 / 登录此刻的状态不允许（容器没在跑、还没有可用的登录缓存……），用户改了状态再试即可"""
+
+    http_status: ClassVar[int] = 409
+
+
+# ============================================================
+# 世界书语义校准与图谱门槛
+# ============================================================
+
+
+class SemanticProbeTimeoutError(AppError):
+    """阈值校准超时：逐句算嵌入太慢，等下去只是让页面一直转圈
+
+    归到 504 而不是 500：慢不是故障，句子少一点、晚一点再试就能成。
+    """
+
+    http_status: ClassVar[int] = 504
+    i18n_message: ClassVar[I18nDict] = i18n_text(
+        zh_CN="嵌入或向量库响应太慢，稍后再试",
+        en_US="The embedding model or vector store is responding too slowly; try again later",
+    )
+
+
+class SemanticProbeUnavailableError(AppError):
+    """阈值校准拿不到分数（嵌入模型或向量库出错）
+
+    响应体只给一句「去检查嵌入模型组」，**不带**原始异常：校准页是管理员日常会点的地方，
+    异常里可能带着上游地址、密钥片段或模型名，这些不该出现在浏览器里；原始内容只进日志。
+    """
+
+    http_status: ClassVar[int] = 409
+    i18n_message: ClassVar[I18nDict] = i18n_text(
+        zh_CN="嵌入模型或向量库暂时不可用，先在系统设置里检查记忆的嵌入模型组",
+        en_US="The embedding model or vector store is unavailable; check the memory embedding model group in settings",
+    )
+
+
+class NeighborMinScoreRangeError(AppError):
+    """图谱的「相近门槛」值越界
+
+    回 422 而不是 400：它是查询参数取值不对，与请求体校验失败不是同一类问题。
+    """
+
+    http_status: ClassVar[int] = 422
+    i18n_message: ClassVar[I18nDict] = i18n_text(
+        zh_CN="相近门槛要在 0.3 ~ 0.95 之间",
+        en_US="The similarity threshold must be between 0.3 and 0.95",
+    )
+
+
 class DeploymentCapabilityError(AppError):
     """这件事在当前部署形态下做不到（不是失败，是没有这个能力）
 
@@ -670,4 +744,38 @@ class AdvancedCommandDisabledError(AppError):
     i18n_message: ClassVar[I18nDict] = i18n_text(
         zh_CN="高级管理命令未启用，请在配置文件中启用",
         en_US="Advanced commands are disabled, please enable in configuration",
+    )
+
+
+# ============================================================
+# 记忆维护错误
+# ============================================================
+
+
+class VectorStoreUnavailableError(AppError):
+    """向量库暂时不可用
+
+    「这次查不了」与「没有重复」必须分开：近重复扫描如果把它吞成空结果，预览少几条
+    看不出来，管理员点了清理就真的漏了；反过来报成 200 也会让人以为已经扫完。
+    对外只给一句可重试的提示，异常原文只记日志——里面常带内部地址与集合名。
+    """
+
+    http_status: ClassVar[int] = 409
+    i18n_message: ClassVar[I18nDict] = i18n_text(
+        zh_CN="向量库暂时不可用，稍后再试",
+        en_US="The vector store is temporarily unavailable, please try again later",
+    )
+
+
+class DedupWorkspaceScopeForbiddenError(AppError):
+    """按工作区授权的范围里不能清理近重复
+
+    这种范围是「整个工作区归当前身份」，行上的实例可能不属于它；隔离一条段落要删它的
+    向量点、改它的敏感标记，都是按实例才有权做的写操作。只读地看一眼可以，动手不行。
+    """
+
+    http_status: ClassVar[int] = 403
+    i18n_message: ClassVar[I18nDict] = i18n_text(
+        zh_CN="按工作区查看时不能清理近重复",
+        en_US="Near-duplicate cleanup is unavailable when viewing by workspace",
     )

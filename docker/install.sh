@@ -145,6 +145,32 @@ append_qbob_compose_file() {
     sed -i "s|^COMPOSE_FILE=.*|COMPOSE_FILE=${current}:${QBOB_COMPOSE_FILE}|" .env
 }
 
+# 历代 .env.example 里写成生效行的 qbob 默认提交（0.4.7 及更早是 0.1.5 = 9c36d577…）。
+# compose 附加文件对镜像名、构建参数都用 `${QBOB_REF:-<本版默认>}`，.env 里有值就用 .env 的：
+# 老部署的 .env 留着旧默认值，升级后镜像名不变、`up` 不重建，qbob 悄悄停在旧版。
+# 只注释掉「正好等于某个旧默认值」的行，让版本回到跟随 compose 默认；运维自己钉的其他提交不动，只提示。
+QBOB_STALE_DEFAULT_REFS=(9c36d577bae36f205c0ad04b88afe11588fe56aa)
+retire_stale_qbob_ref() {
+    local ref current compose_default
+    for ref in "${QBOB_STALE_DEFAULT_REFS[@]}"; do
+        if grep -Eq "^QBOB_REF=[\"']?${ref}[\"']?[[:space:]]*$" .env 2>/dev/null; then
+            sed -i -E "s/^(QBOB_REF=[\"']?${ref}[\"']?[[:space:]]*)$/# \1/" .env
+            echo "已注释掉 .env 里旧版模板写入的 QBOB_REF=${ref}：qbob 改为跟随本版 compose 附加文件里的默认提交，启动时按新提交在本机重新构建镜像。"
+            if grep -q '^QBOB_WITH_CHROMIUM=' .env; then
+                echo "提示: .env 里的 QBOB_WITH_CHROMIUM 已不再生效（新版 qbob 用字体画长文本图，由 QBOB_WITH_TEXTIMG_FONTS 控制），可以删掉。"
+            fi
+        fi
+    done
+    # Compose 取 .env 里最后一次出现的值
+    current=$(grep '^QBOB_REF=' .env 2>/dev/null | tail -n 1 | cut -d '=' -f2- | tr -d "\"' \r")
+    [ -n "$current" ] || return 0
+    compose_default=$(grep -o 'QBOB_REF:-[0-9a-f]\{40\}' "$QBOB_COMPOSE_FILE" 2>/dev/null | head -n 1 | cut -d '-' -f2)
+    if [ -n "$compose_default" ] && [ "$current" != "$compose_default" ]; then
+        echo "提示: .env 里钉住了 QBOB_REF=${current}，与本版默认的 ${compose_default} 不同，qbob 会继续按 .env 里的提交构建。要跟随本版默认，删掉或注释掉 .env 里的 QBOB_REF 这一行后再启动。"
+    fi
+    return 0
+}
+
 # 镜像拉取失败后调用它给出提示。
 ghcr_login_hint() {
     : # 公开版的镜像是公开包，不需要登录；拉取失败时上面的 Error 已提示检查网络
@@ -595,6 +621,8 @@ if [ "$WITH_QBOB" ]; then
         echo "Error: 找不到 qbob 附加文件。它只随本仓库提供：请在仓库的 docker/ 目录里运行本脚本（该目录下应有 qbob/docker-compose.qbob.yml）。" >&2
         exit 1
     fi
+    # 老部署的 .env 可能还钉着旧模板写入的 qbob 提交，不处理的话升级后 qbob 不会换版本
+    retire_stale_qbob_ref
     QBOB_ADMIN_EXPOSE_PORT=$(grep -m1 '^QBOB_ADMIN_EXPOSE_PORT=' .env | cut -d '=' -f2)
     COMPOSE_FILE_ARGS="-f docker-compose.yml -f ${QBOB_COMPOSE_FILE}"
     # qbob 镜像只在本机构建，pull 时跳过；up 时本机没有这个提交的镜像才构建

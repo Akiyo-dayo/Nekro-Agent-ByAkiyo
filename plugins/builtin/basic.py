@@ -34,6 +34,12 @@
   - 参数: `segments` 为 `[{"type": "text"|"image"|"file", "content": "..."}]` 列表，按顺序拼接。
   - 注意: 资源段的实际类型以文件 MIME 为准；整条消息作为整体参与防重复检查。
 
+- **send_msg_forward**:
+  - 描述: 把多张图片（可配文字）打包成一条**合并转发**聊天记录发送，适合 3 张及以上的图片
+    （例如长网页的分段截图），群里只占一条。
+  - 参数: `segments` 格式同 `send_msg_mixed`，但只能有 `text` 与 `image`，最多 20 段。
+  - 注意: 平台不支持合并转发时退回逐条发送，返回值会说明；整条消息作为整体参与防重复检查。
+
 ### OneBot v11 专属工具
 - **get_user_avatar**:
   - 描述: 获取 QQ 用户的头像。
@@ -258,6 +264,21 @@ MAX_VIEW_STR_LEN = 16000
 SEND_FILE_CACHE: Dict[str, List[str]] = {}  # 文件 MD5 缓存，格式: {chat_key: [md5_1, md5_2, md5_3]}
 SEND_MIXED_CACHE: Dict[str, List[str]] = {}  # 图文混合消息指纹缓存，格式: {chat_key: [fingerprint_1, ...]}
 
+# 一条合并转发里最多多少段：再多就不是「一条聊天记录」而是一份文档了，也该拆成几次发
+MAX_FORWARD_SEGMENTS = 20
+
+# 重复的文件 / 图文消息被拦下时给模型的话：必须说清「这次没发出去」，否则它会对用户说「发了」
+_DUPLICATE_FILE_NOT_SENT = (
+    "Error: This exact file was already sent in this chat a moment ago, so it was NOT sent this time. "
+    "If the user asked to see it again, call send_msg_file again with the same file now and it will go through. "
+    "Otherwise do not resend it, and never tell the user it was sent. SPAM IS NOT ALLOWED!"
+)
+_DUPLICATE_MIXED_NOT_SENT = (
+    "Error: This exact message (same text and files) was already sent in this chat a moment ago, "
+    "so NOTHING of it was sent this time. If the user asked for it again, call send_msg_mixed again now "
+    "and it will go through. Otherwise do not resend it, and never tell the user it was sent. SPAM IS NOT ALLOWED!"
+)
+
 
 @plugin.mount_sandbox_method(
     SandboxMethodType.TOOL,
@@ -334,10 +355,12 @@ async def send_msg_text(_ctx: AgentCtx, chat_key: str, message_text: str, ref_ms
                 raise Exception(
                     "Error: Identical message has been sent recently. Carefully read the recent chat history whether it has sent duplicate messages. Please generate more interesting replies. If you COMPLETELY DETERMINED that it is necessary, resend it. SPAM IS NOT ALLOWED!",
                 )
+            # 写死的提醒、Bot 自己这一步的副作用：带 `bot_notice`，管理员这一轮的管理动作不因它被当成有人插话
             if not await plugin.push_system_message(
                 chat_key=chat_key,
                 agent_messages="System Alert: Identical message has been sent recently. Auto Skip this message. Carefully read the recent chat history whether it has sent duplicate messages. If you COMPLETELY DETERMINED that it is necessary, resend it. SPAM IS NOT ALLOWED!",
                 trigger_agent=False,
+                bot_notice=True,
             ):
                 # 目标频道上关掉了 basic 插件：按「频道不存在」处理，与跨频道越权同口径
                 raise ValueError(CHANNEL_NOT_FOUND)
@@ -353,6 +376,7 @@ async def send_msg_text(_ctx: AgentCtx, chat_key: str, message_text: str, ref_ms
                     chat_key=chat_key,
                     agent_messages="System Alert: You have sent a message that is too similar to a recently sent message! You should KEEP YOUR RESPONSE USEFUL and not redundant and cumbersome!",
                     trigger_agent=False,
+                    bot_notice=True,
                 ):
                     raise ValueError(CHANNEL_NOT_FOUND)
                 break
@@ -419,20 +443,12 @@ async def send_msg_file(_ctx: AgentCtx, chat_key: str, file_path: str, ref_msg_i
     # 计算文件 MD5
     file_md5 = hashlib.md5(file_data).hexdigest()
 
-    # 过滤重复文件
+    # 过滤重复文件。命中时一律报错、不再静默跳过：静默跳过时模型以为发出去了，
+    # 用户明明说「再发一次」，收到的只有一句「再发你一次」却没有图。
+    # 缓存里这条已经摘掉，模型确认要重发时再调一次就能发出去。
     if config.SIMILARITY_MESSAGE_FILTER and file_md5 in SEND_FILE_CACHE[chat_key]:
         SEND_FILE_CACHE[chat_key].remove(file_md5)
-        if config.STRICT_MESSAGE_FILTER:
-            raise Exception(
-                "Error: Identical file has been sent recently. Please check if this file is really needed to be sent again. Please generate more interesting replies. SPAM IS NOT ALLOWED!",
-            )
-        if not await plugin.push_system_message(
-            chat_key=chat_key,
-            agent_messages="System Alert: Identical file has been sent recently. Auto Skip this file. Please check if this file is really needed to be sent again. Please generate more interesting replies. SPAM IS NOT ALLOWED!",
-            trigger_agent=False,
-        ):
-            raise ValueError(CHANNEL_NOT_FOUND)
-        return
+        raise Exception(_DUPLICATE_FILE_NOT_SENT)
 
     try:
         # 使用magic库检测文件MIME类型
@@ -572,18 +588,10 @@ async def send_msg_mixed(
 
     # 与 send_msg_text 一致的防刷屏语义：整条混合消息作为一个整体查重，
     # 不会只丢掉其中的文字或图片而发出半条消息。
+    # 命中时一律报错、不再静默跳过（理由同 `send_msg_file`）：整条消息都没发出去，模型必须知道
     if config.SIMILARITY_MESSAGE_FILTER and fingerprint in SEND_MIXED_CACHE[chat_key][-5:]:
         SEND_MIXED_CACHE[chat_key] = []
-        if config.STRICT_MESSAGE_FILTER:
-            raise Exception(
-                "Error: Identical message has been sent recently. Carefully read the recent chat history whether it has sent duplicate messages. SPAM IS NOT ALLOWED!",
-            )
-        if not await plugin.push_system_message(
-            chat_key=chat_key,
-            agent_messages="System Alert: Identical mixed message has been sent recently. Auto Skip this message. SPAM IS NOT ALLOWED!",
-            trigger_agent=False,
-        ):
-            raise ValueError(CHANNEL_NOT_FOUND)
+        raise Exception(_DUPLICATE_MIXED_NOT_SENT)
         return
 
     try:
@@ -598,6 +606,118 @@ async def send_msg_mixed(
 
     SEND_MIXED_CACHE[chat_key].append(fingerprint)
     SEND_MIXED_CACHE[chat_key] = SEND_MIXED_CACHE[chat_key][-10:]
+
+
+def _group_forward_segments(agent_segments: List[AgentMessageSegment]) -> List[List[AgentMessageSegment]]:
+    """把消息段按合并转发的节点规则分组
+
+    与 OneBot 适配器的分组规则一致：文字累积，遇到图片就把「前面的文字 + 这张图」收成一条，
+    末尾剩下的文字单独一条。退回逐条发送时按这个分，用户看到的顺序与合并转发里一致。
+    """
+    groups: List[List[AgentMessageSegment]] = []
+    pending: List[AgentMessageSegment] = []
+    for segment in agent_segments:
+        if segment.type == AgentMessageSegmentType.IMAGE:
+            groups.append([*pending, segment])
+            pending = []
+            continue
+        pending.append(segment)
+    if pending:
+        groups.append(pending)
+    return groups
+
+
+@plugin.mount_sandbox_method(
+    SandboxMethodType.TOOL,
+    name="发送合并转发消息",
+    description="把多张图片（可配文字）打包成一条合并转发聊天记录发送",
+)
+async def send_msg_forward(_ctx: AgentCtx, chat_key: str, segments: List[Dict[str, str]]) -> str:
+    """把多张图片（可配文字）打包成一条合并转发聊天记录发送
+
+    Use this for 3 or more pictures that belong together (for example the segments of a long web page):
+    the whole set arrives as ONE chat record instead of flooding the group. For 1 ~ 2 pictures,
+    use `send_msg_file` or `send_msg_mixed` instead.
+
+    Args:
+        chat_key (str): 聊天频道标识
+        segments (List[Dict[str, str]]): 消息段列表，格式与 `send_msg_mixed` 相同，
+            但只能有 `{"type": "text"|"image", "content": "..."}`，最多 20 段。
+            平台不支持合并转发时会逐条发出，返回值会说明。
+
+    Example:
+        send_msg_forward(_ck, [
+            {"type": "text", "content": "网页有点长，分三段截给你："},
+            {"type": "image", "content": "./shared/browser/shot_01.png"},
+            {"type": "image", "content": "./shared/browser/shot_02.png"},
+            {"type": "image", "content": "./shared/browser/shot_03.png"},
+        ])
+    """
+    global SEND_MIXED_CACHE
+
+    if _ctx.adapter_key not in plugin.support_adapter:
+        raise Exception(f"Error: This method is not available in this adapter. Current adapter: {_ctx.adapter_key}")
+
+    chat_key = await require_same_tenant_chat_key(_ctx, chat_key)
+
+    if not isinstance(segments, list):
+        raise ValueError("Error: `segments` must be a list of message segments.")
+    if len(segments) > MAX_FORWARD_SEGMENTS:
+        raise ValueError(f"Error: A forward message holds at most {MAX_FORWARD_SEGMENTS} segments.")
+
+    agent_segments, fingerprint = await resolve_mixed_segments(_ctx, chat_key, segments)
+
+    if any(segment.type == AgentMessageSegmentType.FILE for segment in agent_segments):
+        raise ValueError("合并转发只能放文字和图片，文件请用 send_msg_file 单独发")
+    image_count = sum(1 for segment in agent_segments if segment.type == AgentMessageSegmentType.IMAGE)
+    if image_count == 0:
+        raise ValueError("合并转发至少要有一张图片；纯文字请用 send_msg_text")
+
+    if chat_key not in SEND_MIXED_CACHE:
+        SEND_MIXED_CACHE[chat_key] = []
+
+    # 与 send_msg_mixed 同一套防刷屏语义：整条消息作为一个整体查重，命中时一律报错、不再静默跳过
+    # （整条都没发出去，模型必须知道）。指纹加 `forward:` 前缀，免得与同内容的一条混合消息互相误判
+    fingerprint = f"forward:{fingerprint}"
+    if config.SIMILARITY_MESSAGE_FILTER and fingerprint in SEND_MIXED_CACHE[chat_key][-5:]:
+        SEND_MIXED_CACHE[chat_key] = []
+        raise Exception(_DUPLICATE_MIXED_NOT_SENT)
+
+    groups: List[List[AgentMessageSegment]] = []
+    delivered = 0
+    try:
+        as_forward = await plugin.supports_forward(_ctx)
+        if as_forward:
+            sent = await plugin.send_segments(chat_key, agent_segments, _ctx, as_forward=True)
+        else:
+            groups = _group_forward_segments(agent_segments)
+            sent = True
+            for group in groups:
+                if not await plugin.send_segments(chat_key, group, _ctx):
+                    sent = False
+                    break
+                delivered += 1
+    except Exception as e:
+        core.logger.exception(f"发送合并转发消息失败: {e}")
+        # 逐条发到一半失败时，前面几条已经到了用户那里：必须说出来，否则模型会整组重发
+        partial = (
+            f" {delivered} of {len(groups)} messages were already delivered; do not resend those." if delivered else ""
+        )
+        raise Exception(f"Error sending forward message to chat: {e}.{partial}") from e
+
+    # 发送结果在 try 之外判：频道不存在要走 `CHANNEL_NOT_FOUND` 这个统一口径，
+    # 不能和真正的发送异常一样被包成一句通用报错（调用方靠它区分「没发出去」与「发失败了」）
+    if not sent:
+        raise ValueError(CHANNEL_NOT_FOUND)
+
+    if as_forward:
+        result = f"已作为一条合并转发发出（{image_count} 张图）。"
+    else:
+        result = f"这个平台不支持合并转发，已逐条发出 {len(groups)} 条消息。"
+
+    SEND_MIXED_CACHE[chat_key].append(fingerprint)
+    SEND_MIXED_CACHE[chat_key] = SEND_MIXED_CACHE[chat_key][-10:]
+    return result
 
 
 @plugin.mount_sandbox_method(
@@ -747,17 +867,17 @@ async def collect_available_methods(_ctx: AgentCtx) -> List[Callable]:
 
     # 基础能力：大多数适配器支持文本与文件发送
     if _ctx.adapter_key == "minecraft":
-        # 纯文本平台，没有资源发送能力，自然也没有图文混排
+        # 纯文本平台，没有资源发送能力，自然也没有图文混排与合并转发
         methods = [send_msg_text]
     elif _ctx.adapter_key == "onebot_v11":
         # 仅 OneBot 提供头像工具
-        methods = [send_msg_text, send_msg_file, send_msg_mixed, get_user_avatar]
+        methods = [send_msg_text, send_msg_file, send_msg_mixed, send_msg_forward, get_user_avatar]
     elif _ctx.adapter_key == "web":
         # 网页会话只支持文本与单文件发送，没有图文混排
         methods = [send_msg_text, send_msg_file]
     else:
         # 其他（包含 sse、wxwork、telegram、discord、wechatpad、qqbot_openclaw 等）
-        methods = [send_msg_text, send_msg_file, send_msg_mixed]
+        methods = [send_msg_text, send_msg_file, send_msg_mixed, send_msg_forward]
 
     # 根据配置添加字符串内容查看工具
     if config.ENABLE_VIEW_STR_CONTENT:

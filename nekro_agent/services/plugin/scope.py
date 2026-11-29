@@ -479,7 +479,10 @@ def resolve_scoped_config(
 
     无覆盖（或覆盖非法）时直接返回传入的全局实例，调用方无需区分两种情形。
     合并结果按 `(plugin_key, instance_key)` 缓存，全局配置写入或实例覆盖写入时失效。
+    `instance_key` 为空（网页聊天等不属于任何实例的频道）时直接用全局配置，不当作非法标识报警。
     """
+    if not instance_key:
+        return global_config
     cache_key = (plugin_key, instance_key)
     if cache_key in _scoped_config_cache:
         cached = _scoped_config_cache[cache_key]

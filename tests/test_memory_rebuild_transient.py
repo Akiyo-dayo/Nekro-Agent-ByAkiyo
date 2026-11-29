@@ -23,6 +23,7 @@ from nekro_agent.services.memory.rebuild_state_store import (
     MemoryRebuildJobState,
     RebuildChannelStatus,
     RebuildJobStatus,
+    RebuildSnapshot,
     create_job_state,
     read_job_state,
     write_job_channels,
@@ -59,6 +60,16 @@ def fast_retries(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def precheck_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """闸开时删旧域行之前的检查（频道开关、在途实时沉淀、试调模型）另有用例，这里只测回放的失败收口"""
+
+    async def passes(*_args: Any, **_kwargs: Any) -> tuple[Optional[str], bool]:
+        return None, False
+
+    monkeypatch.setattr(rebuild_module, "_precheck_workspace_domain_channel", passes)
+
+
+@pytest.fixture(autouse=True)
 def skip_init_and_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_ensure(_state: MemoryRebuildJobState, _channels: MemoryRebuildChannelsFile) -> int:
         return 0
@@ -74,6 +85,37 @@ def make_job(channels: MemoryRebuildChannelsFile) -> MemoryRebuildJobState:
     state = create_job_state(WS, requested_by="test", request_id=None, cutoff=None)
     write_job_channels(state.job_id, channels)
     return state
+
+
+def make_legacy_job_with_snapshot(channels: MemoryRebuildChannelsFile) -> MemoryRebuildJobState:
+    """造一个升级前就开始的旧任务：快照已经建好、状态文件里没有 include_channels 键。
+
+    闸开时新建的任务不再回放绑定频道，而这一组用例测的是「回放频道」时的失败收口与重试，
+    所以从旧任务的续跑口进：读成 True 之后照旧逐个频道回放。
+    """
+    state = make_job(channels)
+    state.snapshot = RebuildSnapshot(
+        cutoff=None,
+        channel_count=len(channels.channels),
+        message_count_total=sum(channel.message_count_total for channel in channels.channels.values()),
+        semantic_log_count_total=0,
+    )
+    state.checkpoints.snapshot_built = True
+    state.checkpoints.channels_initialized = True
+    state.progress.total_channels = len(channels.channels)
+    write_job_state(state)
+    payload = json.loads(store.get_job_state_path(state.job_id).read_text(encoding="utf-8"))
+    payload.pop("include_channels", None)
+    store.get_job_state_path(state.job_id).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return state
+
+
+def make_job_for_gate(channels: MemoryRebuildChannelsFile, gate_open: bool) -> MemoryRebuildJobState:
+    """闸开时从旧任务的续跑口进（见 `make_legacy_job_with_snapshot`），闸关时就是新任务。"""
+    return make_legacy_job_with_snapshot(channels) if gate_open else make_job(channels)
 
 
 def make_channels() -> MemoryRebuildChannelsFile:
@@ -147,7 +189,7 @@ class TestTransientFailures:
         gate_open: bool,
     ) -> None:
         prepare_gate(monkeypatch, gate_open)
-        state = make_job(make_channels())
+        state = make_job_for_gate(make_channels(), gate_open)
         calls = install_consolidation(
             monkeypatch,
             {CHAT_FAIL: [transient()], CHAT_OK: [success()]},
@@ -181,7 +223,7 @@ class TestTransientFailures:
         gate_open: bool,
     ) -> None:
         prepare_gate(monkeypatch, gate_open)
-        state = make_job(make_channels())
+        state = make_job_for_gate(make_channels(), gate_open)
         calls = install_consolidation(
             monkeypatch,
             {CHAT_FAIL: [transient(), success()], CHAT_OK: [success()]},
@@ -205,7 +247,7 @@ class TestTransientFailures:
         gate_open: bool,
     ) -> None:
         prepare_gate(monkeypatch, gate_open)
-        state = make_job(make_channels())
+        state = make_job_for_gate(make_channels(), gate_open)
         # 让重建流程用的就是测试手里这个状态对象：取消请求要在同一个实例上置位。
         monkeypatch.setattr(rebuild_module, "read_job_state", lambda _job_id: state)
 
@@ -244,7 +286,7 @@ class TestTransientFailures:
         gate_open: bool,
     ) -> None:
         prepare_gate(monkeypatch, gate_open)
-        state = make_job(make_channels())
+        state = make_job_for_gate(make_channels(), gate_open)
         partial = ConsolidationResult(
             messages_processed=UPPER,
             paragraphs_created=1,
@@ -274,7 +316,7 @@ class TestTransientFailures:
         gate_open: bool,
     ) -> None:
         prepare_gate(monkeypatch, gate_open)
-        state = make_job(make_channels())
+        state = make_job_for_gate(make_channels(), gate_open)
         install_consolidation(
             monkeypatch,
             {CHAT_FAIL: [ConsolidationResult()], CHAT_OK: [success()]},
@@ -314,8 +356,7 @@ class TestLegacyStateFile:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         prepare_gate(monkeypatch, True)
-        state = make_job(make_channels())
-        write_job_state(state)
+        state = make_legacy_job_with_snapshot(make_channels())
         payload = json.loads(store.get_job_state_path(state.job_id).read_text(encoding="utf-8"))
         payload.pop("failed_channels", None)
         store.get_job_state_path(state.job_id).write_text(

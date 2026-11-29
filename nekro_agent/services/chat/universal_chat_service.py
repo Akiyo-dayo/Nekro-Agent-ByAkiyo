@@ -6,6 +6,7 @@
 """
 
 import asyncio
+import contextvars
 from pathlib import Path
 from typing import List, Optional, Union
 
@@ -15,6 +16,7 @@ from nekro_agent.adapters.interface.schemas.platform import (
     PlatformSendResponse,
     PlatformSendSegment,
     PlatformSendSegmentType,
+    video_segments_as_files,
 )
 from nekro_agent.adapters.utils import adapter_utils
 from nekro_agent.api.schemas import AgentCtx
@@ -28,6 +30,8 @@ from nekro_agent.schemas.agent_message import (
 )
 from nekro_agent.schemas.chat_message import ChatType
 from nekro_agent.schemas.errors import InstanceDisabledError
+from nekro_agent.services import persona_stage
+from nekro_agent.services.agent import round_lead
 from nekro_agent.services.agent.resolver import fix_raw_response
 from nekro_agent.services.output_filter.engine import filter_text
 from nekro_agent.services.output_filter.service import (
@@ -42,6 +46,7 @@ from nekro_agent.services.tavern.cleanup_runtime import (
     is_card_preset_chat,
     mask_reasoning_regions,
     needs_card_mode,
+    rp_rules_for_chat,
     rules_for_chat,
     strip_variable_markup,
 )
@@ -51,10 +56,42 @@ from nekro_agent.tools.message_id import normalize_ref_msg_id
 from nekro_agent.tools.path_convertor import (
     convert_to_host_path,
     is_url_path,
+    resolve_channel_upload_host_path,
 )
 from nekro_agent.tools.sandbox_shared_files import host_file_is_regular, snapshot_for_handoff
 
 logger = get_sub_logger("message_pipeline")
+
+# 这次发送要不要进聊天记录（`send_agent_message` 的 `record`）。自己落库的适配器（网页适配器）
+# 在 `forward_message` 里读它：`record=False` 的消息（一次性确认码、宿主的临时通知等）只推给前端，
+# 不进聊天记录，与 OneBot 等不自己落库的适配器同一个口径。不经过本服务、直接调 `forward_message`
+# 的发送拿到的是默认值（要记），行为与改造前相同。
+_send_record: contextvars.ContextVar[bool] = contextvars.ContextVar("universal_chat_send_record", default=True)
+
+
+def current_send_records() -> bool:
+    """正在发送的这条消息要不要进聊天记录；不在 `send_agent_message` 的发送里时为 True"""
+    return _send_record.get()
+
+
+def _with_name_prefix(segments: List[PlatformSendSegment], prefix: str) -> List[PlatformSendSegment]:
+    """在第一段文字前加名字前缀；没有文字段时在最前面补一段（只改发送段）"""
+    for index, segment in enumerate(segments):
+        if PlatformSendSegmentType(segment.type) == PlatformSendSegmentType.TEXT:
+            updated = segment.model_copy(update={"content": prefix + segment.content})
+            return [*segments[:index], updated, *segments[index + 1 :]]
+    return [PlatformSendSegment(type=PlatformSendSegmentType.TEXT, content=prefix), *segments]
+
+
+def _supports_video(adapter: object) -> bool:
+    """适配器有没有声明能直接发 VIDEO 段；没有这个方法（老的第三方适配器、用例替身）或出错都按不能"""
+    probe = getattr(adapter, "supports_video_segments", None)
+    if not callable(probe):
+        return False
+    try:
+        return probe() is True
+    except Exception:  # noqa: BLE001 - 判不出来就按不支持，视频照样作为文件发出去
+        return False
 
 
 def _display_to_text(chat_key: str, text: str) -> str:
@@ -99,6 +136,7 @@ class UniversalChatService:
         file_mode: bool = False,
         record: bool = False,
         ref_msg_id: Optional[str] = None,
+        as_forward: bool = False,
     ):
         """发送机器人消息
 
@@ -109,11 +147,16 @@ class UniversalChatService:
             ctx (Optional[AgentCtx], optional): 机器人上下文. Defaults to None.
             file_mode (bool, optional): 是否为文件发送模式（影响文件类型的消息段生成）. Defaults to False.
             record (bool, optional): 是否记录聊天记录. Defaults to False.
+            as_forward (bool, optional): 是否把整条消息打包成一条合并转发（聊天记录）发出. Defaults to False.
 
         Raises:
-            ValueError: 聊天类型错误
+            ValueError: 聊天类型错误，或适配器不支持合并转发
         """
         await self._assert_instance_active(chat_key)
+
+        # 合并转发是适配器的可选能力：不支持时在发任何东西之前就拒绝，免得走完清理与过滤才失败
+        if as_forward and not adapter.supports_forward_segments():
+            raise ValueError("该适配器不支持合并转发")
 
         if isinstance(messages, str):
             messages = [AgentMessageSegment(type=AgentMessageSegmentType.TEXT, content=messages)]
@@ -129,9 +172,27 @@ class UniversalChatService:
         blocks: Optional[List[str]] = (
             [] if ctx is not None and variable_blocks.has_sinks() and getattr(ctx, "one_time_code", "") else None
         )
+        # 客串那一轮的 AI 回复：清理规则用客串的人设卡，落库记客串（见 `services/persona_stage.py`）。
+        # 闸关、主演轮、不带 ctx 的发送都是 None，下面的调用形状与改造前逐字相同。
+        # 只有发回本轮所在频道时才按客串处理：客串只在这个频道登台，跨频道发送（`chat_key` 指向别的频道）
+        # 前缀、清理规则与落库说话人都按那个频道自己的主演，与改造前一样。
+        cameo_speaker = (
+            persona_stage.cameo_for_token(str(getattr(ctx, "one_time_code", "") or "")) if ctx is not None else None
+        )
+        if cameo_speaker is not None and cameo_speaker.chat_key != chat_key:
+            cameo_speaker = None
+        # 主演轮：按本轮开头组装提示词时的人设清理与落库（见 `services/agent/round_lead.py`）。
+        # 一轮中途换了人设时，本轮余下的话仍是旧人设说的；没有快照（不带本轮令牌、跨频道发送）时
+        # 不传，按频道现查，与改造前相同。
+        lead = round_lead.lead_for_send(ctx, chat_key) if cameo_speaker is None else None
+        speaker_preset = cameo_speaker.preset if cameo_speaker is not None else (lead.preset if lead else None)
         if ctx is not None:
             processed_segments, messages = await self._apply_cleanup(
-                chat_key, processed_segments, messages, blocks_out=blocks
+                chat_key,
+                processed_segments,
+                messages,
+                blocks_out=blocks,
+                **({"speaker_preset": speaker_preset} if speaker_preset is not None else {}),
             )
 
         # 出站过滤放在预处理之后：此时文字已经是最终要发出去的那一版
@@ -157,18 +218,115 @@ class UniversalChatService:
                     await adapter.forward_message(debug_request)
             return
 
+        # K6：客串说的话发出去时前面加「【名字】」，让群友看出是谁在说；只改发送段，聊天记录（`messages`）不带
+        if cameo_speaker is not None:
+            prefix = persona_stage.name_prefix_for(ctx)
+            if prefix:
+                processed_segments = _with_name_prefix(processed_segments, prefix)
+
         # 构建协议端发送请求
         ref_msg_id = normalize_ref_msg_id(ref_msg_id)
         send_request = PlatformSendRequest(
             chat_key=chat_key,
             segments=processed_segments,
-            ref_msg_id=ref_msg_id,
+            # 合并转发是一整条聊天记录，协议端没有「引用某条消息的合并转发」这种形状
+            ref_msg_id=None if as_forward else ref_msg_id,
         )
 
-        # 发送消息
+        # 发送与落库期间记住说话人：`push_bot_message`（含适配器自己落库的那条路）据此写 `speaker_preset_id`。
+        # 客串轮记客串；主演轮有本轮快照时记本轮主演；都没有时什么都不设，落库照旧按频道现在的人设。
+        send_speaker: Optional[persona_stage.SendSpeaker] = None
+        if cameo_speaker is not None:
+            send_speaker = persona_stage.SendSpeaker(preset_id=cameo_speaker.preset_id, name=cameo_speaker.name)
+        elif lead is not None:
+            send_speaker = persona_stage.SendSpeaker(preset_id=lead.preset_id, name=lead.name)
+        with persona_stage.sending_as(send_speaker):
+            await self._forward_and_record(
+                chat_key=chat_key,
+                adapter=adapter,
+                send_request=send_request,
+                as_forward=as_forward,
+                ctx=ctx,
+                blocks=blocks,
+                record=record,
+                messages=messages,
+                ref_msg_id=ref_msg_id,
+            )
+
+    async def send_video_message(
+        self,
+        chat_key: str,
+        video_path: str,
+        adapter: BaseAdapter,
+        ctx: Optional[AgentCtx] = None,
+        caption: str = "",
+        record: bool = True,
+    ) -> None:
+        """发一个视频：支持视频消息的适配器（OneBot）发成可播放的视频，其余适配器作为文件发
+
+        `caption` 非空时紧跟一条文字。走的是与 `send_agent_message` 同一套：实例停用总闸、路径换算与沙盒文件复制、
+        卡片清理（带 `ctx` 时）、出站过滤、按 `record` 记聊天记录（视频在聊天记录里记成文件段）。
+        单独开一个方法而不是给 `send_agent_message` 加参数：插件可能替换那个函数，改签名会弄坏它们。
+
+        Raises:
+            ValueError: 视频文件不存在或路径不能用
+        """
+        await self._assert_instance_active(chat_key)
+        messages: List[AgentMessageSegment] = [AgentMessageSegment(type=AgentMessageSegmentType.FILE, content=video_path)]
+        if caption.strip():
+            messages.append(AgentMessageSegment(type=AgentMessageSegmentType.TEXT, content=caption))
+        processed = await self._preprocess_messages(messages, chat_key, ctx, file_mode=True)
+        if not any(PlatformSendSegmentType(segment.type) == PlatformSendSegmentType.FILE for segment in processed):
+            raise ValueError("视频文件不存在或路径不能用")
+        processed = [
+            segment.model_copy(update={"type": PlatformSendSegmentType.VIDEO})
+            if PlatformSendSegmentType(segment.type) == PlatformSendSegmentType.FILE
+            else segment
+            for segment in processed
+        ]
+        if ctx is not None:
+            processed, messages = await self._apply_cleanup(chat_key, processed, messages)
+        processed, messages = await self._apply_output_filter(chat_key, processed, messages)
+        if not processed:
+            logger.warning("Empty Message, skip sending")
+            return
+        await self._forward_and_record(
+            chat_key=chat_key,
+            adapter=adapter,
+            send_request=PlatformSendRequest(chat_key=chat_key, segments=processed),
+            as_forward=False,
+            ctx=ctx,
+            blocks=None,
+            record=record,
+            messages=messages,
+            ref_msg_id=None,
+        )
+
+    async def _forward_and_record(
+        self,
+        *,
+        chat_key: str,
+        adapter: BaseAdapter,
+        send_request: PlatformSendRequest,
+        as_forward: bool,
+        ctx: Optional[AgentCtx],
+        blocks: Optional[List[str]],
+        record: bool,
+        messages: List[AgentMessageSegment],
+        ref_msg_id: Optional[str],
+    ) -> None:
+        """发给适配器、交变量块、按需记进聊天记录（`send_agent_message` 的后半段，原样搬出来）"""
+        # 视频段的统一兜底：适配器没声明支持就换成文件段，免得它把不认识的段类型跳过或报错
+        if not _supports_video(adapter):
+            send_request = video_segments_as_files(send_request)
+        # 发送消息。发送期间记下 `record`：自己落库的适配器据此决定这条进不进聊天记录
+        record_token = _send_record.set(record)
         try:
             with outbound_filtered():
-                plt_response: PlatformSendResponse = await adapter.forward_message(send_request)
+                if as_forward:
+                    plt_response: PlatformSendResponse = await adapter.forward_message_as_forward(send_request)
+                else:
+                    plt_response = await adapter.forward_message(send_request)
         except Exception as e:
             logger.exception(f"发送消息失败: {e}")
             if config.DEBUG_IN_CHAT:
@@ -185,6 +343,8 @@ class UniversalChatService:
                     await adapter.forward_message(debug_request)
             else:
                 raise
+        finally:
+            _send_record.reset(record_token)
 
         if not plt_response.success:
             logger.error(f"适配器发送消息失败，错误: {plt_response.error_message}")
@@ -322,6 +482,7 @@ class UniversalChatService:
         processed_segments: List[PlatformSendSegment],
         messages: List[AgentMessageSegment],
         blocks_out: Optional[List[str]] = None,
+        speaker_preset: Optional[object] = None,
     ) -> tuple[List[PlatformSendSegment], List[AgentMessageSegment]]:
         """按频道生效人设的卡片规则清理出站文字，并同步改写聊天记录
 
@@ -336,10 +497,20 @@ class UniversalChatService:
 
         `blocks_out` 不为空时（有变量块接收方登记），在剥离之前把会被剥掉的更新块原文取出来放进去：
         只对酒馆兼容开着、并且生效人设来自酒馆卡的频道取，取不出来不影响清理与发送。
+
+        `speaker_preset` 是本轮说话人的人设行：客串那一轮是客串，主演轮是本轮开头的主演快照。
+        卡片规则、`{{char}}` 与「是不是卡片人设」都按它取，角色扮演预设仍是频道那一份。
+        不给时按频道现在的人设取，与改造前逐字相同。
         """
-        rules = await rules_for_chat(chat_key)
+        # 先跑角色扮演预设自带的规则，再跑卡片的（酒馆里也是预设的脚本在前）。
+        override = {"preset": speaker_preset} if speaker_preset is not None else {}
+        rule_sets = [
+            rules
+            for rules in (await rp_rules_for_chat(chat_key, **override), await rules_for_chat(chat_key, **override))
+            if rules is not None
+        ]
         strip = builtin_strip_enabled()
-        if rules is None and not strip:
+        if not rule_sets and not strip:
             return processed_segments, messages
         # 「是不是从酒馆卡导入的人设」只在普通剥离之后还剩变量标签、或者清理之后还有展示用的 HTML
         # 标签时才需要知道，一次发送最多查一次。有清理规则不代表是卡片人设：任何人设都能在扩展页里加规则。
@@ -347,7 +518,7 @@ class UniversalChatService:
 
         async def is_card() -> bool:
             if not card_preset:
-                card_preset.append(await is_card_preset_chat(chat_key))
+                card_preset.append(await is_card_preset_chat(chat_key, **override))
             return card_preset[0]
 
         async def collect(text: str) -> None:
@@ -370,7 +541,7 @@ class UniversalChatService:
                 result = strip_variable_markup(text)
                 if needs_card_mode(result) and await is_card():
                     result = strip_variable_markup(text, card_mode=True)
-            if rules is not None:
+            for rules in rule_sets:
                 result = await apply_cleanup(chat_key, result, rules)
             if strip and has_display_html(result) and await is_card():
                 result = _display_to_text(chat_key, result)
@@ -469,11 +640,17 @@ class UniversalChatService:
                 processed_file_path = file_path
                 agent_message.content = str(file_path)
             else:
-                host_path = convert_to_host_path(
-                    Path(content),
-                    chat_key=chat_key,
-                    container_key=ctx.container_key if ctx else None,
-                )
+                # 宿主侧代码（命令输出、插件调 `api.message.send_image` 等）交来的宿主绝对路径：落在这个频道
+                # 自己的上传目录里就直接用。那个目录本来就只读挂进本频道的沙盒，不多给沙盒任何东西；
+                # 沙盒方法（`send_msg_file` 等）自己先按沙盒路径严格换算过，宿主路径在那一步就被拒。
+                # 其余一律按沙盒路径换算
+                host_path = await asyncio.to_thread(resolve_channel_upload_host_path, content, chat_key)
+                if host_path is None:
+                    host_path = convert_to_host_path(
+                        Path(content),
+                        chat_key=chat_key,
+                        container_key=ctx.container_key if ctx else None,
+                    )
 
                 # 沙盒共享目录里的文件：不把原路径交给适配器（判过归属之后沙盒还能把它换成链接），
                 # 先逐级不跟随链接地复制一份到上传目录，交出去的是副本

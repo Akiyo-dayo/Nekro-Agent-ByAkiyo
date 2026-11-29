@@ -46,10 +46,11 @@ from nekro_agent.api.plugin import (
 )
 from nekro_agent.api.schemas import AgentCtx
 from nekro_agent.api.signal import MsgSignal
+from nekro_agent.models.db_chat_channel import DBChatChannel
 from nekro_agent.models.db_chat_message import DBChatMessage
 from nekro_agent.schemas.chat_message import ChatMessage
 from nekro_agent.services.plugin.scope_guard import require_own_chat_key
-from nekro_agent.services.user.super_users import matches_super_users
+from nekro_agent.services.user.super_users import is_super_user, is_super_user_by_instance
 
 plugin = NekroPlugin(
     name="冷处理",
@@ -238,9 +239,17 @@ async def on_user_message(_ctx: AgentCtx, message: ChatMessage) -> Optional[MsgS
             return None
 
         # 管理员永远放行：名单是给普通用户用的，不能反过来把管理员的求救一起闷掉。
-        # 放在 active_until 之后，是因为这一步更贵（要读核心配置），绝大多数消息走不到这里
-        if matches_super_users(message.adapter_key or "", user_id):
-            return None
+        # 放在 active_until 之后，因为这一步更贵（要读核心配置与握手记录），绝大多数消息走不到这里。
+        # 这里能读握手，是因为回调跑在入站事件自己的处理任务里（message_service → plugin_collector）；
+        # 只做名单匹配的话，一个伪装成名单账号的连接就能免于冷处理。
+        channel = _ctx.db_chat_channel
+        if channel is None or channel.chat_key != chat_key:
+            channel = await DBChatChannel.get_or_none(chat_key=chat_key)
+        # 频道行不存在就不知道消息来自哪个实例，按不是超级用户处理
+        if channel is not None:
+            adapter_key = channel.adapter_key or message.adapter_key or ""
+            if await is_super_user(adapter_key, channel.instance_key or "", user_id):
+                return None
 
         core.logger.info(
             f"[{chat_key}] 冷处理拦截用户 {user_id} 的消息，剩余 {remaining_minutes(until, now)} 分钟",
@@ -300,8 +309,14 @@ async def ignore_user(_ctx: AgentCtx, chat_key: str, user_id: str, minutes: int,
         raise ValueError(f"最近 {config.RECENT_ACTIVITY_MINUTES} 分钟内，此人没有在本会话发过言或戳过你，无法冷处理")
 
     # 超级用户判定必须排在近期活跃校验之后，报错也不能点明身份：否则对任意 ID 调一次，
-    # 看报的是"管理员"还是"没发言"，租户就能试出超级用户名单
-    if matches_super_users(_ctx.adapter_key or "", user_id):
+    # 看报的是"管理员"还是"没发言"，租户就能试出超级用户名单。
+    # 回合里读不到连接握手，所以只判实例这一侧；真管理员万一被误冷处理，消息回调那一层会按连接再放行。
+    channel = _ctx.db_chat_channel
+    if channel is None or channel.chat_key != chat_key:
+        channel = await DBChatChannel.get_or_none(chat_key=chat_key)
+    adapter_key = (channel.adapter_key if channel is not None else "") or _ctx.adapter_key or ""
+    instance_key = channel.instance_key if channel is not None else ""
+    if await is_super_user_by_instance(adapter_key, instance_key, user_id):
         raise ValueError("这个人不能被冷处理")
 
     state = await _load_state(chat_key, fresh=True)

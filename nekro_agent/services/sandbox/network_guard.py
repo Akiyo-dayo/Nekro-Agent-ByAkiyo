@@ -47,12 +47,18 @@
 公网 IP / 网段，这些目的地会追加到转发方向的 DROP 组里（排在所有 ACCEPT 例外之后，
 因此不会打断沙盒回连 NA）。实测声明后同样的探测被计中并阻断，且不影响其他公网目的地。
 
-### 刻意留的三个口子
+### 刻意留的三个口子（以及排在它们前面的元数据封锁）
 
 - **NA 自身的 RPC 端点**：沙盒必须能回调 `SANDBOX_CHAT_API_URL`，否则整个沙盒功能瘫痪。
-  这条 ACCEPT 排在所有 DROP 之前，并且按 conntrack 记录的**原始目的端口**放行——
+  这条 ACCEPT 排在内网 DROP 之前，并且按 conntrack 记录的**原始目的地址与端口**放行——
   标准 docker-compose 部署里 NA 也在容器中、端口是发布出来的，回调包会先被 DNAT 改写成
   NA 容器的 172.x 地址，只按目的地址放行会让它落进 RFC1918 的 DROP 里（已实测复现）。
+  这条例外只认**确实被 DNAT 过、且原始目的地是回调端点地址**（宿主网关等）的连接：只按原始
+  目的端口放行的话，没经过 DNAT 的连接原始端口就是实际端口，沙盒连任意内网主机的同号端口都会
+  被放出去（回调端口是 80/443 时还包括元数据服务）。不经 DNAT 的直连形态另有按目的地址放行的一条。
+- **云元数据地址先于一切端口例外切断**：`169.254.0.0/16`、阿里云的 `100.100.100.200`、
+  AWS 的 IPv6 端点紧跟在 DNS 例外之后 DROP，任何 RPC 例外都越不过它。DNS 例外排在它前面，
+  是因为 GCP 的解析器就在 `169.254.169.254:53`。
 - **DNS（udp/tcp 53）**：云上部署（AWS VPC 的 `x.x.0.2`、GCP 的 `169.254.169.254`）的解析器
   就落在被封的网段里。不放行 53 会让所有部署的沙盒连域名都解析不了，pip 直接不可用。
   代价是沙盒可以查询内网 DNS 做名字枚举——相对于「每个云上部署一升级就坏」，这个代价可接受。
@@ -174,6 +180,12 @@ BLOCKED_IPV6_CIDRS: Tuple[str, ...] = (
     "fe80::/10",  # 链路本地
     "::1/128",  # 回环
 )
+
+# 云元数据服务：在转发链上紧跟 DNS 例外之后、所有 RPC 例外之前 DROP，任何端口例外都越不过它。
+# 链路本地整段（AWS/GCP/Azure 的 169.254.169.254、腾讯云的 169.254.0.x 都在里面）；阿里云的
+# 100.100.100.200 落在 CGNAT 段里，那一段不能整段提前（Tailscale 等组网地址可能就是回调端点），只单列这一个
+METADATA_IPV4_CIDRS: Tuple[str, ...] = ("169.254.0.0/16", "100.100.100.200/32")
+METADATA_IPV6_CIDRS: Tuple[str, ...] = ("fd00:ec2::254/128",)  # AWS 的 IPv6 元数据端点
 
 # 沙盒回调 NA 时使用的主机名。容器里的 `SANDBOX_CHAT_API_URL` 默认指向它
 HOST_ALIAS_NAMES = frozenset({"host.docker.internal", "localhost", "127.0.0.1", "::1"})
@@ -373,22 +385,41 @@ def build_isolation_rules(
 
     # --- 转发方向：黑名单，公网走原有路径 ---
     rules.append(make(forward_chain, ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED"], "ACCEPT"))
-    for port in rpc_ports:
-        # 按**连接建立时的原始目的端口**放行，而不是按包上此刻的目的地址。
-        # 标准 docker-compose 部署里 NA 自己也在容器里、端口是发布出来的，
-        # 沙盒发往「宿主:8021」的包会先在 nat PREROUTING 被 DNAT 改写成 NA 容器的 172.x 地址，
-        # 等它到达 DOCKER-USER 时已经是一个「目的地在私网」的转发包，
-        # 会被下面的 RFC1918 规则丢掉——整个沙盒功能就此瘫痪（实测确认过）。
-        # conntrack 记的是 DNAT 前的原始五元组，因此这条例外对两种部署形态都成立。
-        rules.append(make(forward_chain, ["-p", "tcp", "-m", "conntrack", "--ctorigdstport", str(port)], "ACCEPT"))
+    # DNS 排在元数据封锁之前：GCP 的解析器就是 169.254.169.254:53
+    for protocol in ("udp", "tcp"):
+        rules.append(make(forward_chain, ["-p", protocol, "--dport", str(DNS_PORT)], "ACCEPT"))
+    # 元数据地址先于一切 RPC 例外切断：回调端口配成 80/443 时，任何一条例外放宽了都不该越过它
+    metadata = METADATA_IPV4_CIDRS if family == "ipv4" else METADATA_IPV6_CIDRS
+    for cidr in metadata:
+        rules.append(make(forward_chain, ["-d", cidr], "DROP"))
+    # 按**连接建立时的原始目的地址与端口**放行，而不是按包上此刻的目的地址。
+    # 标准 docker-compose 部署里 NA 自己也在容器里、端口是发布出来的，
+    # 沙盒发往「宿主:8021」的包会先在 nat PREROUTING 被 DNAT 改写成 NA 容器的 172.x 地址，
+    # 等它到达 DOCKER-USER 时已经是一个「目的地在私网」的转发包，
+    # 会被下面的 RFC1918 规则丢掉——整个沙盒功能就此瘫痪（实测确认过）。
+    # conntrack 记的是 DNAT 前的原始五元组，所以按原始目的匹配。
+    # 必须同时要求 `--ctstate DNAT`：没经过 DNAT 的连接，原始目的端口就是实际目的端口，
+    # 只认端口等于把任意内网主机（回调端口为 80/443 时还有元数据服务）的同号端口放出去。
     if family == "ipv4":
+        for address, port in spec.rpc_endpoints:
+            # 原始目的地也要是回调端点地址（宿主网关等）：宿主上 Docker 的 DNAT 只改写发往本机地址的包，
+            # 其他来源的 DNAT（如别的编排工具的服务地址）不该借这条例外放行
+            dnat_match = ["-p", "tcp", "-m", "conntrack", "--ctstate", "DNAT"]
+            dnat_match += ["--ctorigdst", address, "--ctorigdstport", str(port)]
+            rules.append(make(forward_chain, dnat_match, "ACCEPT"))
         for address, port in spec.rpc_endpoints:
             # 直连形态（回调指向某个内网反向代理）下按目的地址放行，不经过 DNAT 也能命中
             rules.append(make(forward_chain, ["-d", address, "-p", "tcp", "--dport", str(port)], "ACCEPT"))
-    for protocol in ("udp", "tcp"):
-        rules.append(make(forward_chain, ["-p", protocol, "--dport", str(DNS_PORT)], "ACCEPT"))
+    else:
+        # 回调端点只解析 IPv4 地址，IPv6 这边给不出原始目的地址，只能要求「确实被 DNAT 过」
+        for port in rpc_ports:
+            dnat_match = ["-p", "tcp", "-m", "conntrack", "--ctstate", "DNAT", "--ctorigdstport", str(port)]
+            rules.append(make(forward_chain, dnat_match, "ACCEPT"))
     blocked = BLOCKED_IPV4_CIDRS if family == "ipv4" else BLOCKED_IPV6_CIDRS
     for cidr in blocked:
+        if cidr in metadata:
+            # 上面已经切断过的网段不重复下
+            continue
         rules.append(make(forward_chain, ["-d", cidr], "DROP"))
     # 运维声明的额外目的地排在内建黑名单之后、所有 ACCEPT 例外之前的分界线之下：
     # 声明的往往是宿主自己的公网 IP，而 NA 的回调端点可能正好挂在同一个地址上，

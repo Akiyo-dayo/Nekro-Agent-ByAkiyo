@@ -26,6 +26,8 @@ from nekro_agent.services.memory.consolidator import EpisodicConsolidator
 
 WORKSPACE_ID = 4303
 CHAT_KEY = "__test__:memory:consolidation"
+LEGACY_PERSONA_NAME = "旧设定里的名字"
+LEGACY_PERSONA_SETTING = f"我叫{LEGACY_PERSONA_NAME}，是个爱吐槽的看板娘。"
 
 # 供应商拒绝页的逐字形态，取自 `provider_refusal.py` 里已登记的签名
 GEMINI_REFUSAL_TEXT = (
@@ -57,7 +59,8 @@ class _FakeChannel:
         self.save_calls += 1
 
     async def get_effective_config(self) -> Any:
-        return SimpleNamespace(AI_CHAT_PRESET_SETTING="")
+        # 假频道没有 `get_preset`，读不到实际人设；旧配置项里写着名字，沉淀也不该去用它
+        return SimpleNamespace(AI_CHAT_PRESET_SETTING=LEGACY_PERSONA_SETTING)
 
     def memory_state(self) -> dict[str, Any]:
         return json.loads(self.data).get("memory_state", {})
@@ -284,3 +287,28 @@ class TestPersistProgressDisabled:
         assert channel.data == initial
         assert channel.save_calls == 0
         assert result.messages_processed == len(batch)
+
+
+class TestLegacyPersonaSettingIsNotRead:
+    @pytest.mark.asyncio
+    async def test_a_name_written_in_the_legacy_setting_is_not_used(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """读不到频道实际人设时用默认名：旧配置项里写了名字，也不进人设上下文与发给模型的提示词"""
+        prompts: list[str] = []
+
+        async def llm(prompt: str, *, use_fallback_model: bool = False) -> str:
+            prompts.append(prompt)
+            return '{"memories": []}'
+
+        consolidator, _channel, _batch, _calls = _make_harness(monkeypatch, llm=llm)
+
+        result = await consolidator.consolidate(CHAT_KEY)
+
+        assert result.failed_reason is None
+        assert consolidator.persona_context is not None
+        assert consolidator.persona_context.persona_name == "Assistant"
+        assert LEGACY_PERSONA_NAME not in consolidator.persona_context.persona_brief
+        assert prompts, "前提：这一轮确实调了模型"
+        assert not [prompt for prompt in prompts if LEGACY_PERSONA_NAME in prompt]

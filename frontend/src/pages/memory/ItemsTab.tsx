@@ -15,6 +15,7 @@ import { useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router-dom'
 import ArrowDropDownRoundedIcon from '@mui/icons-material/ArrowDropDownRounded'
 import { useDeepLinkInstance } from '../../hooks/useDeepLinkInstance'
+import { useIdentity } from '../../hooks/useIdentity'
 import ActionButton from '../../components/common/ActionButton'
 import FilterSelect from '../../components/common/FilterSelect'
 import QueryErrorState from '../../components/common/QueryErrorState'
@@ -42,6 +43,7 @@ import {
 } from '../../components/memory/format'
 import { labelsOrAccounts } from '../../components/memory/personLabels'
 import {
+  DEFAULT_MEMORY_FILTERS,
   DEFAULT_MEMORY_PAGE_SIZE,
   MEMORY_PAGE_SIZE_OPTIONS,
   MEMORY_TAB_FILTER_FIELDS,
@@ -50,8 +52,13 @@ import {
   filtersToParagraphQuery,
   filtersToParagraphSelection,
   filtersToSearchParams,
+  filtersToSimpleQuery,
+  fullStatusFilter,
   isMemoryKind,
+  isWorkspaceAuthorizedScope,
+  keepSearchParams,
   parsePageSize,
+  simpleStatusFilter,
   type MemoryFilterState,
   type MemoryKind,
 } from '../../components/memory/filters'
@@ -59,14 +66,22 @@ import { useMemoryScopeOptions } from '../../components/memory/useMemoryScopeOpt
 import { isNotFoundError } from '../../services/api/axios'
 import { BORDER_RADIUS, CHIP_VARIANTS } from '../../theme/variants'
 import {
+  EPISODE_SORTS,
+  MEMORY_STATUS_FILTERS,
+  SIMPLE_SORTS,
+  SIMPLE_STATUS_FILTERS,
+  SORTS,
   memoryApi,
   type BulkAction,
   type BulkSelection,
+  type EntityListItem,
   type EpisodeListItem,
-  type MemoryScopeParams,
+  type MemorySort,
   type MemoryType,
   type ParagraphListItem,
+  type RelationListItem,
 } from '../../services/api/memory'
+import type { MemoryTabProps } from './types'
 
 /**
  * 「记忆条目」标签
@@ -75,14 +90,12 @@ import {
  * 知识类型」，也没有批量（后端只提供段落批量接口）。所以两种 kind 各建一张表，
  * 而不是在同一张表里塞一堆条件分支。
  *
+ * 实体与关系是另外两种 kind：只读的简单列表（范围类筛选、两态状态、关键词、两种时间排序），
+ * 没有批量、没有分组；点一行打开的是同一个单条对话框。
+ *
  * 段落另有两种看法：按人、按事件折叠成组（`ParagraphGroupsView`）。分组只是换个角度看
  * 同一批段落，筛选不变；批量与排序留在平铺列表里，组里「在列表里看」会带着这一组的筛选跳回来。
  */
-
-interface ItemsTabProps {
-  scope: MemoryScopeParams
-  isScopeReady: boolean
-}
 
 /** 段落的看法：平铺列表，或按人 / 按事件折叠成组（地址栏 `view`，平铺时不写） */
 type ParagraphView = 'list' | 'person' | 'topic'
@@ -95,12 +108,43 @@ const EPISODE_FIELDS: Array<keyof MemoryFilterState> = [
   'chatKey',
   'presetId',
   'partition',
+  'workspaceId',
   'domain',
   'timeFrom',
   'timeTo',
   'sort',
   'order',
 ]
+
+// 实体与关系只有范围类的筛选、状态、关键词与排序；没有按人、类型、时间这几维
+const SIMPLE_FIELDS: Array<keyof MemoryFilterState> = [
+  'search',
+  'status',
+  'chatKey',
+  'presetId',
+  'partition',
+  'workspaceId',
+  'domain',
+  'sort',
+  'order',
+]
+
+const KIND_FIELDS: Record<MemoryKind, Array<keyof MemoryFilterState>> = {
+  paragraph: PARAGRAPH_FIELDS,
+  episode: EPISODE_FIELDS,
+  entity: SIMPLE_FIELDS,
+  relation: SIMPLE_FIELDS,
+}
+
+const KIND_SORTS: Record<MemoryKind, readonly MemorySort[]> = {
+  paragraph: SORTS,
+  episode: EPISODE_SORTS,
+  entity: SIMPLE_SORTS,
+  relation: SIMPLE_SORTS,
+}
+
+const isSimpleKind = (kind: MemoryKind): kind is 'entity' | 'relation' =>
+  kind === 'entity' || kind === 'relation'
 
 // 「批量操作」菜单：隔离是主按钮，其余按「放回 / 冻结 / 解冻 / 删除 / 彻底删除」排列
 const BULK_MENU_ACTIONS: Array<{ action: BulkAction; labelKey: string }> = [
@@ -111,11 +155,23 @@ const BULK_MENU_ACTIONS: Array<{ action: BulkAction; labelKey: string }> = [
   { action: 'hard_delete', labelKey: 'actions.hardDelete' },
 ]
 
-export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
+// 租户按工作区授权时整批只能做这三种：范围里可能有只靠工作区放行的行，后端别的一律拒绝
+const WORKSPACE_BULK_ACTIONS: readonly BulkAction[] = ['freeze', 'unfreeze', 'delete']
+
+const isDestructiveBulk = (action: BulkAction) => action === 'delete' || action === 'hard_delete'
+
+export default function ItemsTab({
+  scope,
+  isScopeReady,
+  hiddenFields,
+  keepParams,
+  emptyNote,
+}: MemoryTabProps) {
   const theme = useTheme()
   const queryClient = useQueryClient()
   const { t } = useTranslation('memory')
   const [searchParams, setSearchParams] = useSearchParams()
+  const { isTenantScoped } = useIdentity()
   // 从好感页跳过来的链接带着 `instance` 时先切到那一段所在的实例（规则见 hook 的注释）
   useDeepLinkInstance()
 
@@ -123,6 +179,16 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
   const kindParam = searchParams.get('kind')
   const kind: MemoryKind = isMemoryKind(kindParam) ? kindParam : 'paragraph'
   const pageSize = parsePageSize(searchParams.get('pageSize'))
+  const simpleKind = isSimpleKind(kind)
+  // 筛选栏看到的状态先按当前类型收窄：两套状态共用地址栏的 `status`，手改地址带来的
+  // 另一套取值不该让下拉停在一个不存在的选项上
+  const barFilters = useMemo<MemoryFilterState>(
+    () => ({
+      ...filters,
+      status: simpleKind ? simpleStatusFilter(filters.status) : fullStatusFilter(filters.status),
+    }),
+    [filters, simpleKind]
+  )
   // 段落的看法：平铺列表，或按人 / 按事件折叠成组。事件本身没有分组视图
   const viewParam = searchParams.get('view')
   const view: ParagraphView =
@@ -188,8 +254,21 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
     if (nextPageSize !== DEFAULT_MEMORY_PAGE_SIZE) params.set('pageSize', String(nextPageSize))
     // 详情是开着的那一段，翻页 / 改筛选不该把它从地址栏里抹掉
     if (itemFromUrl !== null) params.set('item', String(itemFromUrl))
-    setSearchParams(params, { replace: true })
+    setSearchParams(keepSearchParams(params, searchParams, keepParams), { replace: true })
   }
+
+  /** 空状态的说明：嵌进别的页面时宿主可以多给一句 */
+  const withEmptyNote = (hint: string) =>
+    emptyNote ? (
+      <>
+        {hint}
+        <Box component="span" sx={{ display: 'block', mt: 0.5 }}>
+          {emptyNote}
+        </Box>
+      </>
+    ) : (
+      hint
+    )
 
   const clearSelection = () => {
     setSelectedIds(new Set())
@@ -204,18 +283,22 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
   const handleKindChange = (nextKind: MemoryKind) => {
     if (nextKind === kind) return
     clearSelection()
-    const nextFilters: MemoryFilterState = {
-      ...filters,
-      page: 1,
-      // 事件不支持这几项，切过去时清掉，避免 URL 与界面各说一套
-      person: nextKind === 'episode' ? '' : filters.person,
-      cognitiveType: nextKind === 'episode' ? '' : filters.cognitiveType,
-      knowledgeType: nextKind === 'episode' ? '' : filters.knowledgeType,
-      sensitive: nextKind === 'episode' ? '' : filters.sensitive,
-      originKind: nextKind === 'episode' ? '' : filters.originKind,
-      episode: nextKind === 'episode' ? '' : filters.episode,
+    // 只带新类型也认的筛选，其余清掉，避免 URL 与界面各说一套：事件没有按人 / 认知类型 /
+    // 知识类型这几项，实体与关系连时间、来源也没有
+    const nextFilters: MemoryFilterState = { ...DEFAULT_MEMORY_FILTERS, page: 1 }
+    KIND_FIELDS[nextKind].forEach(field => {
+      Object.assign(nextFilters, { [field]: filters[field] })
+    })
+    // 「所属事件」不在筛选栏里画控件，只有段落列表认
+    if (nextKind === 'paragraph') nextFilters.episode = filters.episode
+    // 状态与排序各类型认的取值不一样，新类型不认的回落默认
+    nextFilters.status = isSimpleKind(nextKind)
+      ? simpleStatusFilter(filters.status)
+      : fullStatusFilter(filters.status)
+    if (!KIND_SORTS[nextKind].includes(filters.sort)) {
+      nextFilters.sort = DEFAULT_MEMORY_FILTERS.sort
     }
-    writeQuery(nextFilters, nextKind, pageSize, nextKind === 'episode' ? 'list' : view)
+    writeQuery(nextFilters, nextKind, pageSize, nextKind === 'paragraph' ? view : 'list')
   }
 
   const handleViewChange = (nextView: ParagraphView) => {
@@ -250,6 +333,22 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
     retry: false,
   })
 
+  const entitiesQuery = useQuery({
+    queryKey: ['memory', 'entities', scope, filters, pageSize],
+    queryFn: () =>
+      memoryApi.listEntities({ ...filtersToSimpleQuery(filters, pageSize), ...scope }),
+    enabled: isScopeReady && kind === 'entity',
+    retry: false,
+  })
+
+  const relationsQuery = useQuery({
+    queryKey: ['memory', 'relations', scope, filters, pageSize],
+    queryFn: () =>
+      memoryApi.listRelations({ ...filtersToSimpleQuery(filters, pageSize), ...scope }),
+    enabled: isScopeReady && kind === 'relation',
+    retry: false,
+  })
+
   const optionsQuery = useMemoryScopeOptions(scope)
   const channelNames = useMemo(() => {
     const map = new Map<string, string>()
@@ -269,7 +368,16 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
 
   const paragraphs = paragraphsQuery.data?.items ?? []
   const episodes = episodesQuery.data?.items ?? []
-  const total = kind === 'paragraph' ? (paragraphsQuery.data?.total ?? 0) : (episodesQuery.data?.total ?? 0)
+  const entities = entitiesQuery.data?.items ?? []
+  const relations = relationsQuery.data?.items ?? []
+  const total =
+    (kind === 'paragraph'
+      ? paragraphsQuery.data?.total
+      : kind === 'episode'
+        ? episodesQuery.data?.total
+        : kind === 'entity'
+          ? entitiesQuery.data?.total
+          : relationsQuery.data?.total) ?? 0
 
   const pageSizeSelect = (
     <FilterSelect
@@ -434,6 +542,113 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
     },
   ]
 
+  const updatedAtColumn = <Row extends { update_time: string }>(): ServerDataTableColumn<Row> => ({
+    key: 'updatedAt',
+    header: t('columns.updatedAt'),
+    width: 130,
+    hideOnMobile: true,
+    render: row => (
+      <SimpleTooltip title={formatFullDateTime(row.update_time)}>
+        <Typography variant="body2" noWrap>
+          {formatListTime(row.update_time)}
+        </Typography>
+      </SimpleTooltip>
+    ),
+  })
+
+  const entityColumns: ServerDataTableColumn<EntityListItem>[] = [
+    {
+      key: 'name',
+      header: t('columns.name'),
+      width: 300,
+      render: row => (
+        <Box sx={{ minWidth: 0 }}>
+          <Typography variant="body2" noWrap title={row.name}>
+            {row.name || '—'}
+          </Typography>
+          {row.canonical_name && row.canonical_name !== row.name && (
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              noWrap
+              display="block"
+              title={row.canonical_name}
+            >
+              {row.canonical_name}
+            </Typography>
+          )}
+        </Box>
+      ),
+    },
+    {
+      key: 'entityType',
+      header: t('columns.type'),
+      width: 120,
+      render: row => (
+        <Typography variant="body2" noWrap>
+          {row.entity_type
+            ? t(`graph.entityType.${row.entity_type}`, { defaultValue: row.entity_type })
+            : '—'}
+        </Typography>
+      ),
+    },
+    {
+      key: 'appearances',
+      header: t('columns.appearances'),
+      width: 110,
+      align: 'right',
+      hideOnMobile: true,
+      render: row => (
+        <Typography variant="body2" noWrap sx={{ fontVariantNumeric: 'tabular-nums' }}>
+          {row.appearance_count.toLocaleString()}
+        </Typography>
+      ),
+    },
+    {
+      key: 'status',
+      header: t('columns.status'),
+      width: 110,
+      render: row => <MemoryStatusChip status={row.status} />,
+    },
+    updatedAtColumn<EntityListItem>(),
+  ]
+
+  const relationColumns: ServerDataTableColumn<RelationListItem>[] = [
+    {
+      key: 'relation',
+      header: t('columns.relation'),
+      width: 380,
+      render: row => {
+        // 主语 / 宾语实体不在、或当前身份看不见时名字是空串
+        const text = `${row.subject_name || '—'} → ${row.predicate || '—'} → ${row.object_name || '—'}`
+        return (
+          <Typography variant="body2" noWrap title={text}>
+            {text}
+          </Typography>
+        )
+      },
+    },
+    {
+      key: 'effectiveWeight',
+      header: t('columns.effectiveWeight'),
+      width: 110,
+      align: 'right',
+      hideOnMobile: true,
+      render: row => (
+        <Typography variant="body2" noWrap sx={{ fontVariantNumeric: 'tabular-nums' }}>
+          {row.effective_weight.toFixed(2)}
+        </Typography>
+      ),
+    },
+    {
+      key: 'status',
+      header: t('columns.status'),
+      width: 110,
+      render: row => <MemoryStatusChip status={row.status} />,
+    },
+    updatedAtColumn<RelationListItem>(),
+  ]
+
   const bulkSelection: BulkSelection = selectAllFiltered
     ? { filter: filtersToParagraphSelection(filters) }
     : { ids: Array.from(selectedIds).map(id => Number(id)) }
@@ -448,6 +663,15 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
   }
 
   const showSelectionBar = selectedIds.size > 0 || selectAllFiltered
+
+  // 「按工作区授权」= 带了工作区、没带实例。租户在这种范围下批量菜单只留删除、冻结、解冻；
+  // 要对自己实例的行做别的批量操作，得在选定实例的范围里做
+  const workspaceBulkOnly = isTenantScoped && isWorkspaceAuthorizedScope(scope)
+  const bulkMenuActions = workspaceBulkOnly
+    ? BULK_MENU_ACTIONS.filter(item => WORKSPACE_BULK_ACTIONS.includes(item.action))
+    : BULK_MENU_ACTIONS
+  const bulkMenuSafe = bulkMenuActions.filter(item => !isDestructiveBulk(item.action))
+  const bulkMenuDestructive = bulkMenuActions.filter(item => isDestructiveBulk(item.action))
 
   const renderSelectionBar = () => (
     <Box
@@ -480,13 +704,15 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
         {selectAllFiltered ? t('bulk.selectOnlyChecked') : t('bulk.selectAll', { total })}
       </ActionButton>
       <Box sx={{ flex: 1 }} />
-      <ActionButton
-        tone="secondary"
-        size="small"
-        onClick={() => setBulkAction('quarantine')}
-      >
-        {t('actions.quarantine')}
-      </ActionButton>
+      {!workspaceBulkOnly && (
+        <ActionButton
+          tone="secondary"
+          size="small"
+          onClick={() => setBulkAction('quarantine')}
+        >
+          {t('actions.quarantine')}
+        </ActionButton>
+      )}
       <ActionButton
         tone="secondary"
         size="small"
@@ -502,13 +728,15 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
         anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
         transformOrigin={{ vertical: 'top', horizontal: 'right' }}
       >
-        {BULK_MENU_ACTIONS.slice(0, 3).map(item => (
+        {bulkMenuSafe.map(item => (
           <MenuItem key={item.action} onClick={() => openBulkAction(item.action)}>
             <Typography variant="body2">{t(item.labelKey)}</Typography>
           </MenuItem>
         ))}
-        <Divider sx={{ my: 0.5 }} />
-        {BULK_MENU_ACTIONS.slice(3).map(item => (
+        {bulkMenuSafe.length > 0 && bulkMenuDestructive.length > 0 && (
+          <Divider sx={{ my: 0.5 }} />
+        )}
+        {bulkMenuDestructive.map(item => (
           <MenuItem
             key={item.action}
             onClick={() => openBulkAction(item.action)}
@@ -526,16 +754,28 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5, minHeight: 0, flex: 1 }}>
       <ScopeFilterBar
-        value={filters}
+        value={barFilters}
         onChange={handleFiltersChange}
-        fields={kind === 'paragraph' ? PARAGRAPH_FIELDS : EPISODE_FIELDS}
+        fields={KIND_FIELDS[kind]}
         scope={scope}
+        hiddenFields={hiddenFields}
+        sortValues={KIND_SORTS[kind]}
+        statusValues={simpleKind ? SIMPLE_STATUS_FILTERS : MEMORY_STATUS_FILTERS}
+        searchPlaceholder={
+          kind === 'entity'
+            ? t('filters.searchEntityPlaceholder')
+            : kind === 'relation'
+              ? t('filters.searchRelationPlaceholder')
+              : undefined
+        }
         leading={
           <SegmentedControl
             value={kind}
             options={[
               { value: 'paragraph', label: t('kind.paragraph') },
               { value: 'episode', label: t('kind.episode') },
+              { value: 'entity', label: t('kind.entity') },
+              { value: 'relation', label: t('kind.relation') },
             ]}
             onChange={handleKindChange}
           />
@@ -576,6 +816,7 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
           scope={scope}
           filters={filters}
           isScopeReady={isScopeReady}
+          emptyNote={emptyNote}
           channelLabel={channelLabel}
           onOpenParagraph={id => openRowDetail({ memoryType: 'paragraph', id })}
           onShowInList={showGroupInList}
@@ -607,7 +848,7 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
               )
             }
             emptyTitle={t('empty.itemsTitle')}
-            emptyHint={t('empty.itemsHint')}
+            emptyHint={withEmptyNote(t('empty.itemsHint'))}
             onRowClick={row => openRowDetail({ memoryType: 'paragraph', id: row.id })}
             selection={{
               selectedIds,
@@ -620,6 +861,64 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
             paginationExtra={pageSizeSelect}
           />
         </Box>
+      ) : kind === 'entity' ? (
+        <ServerDataTable<EntityListItem>
+          columns={entityColumns}
+          rows={entities}
+          getRowId={row => row.id}
+          total={total}
+          page={filters.page}
+          pageSize={pageSize}
+          onPageChange={page => writeQuery({ ...filters, page }, kind)}
+          loading={entitiesQuery.isPending}
+          fetching={entitiesQuery.isFetching}
+          error={entitiesQuery.error}
+          onRetry={() => void entitiesQuery.refetch()}
+          renderError={error =>
+            isNotFoundError(error) ? (
+              <MemoryNotFoundState />
+            ) : (
+              <QueryErrorState
+                error={error}
+                onRetry={() => void entitiesQuery.refetch()}
+                compact
+              />
+            )
+          }
+          emptyTitle={t('empty.entitiesTitle')}
+          emptyHint={withEmptyNote(t('empty.entitiesHint'))}
+          onRowClick={row => openRowDetail({ memoryType: 'entity', id: row.id })}
+          paginationExtra={pageSizeSelect}
+        />
+      ) : kind === 'relation' ? (
+        <ServerDataTable<RelationListItem>
+          columns={relationColumns}
+          rows={relations}
+          getRowId={row => row.id}
+          total={total}
+          page={filters.page}
+          pageSize={pageSize}
+          onPageChange={page => writeQuery({ ...filters, page }, kind)}
+          loading={relationsQuery.isPending}
+          fetching={relationsQuery.isFetching}
+          error={relationsQuery.error}
+          onRetry={() => void relationsQuery.refetch()}
+          renderError={error =>
+            isNotFoundError(error) ? (
+              <MemoryNotFoundState />
+            ) : (
+              <QueryErrorState
+                error={error}
+                onRetry={() => void relationsQuery.refetch()}
+                compact
+              />
+            )
+          }
+          emptyTitle={t('empty.relationsTitle')}
+          emptyHint={withEmptyNote(t('empty.relationsHint'))}
+          onRowClick={row => openRowDetail({ memoryType: 'relation', id: row.id })}
+          paginationExtra={pageSizeSelect}
+        />
       ) : (
         <ServerDataTable<EpisodeListItem>
           columns={episodeColumns}
@@ -645,7 +944,7 @@ export default function ItemsTab({ scope, isScopeReady }: ItemsTabProps) {
             )
           }
           emptyTitle={t('empty.episodesTitle')}
-          emptyHint={t('empty.episodesHint')}
+          emptyHint={withEmptyNote(t('empty.episodesHint'))}
           onRowClick={row => openRowDetail({ memoryType: 'episode', id: row.id })}
           paginationExtra={pageSizeSelect}
         />

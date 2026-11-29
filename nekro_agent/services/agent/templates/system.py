@@ -52,3 +52,6 @@ class SystemPrompt(PromptTemplate):
     # 角色扮演预设排好的整块文字。非空时替换 `channel_static`（人设节），且模板不再
     # 单独输出 `worldbook_prompt`（世界书已经在块里）；空串时输出与改造前逐字相同。
     rp_block: str = ""
+    # 多角色同台的舞台说明（宿主写的事实，已带本轮令牌标签）：紧跟人设节（或预设块）之后。
+    # 空串时模板不输出，结果与改造前逐字相同。
+    stage_prompt: str = ""

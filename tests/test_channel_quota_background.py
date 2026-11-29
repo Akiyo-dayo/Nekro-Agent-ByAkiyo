@@ -187,7 +187,7 @@ class _FakeChannel:
         self.save_calls += 1
 
     async def get_effective_config(self) -> Any:
-        return SimpleNamespace(AI_CHAT_PRESET_SETTING="")
+        return SimpleNamespace()
 
     def memory_state(self) -> dict[str, Any]:
         return json.loads(self.data).get("memory_state", {})

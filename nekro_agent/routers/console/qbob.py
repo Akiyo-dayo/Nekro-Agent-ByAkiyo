@@ -7,7 +7,7 @@
 
 | 档 | 端点 | 要求 |
 |---|---|---|
-| 部署级 / 接入拓扑 | 服务状态、手工设置服务账号、扫码接入、手填接入、重新接线、解绑 | `Role.Super` |
+| 部署级 / 接入拓扑 | 服务状态、手工设置服务账号、扫码接入、手填接入、重新接线、刷新群状态、解绑 | `Role.Super` |
 | 自助运维 | 读 bot 状态、启用/停用与两项开关、重载 | `Role.Admin` + 实例归属校验 |
 
 接入归平台方：它决定「哪个 QQ 机器人接到哪个实例」，并写入带实例令牌的出站端点，
@@ -145,6 +145,21 @@ async def rewire(
     """把 bot 的反向 WS 端点写回 NA 期望的那一条（地址与令牌由后端推导）"""
     instance = await _resolve_qbob_instance(instance_key)
     return await qbob_manager.rewire(instance)
+
+
+@router.post("/instances/{instance_key}/qbob/refresh-group-state", summary="让 qbob 刷新群状态")
+@require_role(Role.Super)
+async def refresh_group_state(
+    instance_key: str,
+    _current_user: DBUser = Depends(get_current_active_user),
+) -> ActionOkResponse:
+    """群主在 QQ 里改了「主动发言 / 接收全部消息」后，让 qbob 重新读取这个 bot 各群的权限
+
+    用 NA 的 qbob 服务账号调 qbob 管理台同名功能，平台方不需要知道 qbob 管理台的口令。
+    """
+    instance = await _resolve_qbob_instance(instance_key)
+    summary = await qbob_manager.refresh_group_state(instance)
+    return ActionOkResponse(message=summary.message())
 
 
 @router.delete("/instances/{instance_key}/qbob", summary="解绑 qbob bot")

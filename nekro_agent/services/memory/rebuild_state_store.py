@@ -99,6 +99,12 @@ class MemoryRebuildChannelState(BaseModel):
     # 闸开时这个频道的旧域行是否已经删过。落盘保存：续跑时靠它避免把已经写出的新行再删一遍；
     # 旧的状态文件没有这个键，读成 False。
     domain_reset_done: bool = False
+    # 这个频道已经回放了几批、其中几批被沉淀判为跳过（解析失败、内容被拦、供应商拒答），以及
+    # 最近一次跳过的原因。全部批次都被跳过时频道按失败收尾（一条新记忆都没写出来，不能报成完成）。
+    # 旧的状态文件没有这几个键，读成 0 / None。
+    replayed_batches: int = 0
+    skipped_batches: int = 0
+    last_skip_reason: str | None = None
 
 
 class MemoryRebuildChannelsFile(BaseModel):
@@ -132,6 +138,10 @@ class MemoryRebuildJobState(BaseModel):
     current_chat_key: str | None = None
     # 频道级失败只影响这个频道，任务本身仍会走完。旧状态文件没有这个键，读进来是空列表。
     failed_channels: list[str] = Field(default_factory=list)
+    # 这次重建要不要回放绑定频道的聊天记录。快照时按当时的域分区闸定下来并落盘，之后不再变：
+    # 闸开时聊天记忆在域分区里，由「记忆」页按频道 / 实例重建，工作区重建不碰它。
+    # 旧的状态文件没有这个键，读成 True，续跑时照旧回放频道。
+    include_channels: bool = True
     checkpoints: RebuildCheckpoints = Field(default_factory=RebuildCheckpoints)
     snapshot: RebuildSnapshot = Field(default_factory=RebuildSnapshot)
     progress: RebuildProgress = Field(default_factory=RebuildProgress)

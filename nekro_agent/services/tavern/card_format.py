@@ -15,11 +15,13 @@ import base64
 import binascii
 import copy
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from nekro_agent.services.worldbook import unsupported as wb_unsupported
+from nekro_agent.tools.text_sanitize import strip_nul
 
 from .card_png import PNG_SIGNATURE, PngCardInfo, card_text_from_png, read_png
 from .errors import CardFileRejected
@@ -384,15 +386,59 @@ def _identify(card: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     raise CardFileRejected("不是酒馆人设卡")
 
 
+class NonFiniteJsonNumber(ValueError):
+    """JSON 里出现了 NaN / Infinity / -Infinity，或者大到溢出成无穷的数字"""
+
+
+NON_FINITE_JSON_REASON = "不是合法的 JSON：含 NaN / Infinity 这类标准 JSON 不允许的数值，请改成数字或 null 后再导入"
+
+
+def _reject_constant(token: str) -> Any:
+    raise NonFiniteJsonNumber(token)
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise NonFiniteJsonNumber(token)
+    return value
+
+
+def loads_strict_json(text: str) -> Any:
+    """按标准 JSON 解析：不收 NaN / Infinity，也不收溢出成无穷的数字
+
+    Python 的 `json.loads` 默认照收这些记号，落库时再原样写回去，而 PostgreSQL 的
+    json / jsonb 不认它们，导入会在写库那一步失败成 500。在解析时就拒掉，调用方能给出
+    看得懂的原因。拒收时抛 :class:`NonFiniteJsonNumber`（`ValueError` 的子类）。
+    """
+    return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
+
+
+def _ensure_finite_numbers(obj: Any) -> None:
+    """已经反序列化的对象里不能有非有限的浮点数（云端信封走这里，不经过上面的解析）"""
+    stack: list[Any] = [obj]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise CardFileRejected(NON_FINITE_JSON_REASON)
+        elif isinstance(value, dict):
+            stack.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            stack.extend(value)
+
+
 def _load_json(text: str) -> dict[str, Any]:
     """解析一段 JSON 文本：大小、语法、顶层形状与嵌套深度都在这里守"""
     if len(text.encode("utf-8")) > MAX_CARD_JSON_BYTES:
         raise CardFileRejected(f"卡片 JSON 超过 {MAX_CARD_JSON_BYTES // (1024 * 1024)} MiB")
     try:
-        parsed = json.loads(text)
+        parsed = loads_strict_json(text)
     except RecursionError as exc:
         # 解析器自己是递归的：极深的括号会在深度检查之前撑爆它。
         raise CardFileRejected(f"JSON 嵌套超过 {MAX_JSON_DEPTH} 层") from exc
+    except NonFiniteJsonNumber as exc:
+        raise CardFileRejected(NON_FINITE_JSON_REASON) from exc
     except ValueError as exc:
         raise CardFileRejected("不是合法的 JSON") from exc
     if not isinstance(parsed, dict):
@@ -408,11 +454,16 @@ def parse_card_object(obj: Any, *, source_format: str) -> ParsedCard:
     `card` 与上传的文件内容本质相同，不能因为少了「读文件」这一步就走另一条宽松的
     路径。`source_format` 只用于报告来源，上传是 `png` / `json`，云端是 `cloud`。
     拒绝时只给中文原因，不带卡片原文。
+
+    深度检查之后先把整个对象里的 NUL 静默剔掉：PG 的 text / varchar / jsonb 都不收 NUL，
+    文件里带一个就会让落库失败，而 NUL 在卡片文字里没有任何意义。`raw` 存的也必须是清过的。
     """
     if not isinstance(obj, dict):
         raise CardFileRejected("卡片 JSON 的顶层必须是一个对象")
     _ensure_depth_within_limit(obj)
-    card: dict[str, Any] = obj
+    # 原文整份落库（`card_raw` 是 JSON 列）：NaN / Infinity 进去 PostgreSQL 会拒收。
+    _ensure_finite_numbers(obj)
+    card: dict[str, Any] = strip_nul(obj)
     spec, raw_data = _identify(card)
     normalized, notes = normalize_data(raw_data)
     notes.extend(detect_unsupported(normalized))

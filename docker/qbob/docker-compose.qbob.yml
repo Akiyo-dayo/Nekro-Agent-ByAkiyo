@@ -12,18 +12,19 @@ services:
       # NA 经容器网络访问 qbob 管理面；没有这一行 = 本部署未附带 qbob，后台里该协议端置灰
       - NEKRO_QBOB_ADMIN_URL=http://${INSTANCE_NAME:-}nekro_qbob:17810
       # 界面「所用提交」用：与实际构建 qbob 镜像的 QBOB_REF 是同一个值的默认
-      - NEKRO_QBOB_REF=${QBOB_REF:-9c36d577bae36f205c0ad04b88afe11588fe56aa}
+      - NEKRO_QBOB_REF=${QBOB_REF:-0c605d4381336bc657290c5c50c819d7767996fc}
 
   nekro_qbob:
     build:
       context: ./qbob
       args:
-        QBOB_REF: ${QBOB_REF:-9c36d577bae36f205c0ad04b88afe11588fe56aa}
-        WITH_CHROMIUM: ${QBOB_WITH_CHROMIUM:-false}
+        QBOB_REF: ${QBOB_REF:-0c605d4381336bc657290c5c50c819d7767996fc}
+        WITH_TEXTIMG_FONTS: ${QBOB_WITH_TEXTIMG_FONTS:-true}
         PIP_INDEX_URL: ${QBOB_PIP_INDEX_URL:-}
     # 本地镜像名带上游提交：本机没有这个镜像时 `up` 才构建，平时 `up` 不会重新拉源码与依赖；
-    # 改了 QBOB_REF 镜像名跟着变，下次 `up` 自动按新提交构建。拉取时用 `pull --ignore-buildable` 跳过它
-    image: nekro-qbob:${QBOB_REF:-9c36d577bae36f205c0ad04b88afe11588fe56aa}
+    # 改了 QBOB_REF 镜像名跟着变，下次 `up` 自动按新提交构建。.env 没设 QBOB_REF 时取这里的默认提交，
+    # 升级换上新版本文件就跟着升；.env 里设了值则以它为准。拉取时用 `pull --ignore-buildable` 跳过它
+    image: nekro-qbob:${QBOB_REF:-0c605d4381336bc657290c5c50c819d7767996fc}
     container_name: ${INSTANCE_NAME:-}nekro_qbob
     environment:
       # 与 NA 容器里的挂载路径一致：NA 要读这里的首启 admin 口令文件和 qbob 返回的本地媒体路径

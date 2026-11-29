@@ -327,7 +327,7 @@ export interface TavernPreviewMessage {
   role: string
   text: string
   /** 这条消息来自哪一段；组装顺序固定，界面据此分组 */
-  source: 'system' | 'example' | 'history'
+  source: 'system' | 'example' | 'history' | 'preset'
 }
 
 export interface TavernPreviewPrefill {

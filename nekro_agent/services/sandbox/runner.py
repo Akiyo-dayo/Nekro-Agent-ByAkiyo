@@ -94,6 +94,18 @@ CODE_RUN_END_FLAGS = {
     ExecStopType.MULTIMODAL_AGENT: "[SANDBOX_RUN_ENDS_WITH_MULTIMODAL_AGENT]",  # 多模态代理停止 (exit code 11)
 }
 
+# 执行记录里算「成功」的收尾（仪表盘的沙盒成功率、执行日志的成败筛选都按它）。AGENT / MULTIMODAL_AGENT 是
+# 插件方法有意的续跑点；MANUAL（exit 9）同样是：运行时契约教模型「print 想看的东西 + exit(9)」调试，下一轮接着写，
+# 无进展判据也按续跑点对待（`run_agent.py` 的说明）。以前漏了它，模型照教的写法调试一次就记一次失败
+SUCCESSFUL_STOP_TYPES = frozenset(
+    {
+        ExecStopType.NORMAL,
+        ExecStopType.AGENT,
+        ExecStopType.MULTIMODAL_AGENT,
+        ExecStopType.MANUAL,
+    }
+)
+
 EXEC_SCRIPT = f"""
 rm -f {CONTAINER_WORK_DIR}/{RUN_CODE_FILENAME} &&
 cp {CONTAINER_SHARE_DIR}/{CODE_FILENAME} {CONTAINER_WORK_DIR}/{RUN_CODE_FILENAME} &&
@@ -520,6 +532,9 @@ async def run_code_in_sandbox(
             container_config={
                 "Image": config.SANDBOX_IMAGE_NAME,
                 "Labels": {SANDBOX_CONTAINER_LABEL: sandbox_container_owner()},
+                # 沙盒里的 nekro_browser 读这个变量：隔离没装上时它拒绝启动浏览器。
+                # 放在顶层与 Image / Cmd 同级；docker-guard 的建容器白名单里本来就有 Env。
+                "Env": [f"NEKRO_SANDBOX_ISOLATED={'1' if network_plan.isolated else '0'}"],
                 "Cmd": ["bash", "-c", EXEC_SCRIPT],
                 "HostConfig": {
                     "Binds": [
@@ -653,12 +668,7 @@ async def run_code_in_sandbox(
         code_text=scrubbed_code,
         thought_chain=scrubbed_thought,
         outputs=scrubbed_output,
-        success=stop_type
-        in [
-            ExecStopType.NORMAL,
-            ExecStopType.AGENT,
-            ExecStopType.MULTIMODAL_AGENT,
-        ],  # AGENT 状态也视为成功
+        success=stop_type in SUCCESSFUL_STOP_TYPES,
         stop_type=stop_type,
         use_model=(llm_response and llm_response.use_model) or "",
         exec_time_ms=exec_time,

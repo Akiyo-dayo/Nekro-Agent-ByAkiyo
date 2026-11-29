@@ -10,6 +10,8 @@
 - 带深度的块交给历史渲染，按世界书「深度」的同一套下标规则插进聊天记录。
 - `preface` 是放在包裹之外的宿主说明，只能是插件写死的常量；这里照样清洗、拆边界、截断，
   防的是插件写错，不是给外部文字留口子。
+- `host_text` 是插件自己拼的可信文字（与返回 `str` 同等对待），放在最前面；不可信正文不注入时
+  它照样注入。
 
 另有一个**不用令牌**的就地版本（:func:`render_injection_inline`），给插件激活这类会把结果送回
 沙盒、落成系统消息的入口用：本轮令牌绝不能出现在那里。
@@ -70,6 +72,22 @@ def _preface_of(value: Any) -> str:
     return defang_boundary_tags(sanitize_block_text(value, MAX_PREFACE_CHARS))
 
 
+def _host_text_of(value: Any) -> str:
+    # 插件自己拼的可信文字：与直接返回 `str` 同等对待，原样使用
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    return value
+
+
+def _after_host(host: str, text: str) -> str:
+    if not host:
+        return text
+    if not text:
+        return host
+    separator = "" if host.endswith("\n") else "\n"
+    return f"{host}{separator}{text}"
+
+
 def _structured(raw: Any, module_name: str) -> Optional[PromptInjection]:
     """结构化返回且正文是字符串时返回它；其它类型记一条日志、返回 `None`"""
     if not isinstance(raw, PromptInjection):
@@ -105,44 +123,47 @@ def render_injection(
     depth = _depth_of(injection.depth)
     kind = _kind_of(injection.kind)
     preface = _preface_of(injection.preface)
+    host = _host_text_of(injection.host_text)
     if injection.untrusted:
         if suppress_untrusted:
-            return RenderedInjection("", depth)
+            return RenderedInjection(host, depth)
         if not one_time_code:
             logger.debug(f"插件 {module_name} 的不可信注入拿不到本轮令牌，本轮不注入")
-            return RenderedInjection("", depth)
+            return RenderedInjection(host, depth)
         body = defang_boundary_tags(sanitize_block_text(injection.text, MAX_UNTRUSTED_CHARS))
         if not body:
-            return RenderedInjection("", depth)
+            return RenderedInjection(host, depth)
         plugin_attr = _ATTR_UNSAFE.sub("_", module_name) or "unknown"
         block = wrap_untrusted_block(one_time_code, kind, body, source="plugin", plugin=plugin_attr)
     else:
         if not injection.text.strip():
-            return RenderedInjection("", depth)
+            return RenderedInjection(host, depth)
         if depth is None or not one_time_code:
             block = injection.text
         else:
             # 插进聊天记录的宿主文字也带令牌标签，模型据此分得清「这一段不是哪位群友说的」。
             block = f"<{one_time_code} | {kind} source:plugin>\n{injection.text}\n<{one_time_code} | /{kind}>"
     text = f"{preface}\n{block}" if preface else block
-    return RenderedInjection(text, depth)
+    return RenderedInjection(_after_host(host, text), depth)
 
 
 def render_injection_inline(raw: Any, *, module_name: str) -> str:
     """不用令牌的就地版本：只有 `untrusted=False` 且不指定深度的结构化返回才给出文字
 
     给会把结果送回沙盒、落成系统消息的入口用（插件激活）：那里绝不能出现本轮令牌，也不能把
-    聊天里来的文字变成「系统说的话」。不可信的、要插到深度的一律给空串。
+    聊天里来的文字变成「系统说的话」。要插到深度的一律给空串；不可信的正文不给，只给插件自己的
+    `host_text`。
     """
     if isinstance(raw, str):
         return raw
     injection = _structured(raw, module_name)
-    if injection is None or injection.untrusted or _depth_of(injection.depth) is not None:
+    if injection is None or _depth_of(injection.depth) is not None:
         return ""
-    if not injection.text.strip():
-        return ""
+    host = _host_text_of(injection.host_text)
+    if injection.untrusted or not injection.text.strip():
+        return host
     preface = _preface_of(injection.preface)
-    return f"{preface}\n{injection.text}" if preface else injection.text
+    return _after_host(host, f"{preface}\n{injection.text}" if preface else injection.text)
 
 
 __all__ = [

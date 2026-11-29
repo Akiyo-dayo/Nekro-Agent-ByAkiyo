@@ -968,7 +968,6 @@ export default function PluginsEditorPage() {
               width: '80%',
               maxWidth: 320,
               p: 2,
-              pt: 8,
             },
           }}
         >

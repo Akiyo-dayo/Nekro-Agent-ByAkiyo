@@ -142,6 +142,57 @@ class TestInspect:
                 _current_user=world["tenant"],
             )
 
+    async def test_file_with_a_utf8_bom_is_accepted(self, world: dict[str, Any]) -> None:
+        """有的编辑器另存时加 BOM；人设卡收，预设也该收"""
+        data = b"\xef\xbb\xbf" + json.dumps(wrapped_preset()).encode("utf-8")
+        report = await rp_presets.inspect_rp_preset_endpoint(
+            file=UploadFile(file=io.BytesIO(data), filename="bom.json"),
+            instance_key="t1a",
+            _current_user=world["tenant"],
+        )
+
+        assert report.segments
+
+    @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e999"])
+    async def test_non_finite_numbers_are_rejected_with_a_reason(self, world: dict[str, Any], token: str) -> None:
+        """PostgreSQL 的 jsonb 不认 NaN / Infinity：解析时就拒掉，不让写库那一步变成 500"""
+        text = json.dumps(wrapped_preset()).replace('"name": "wrapped"', f'"name": "wrapped", "temperature": {token}', 1)
+        before = await DBRpPreset.all().count()
+        with pytest.raises(ValidationError, match="NaN / Infinity"):
+            await rp_presets.import_rp_preset_endpoint(
+                file=UploadFile(file=io.BytesIO(text.encode("utf-8")), filename="nan.json"),
+                instance_key="t1a",
+                name=None,
+                _current_user=world["tenant"],
+            )
+        assert await DBRpPreset.all().count() == before
+
+    async def test_parsing_runs_off_the_event_loop(self, world: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+        """解析一份大预设是同步的 CPU 活：放进线程，别卡住所有频道共用的事件循环"""
+        import threading
+
+        seen: list[bool] = []
+        original = rp_presets._parse_upload  # noqa: SLF001
+
+        def spy(data: bytes) -> Any:
+            seen.append(threading.current_thread() is threading.main_thread())
+            return original(data)
+
+        monkeypatch.setattr(rp_presets, "_parse_upload", spy)
+        await rp_presets.inspect_rp_preset_endpoint(
+            file=_upload(wrapped_preset()),
+            instance_key="t1a",
+            _current_user=world["tenant"],
+        )
+        await rp_presets.import_rp_preset_endpoint(
+            file=_upload(wrapped_preset()),
+            instance_key="t1a",
+            name=None,
+            _current_user=world["tenant"],
+        )
+
+        assert seen == [False, False]
+
 
 class TestImportAndVisibility:
     async def test_tenant_imports_into_its_own_instance(self, world: dict[str, Any]) -> None:

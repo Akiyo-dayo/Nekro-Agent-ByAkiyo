@@ -603,7 +603,7 @@ class TestOtherPluginMethodsInAnOpsRound:
         plugin_echo._method_type = method_type  # noqa: SLF001
         pushed: List[str] = []
 
-        async def fake_push(*, chat_key: str, agent_messages: str) -> None:
+        async def fake_push(*, chat_key: str, agent_messages: str, from_round_sandbox: bool = False) -> None:
             pushed.append(agent_messages)
 
         monkeypatch.setattr(rpc_module.plugin_collector, "get_method", lambda name: plugin_echo if name == "plugin_echo" else None)

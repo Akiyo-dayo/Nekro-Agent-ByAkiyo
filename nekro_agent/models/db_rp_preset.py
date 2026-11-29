@@ -2,7 +2,10 @@
 
 一行就是一份导入的预设。原文原样留在 `raw` 里，导出时直接还回去；规范化后的段落
 （顺序、开关、角色、占位标记、深度）放在 `segments`，运行时只读这一份，不再重新解析
-原文。预设自带的正则脚本转成 NA 的清理规则存进 `regex_rules`，这一版只保存、不生效。
+原文。预设自带的正则脚本转成 NA 的清理规则存进 `regex_rules`（最多前 50 条，与人设卡
+同一个上限）；在选用这份预设、开着高级提示词槽位的频道里，它们对 Bot 发出的文字生效
+（见 `services/tavern/cleanup_runtime.py`）。字段说明里的「只存不用」是早先的写法，改它
+要连带生成迁移，所以留着没动。
 
 归属只有一列 `owner_instance_key`，语义照 `DBPreset.owner_instance_key`：空串表示
 平台方的全局预设（所有实例可见可用），否则只属于该实例。
@@ -10,6 +13,9 @@
 
 from tortoise import fields
 from tortoise.models import Model
+from tortoise.signals import pre_save
+
+from nekro_agent.models.nul_guard import strip_nul_before_save
 
 
 class DBRpPreset(Model):
@@ -34,6 +40,10 @@ class DBRpPreset(Model):
 
     class Meta:  # type: ignore
         table = "rp_preset"
+
+
+# PG 的 text / varchar / jsonb 不收 NUL；写入前统一剔除
+pre_save(DBRpPreset)(strip_nul_before_save)
 
 
 __all__ = ["DBRpPreset"]

@@ -402,6 +402,94 @@ class TestBuilder:
         # 没有最近出现的频道：不画频道节点
         assert not [node for node in graph.nodes if node["memory_type"] == "channel"]
 
+    def test_a_person_carries_the_instances_of_its_rows(self) -> None:
+        """人节点上的实例清单：去重、按标识排序，空实例（实例组行）不收
+
+        这个清单是给「没选实例时挑一个实例打开人物卡」用的，因此只收两列都非空的项。
+        行上的实例列与域列是否一致不是这里要裁决的事，这里只钉收集逻辑本身。
+        """
+
+        def graph_row(record_id: int, adapter_key: str, instance_key: str) -> GraphRow:
+            return GraphRow(
+                record=DBAffection(
+                    id=record_id,
+                    adapter_key=adapter_key,
+                    instance_key=instance_key,
+                    domain_group_id=0,
+                    platform_userid="u1",
+                    preset_id=PRESET_CAT,
+                    nickname="小明",
+                    score=10,
+                    stage=stage_of(10).value,
+                    update_time=T0,
+                ),
+                domain=DOMAIN_OWN,
+                domain_label="本实例",
+                preset_name="猫娘",
+                in_use_channels=0,
+                milestones=[],
+            )
+
+        rows = [
+            graph_row(1, ADAPTER, INSTANCE_FOREIGN),
+            graph_row(2, ADAPTER, INSTANCE_OWN),
+            # 同一实例的第二行：清单里不能重复
+            graph_row(3, ADAPTER, INSTANCE_OWN),
+            # 实例组行：两列都是空串，选不出一个具体实例
+            graph_row(4, "", ""),
+        ]
+
+        graph = build_affection_graph(rows, channel_names={})
+
+        person = next(node for node in graph.nodes if node["memory_type"] == "person")
+        assert person["metadata"]["instances"] == [
+            {"adapter_key": ADAPTER, "instance_key": INSTANCE_OWN},
+            {"adapter_key": ADAPTER, "instance_key": INSTANCE_FOREIGN},
+        ]
+        # 没有实例段的适配器行这里一行也没有，组域行不算
+        assert person["metadata"]["instanceless_adapters"] == []
+
+    def test_a_person_from_an_instanceless_adapter_is_flagged(self) -> None:
+        """网页聊天这类适配器的行实例段是空串：不进实例清单，单独列出适配器
+
+        人物卡入口靠这份清单区分「只在实例组里出现（在顶栏选组里的实例就能打开）」与
+        「只在没有实例的会话里出现（没有实例可选，人物卡打不开）」，两种原因要说得不一样。
+        """
+
+        def graph_row(record_id: int, adapter_key: str, instance_key: str) -> GraphRow:
+            return GraphRow(
+                record=DBAffection(
+                    id=record_id,
+                    adapter_key=adapter_key,
+                    instance_key=instance_key,
+                    domain_group_id=0,
+                    platform_userid="web_u1",
+                    preset_id=PRESET_CAT,
+                    nickname="网页用户",
+                    score=10,
+                    stage=stage_of(10).value,
+                    update_time=T0,
+                ),
+                domain=DOMAIN_OWN,
+                domain_label="本实例",
+                preset_name="猫娘",
+                in_use_channels=0,
+                milestones=[],
+            )
+
+        rows = [
+            graph_row(1, "web", ""),
+            graph_row(2, "web", ""),
+            # 实例组行：适配器列也是空串，不算「没有实例的适配器」
+            graph_row(3, "", ""),
+        ]
+
+        graph = build_affection_graph(rows, channel_names={})
+
+        person = next(node for node in graph.nodes if node["memory_type"] == "person")
+        assert person["metadata"]["instances"] == []
+        assert person["metadata"]["instanceless_adapters"] == ["web"]
+
 
 def test_graph_route_comes_before_the_record_route() -> None:
     paths = [getattr(route, "path", "") for route in affection_router.router.routes]

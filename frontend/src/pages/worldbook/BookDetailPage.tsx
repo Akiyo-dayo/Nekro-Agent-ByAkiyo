@@ -618,6 +618,16 @@ export default function BookDetailPage() {
                 label={t('detail.semanticPending', { count: book.vector_pending })}
               />
             )}
+            {(book.vector_failed ?? 0) > 0 && (
+              <ThemedTooltip title={t('detail.semanticFailedHint')}>
+                <Box component="span" sx={{ display: 'inline-flex' }}>
+                  <StatusChip
+                    tone="failed"
+                    label={t('detail.semanticFailed', { count: book.vector_failed ?? 0 })}
+                  />
+                </Box>
+              </ThemedTooltip>
+            )}
             {readOnly && <WorldbookReadOnlyChip />}
           </Box>
           {book.binding_missing && (

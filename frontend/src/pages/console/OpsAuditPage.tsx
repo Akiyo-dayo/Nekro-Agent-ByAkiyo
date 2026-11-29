@@ -33,7 +33,7 @@ import {
 
 const PAGE_SIZE = 20
 const OUTCOMES = ['pending', 'executed', 'refused', 'failed']
-const SOURCES = ['agent', 'na_ops']
+const SOURCES = ['agent', 'na_ops', 'admin_tool']
 const COLUMN_COUNT = 11
 
 /** 结果用的颜色：与频道额度页的状态色同一套语义 */

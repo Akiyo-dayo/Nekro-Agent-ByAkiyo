@@ -2,7 +2,7 @@
 
 1. 沉淀时 Bot 的名字取频道此刻实际生效的人设名。改造前只从旧配置项 `AI_CHAT_PRESET_SETTING`
    里用正则抠名字，抠不到就是 "Assistant"：对话文本里 Bot 的行被标成「Assistant〔Bot〕」，
-   记忆里满是「Assistant（角色设定为……）」。
+   记忆里满是「Assistant（角色设定为……）」。读不到实际人设名时用默认名，不再去读那个旧配置项。
 2. 「（Bot 自己说过）」只给 Bot 单方面的承诺。用户提出、Bot 答应的约定被模型标成 Bot 自己说过，
    查下来对话文本的说话人标得没错（用户的行没有〔Bot〕标记），是提示词把「Bot 的承诺」和
    「双方的约定」混在一起了。这里钉住提示词里的区分；模型照不照做要在实际部署上看。
@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -98,6 +99,31 @@ class TestPersonaNameComesFromTheEffectivePreset:
         assert context is not None
         assert context.persona_name == DEFAULT_PRESET_NAME, "回退链与主对话相同，不再落到 Assistant"
         assert context.persona_name != "Assistant"
+
+    async def test_a_blank_preset_name_gets_the_default_name_without_reading_the_legacy_setting(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """人设名为空时用默认名、简介照用人设自己的；取名字不去读频道生效配置里的旧配置项"""
+
+        class BlankNameChannel:
+            async def get_preset(self) -> Any:
+                return SimpleNamespace(name="  ", description="会撒娇的后辈", content="")
+
+            async def get_effective_config(self) -> Any:
+                raise AssertionError("取人设名不该读频道生效配置")
+
+        async def load_channel(_chat_key: str) -> Any:
+            return BlankNameChannel()
+
+        consolidator = EpisodicConsolidator(workspace_id=0)
+        monkeypatch.setattr(consolidator, "_load_channel", load_channel)
+
+        context = await consolidator.load_persona_context(CHAT_WITH_PRESET)
+
+        assert context is not None
+        assert context.persona_name == "Assistant"
+        assert context.persona_brief == "会撒娇的后辈"
 
     async def test_bot_lines_are_labelled_with_the_persona_name(
         self,

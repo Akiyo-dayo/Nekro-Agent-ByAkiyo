@@ -32,12 +32,17 @@ QQ 号只是它的一个绑定属性（存在 `DBAdapterInstance.provider_accoun
 **这一步刻意做在 `resolve_instance_key` 内部，而不是另起一个监听。** 回写与自动登记是同一个
 决定的两面：分成两处就有了先后，谁先跑到取决于调度，而「回写晚了一步」的结果正好是这次要
 消灭的那一行 `ob{QQ}`。放在同一个分支里，「绑给既有实例」与「登记成未认领」在结构上互斥。
+
+入站链路只等得起几秒，而 NapCat 实测要十几秒才公布登录账号。等不到时照旧先登记成待认领，同时记下
+「这一行是本进程刚为这个号自动登记的」并排一个后台跟进（`container_manager.follow_up_builtin_login`）；
+之后不论是跟进还是扫码轮询拿到了账号，回写那一侧都会把这一行自动并进发起登录的实例。
 """
 
 import asyncio
+import time
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Dict, Iterator, Optional
+from typing import Dict, Iterator, Optional, Set, Tuple
 
 from tortoise.exceptions import IntegrityError
 from tortoise.expressions import Q
@@ -183,6 +188,66 @@ async def _sweep_settings_before_register(instance_key: str) -> str:
     return ""
 
 
+# 本进程里由入站链路自动登记出来的待认领行：账号 -> (实例标识, 登记时刻 monotonic)。
+#
+# 内置 NapCat 是**先开反向 WS、后公布登录账号**的，实测两者能差十几秒，远超入站链路等得起的
+# 归属推导预算（`LOGIN_ATTRIBUTION_BUDGET_SECONDS`）。等不到就只能先登记成 `ob{QQ}` 待认领行，
+# 之后扫码轮询 / 后台跟进拿到了账号，回写时又被「账号已绑在 ob{QQ} 上」挡住，只能人工并入。
+# 这张表让回写那一侧认得出「挡路的那一行就是这次登录刚刚自动登记出来的」，可以放心自动并入
+# （见 `container_manager.bind_login_account`）。只在内存里：重启之后认不出就回到人工并入，不会认错。
+_recent_auto_registrations: Dict[str, Tuple[str, float]] = {}
+
+AUTO_REGISTRATION_MERGE_WINDOW_SECONDS = 15 * 60
+"""自动登记之后多久之内，还认它是「这次登录产生的」那一行"""
+
+_follow_up_tasks: Set["asyncio.Task[None]"] = set()
+
+
+def _note_auto_registration(self_id: str, instance_key: str) -> None:
+    now = time.monotonic()
+    for account, (_key, at) in list(_recent_auto_registrations.items()):
+        if now - at > AUTO_REGISTRATION_MERGE_WINDOW_SECONDS:
+            _recent_auto_registrations.pop(account, None)
+    _recent_auto_registrations[self_id] = (instance_key, now)
+
+
+def was_auto_registered_recently(self_id: str, instance_key: str) -> bool:
+    """`instance_key` 这一行是不是本进程刚刚为 `self_id` 自动登记出来的待认领行（窗口内）"""
+    entry = _recent_auto_registrations.get(self_id)
+    if entry is None:
+        return False
+    key, at = entry
+    return key == instance_key and time.monotonic() - at <= AUTO_REGISTRATION_MERGE_WINDOW_SECONDS
+
+
+def forget_auto_registration(self_id: str) -> None:
+    _recent_auto_registrations.pop(self_id, None)
+
+
+def _schedule_builtin_login_follow_up(self_id: str) -> None:
+    """登记成待认领之后，在后台再盯一会儿「是不是某个内置 NapCat 登录了这个号」
+
+    等到了就回写（回写那一侧会把刚登记的这一行自动并进去）；没有内置候选时第一轮就结束。
+    后台任务里出任何岔子都只记日志。
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _run() -> None:
+        try:
+            from nekro_agent.services.console.container_manager import follow_up_builtin_login
+
+            await follow_up_builtin_login(ADAPTER_KEY, self_id)
+        except Exception as e:  # noqa: BLE001 - 后台任务，抛出去没人接
+            logger.warning(f"后台跟进账号 {self_id} 的内置 NapCat 登录归属失败: {type(e).__name__}: {e}")
+
+    task = loop.create_task(_run())
+    _follow_up_tasks.add(task)
+    task.add_done_callback(_follow_up_tasks.discard)
+
+
 async def _register_unclaimed_instance(self_id: str) -> DBAdapterInstance:
     """把一个没人认领的协议端登记成待认领实例，并返回它
 
@@ -231,6 +296,8 @@ async def _register_unclaimed_instance(self_id: str) -> DBAdapterInstance:
                     continue
             else:
                 logger.info(f"检测到未登记的 OneBot 协议端，已自动登记为待认领实例: {self_id} -> {candidate}")
+                _note_auto_registration(self_id, candidate)
+                _schedule_builtin_login_follow_up(self_id)
                 return created
 
         if existing.status.strip().lower() == TOMBSTONE_STATUS:

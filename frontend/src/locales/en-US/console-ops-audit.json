@@ -36,7 +36,8 @@
   },
   "source": {
     "agent": "Agent tool",
-    "na_ops": "/na_ops command"
+    "na_ops": "/na_ops command",
+    "admin_tool": "Admin tools"
   },
   "value": {
     "empty": "No matching records",

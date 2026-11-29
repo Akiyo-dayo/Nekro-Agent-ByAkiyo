@@ -2,6 +2,7 @@
 
 from nekro_agent.services.command.registry import command_registry
 
+from .cameo_cmd import CameoCommand
 from .chat import InspectCommand, ResetCommand, StopCommand
 from .config_cmd import ConfReloadCommand, ConfSaveCommand, ConfSetCommand, ConfShowCommand
 from .debug import CodeLogCommand, DebugOffCommand, DebugOnCommand, ExecCommand, LogChatTestCommand, SystemCommand
@@ -37,6 +38,8 @@ def register_built_in_commands() -> None:
         ResetCommand(),
         StopCommand(),
         InspectCommand(),
+        # 多角色同台（总开关关着时命令只回一句「没有开启」）
+        CameoCommand(),
         # 信息类
         NaInfoCommand(),
         NaHelpCommand(),

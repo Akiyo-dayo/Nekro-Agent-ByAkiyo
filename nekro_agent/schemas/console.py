@@ -463,6 +463,10 @@ class LoginQrCodeResponse(BaseModel):
     # 登录成功并已回写到本实例的账号号码。空串表示这一轮没有发生回写（还没登录、
     # 账号已被别的实例占用、或者本来就绑好了别的号），前端据此决定要不要报出号码。
     bound_account_id: str = Field(default="", description="本次已回写到该实例的协议端账号")
+    # 容器自己答出来的「此刻登录的账号」。前端只认它（或 bound_account_id）判「登录成功」：
+    # 之前靠「二维码出现过、随后消失」推断，容器刚重启还没出码、二维码过期时都会误报已登录
+    logged_in_account_id: str = Field(default="", description="容器报告的当前登录账号；空串 = 还没登录")
+    qrcode_expired: bool = Field(default=False, description="NapCat 报告二维码已过期 / 扫码流程已停，需要刷新")
 
 
 class ConsoleOverview(BaseModel):

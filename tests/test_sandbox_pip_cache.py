@@ -49,6 +49,41 @@ def test_image_creates_writable_pip_cache_dir() -> None:
     assert chmod_lines, f"镜像未放开 {CONTAINER_PIP_CACHE_DIR} 的写权限（容器以 nobody 运行）"
 
 
+def test_image_gives_fontconfig_a_writable_cache_dir() -> None:
+    """浏览器的字体缓存同样不能落在 nobody 的 /nonexistent 上
+
+    否则每起一次浏览器，输出里就多十几行「Fontconfig error: No writable cache directories」，
+    这些行进模型上下文、白占 token。镜像在构建时生成系统字体缓存，并把用户缓存指到 /tmp 下。
+    """
+    text = read_dockerfile()
+    assert re.findall(r"\bXDG_CACHE_HOME=/tmp/\S*", text), "sandbox/dockerfile 没把 XDG_CACHE_HOME 指到可写目录"
+    lines = text.splitlines()
+    fc_cache = [i for i, line in enumerate(lines) if "fc-cache" in line]
+    playwright = [i for i, line in enumerate(lines) if "playwright install" in line]
+    assert fc_cache, "sandbox/dockerfile 没有在构建时生成系统字体缓存（fc-cache）"
+    assert playwright and fc_cache[-1] > playwright[-1], "fc-cache 要放在 playwright --with-deps 补完字体之后"
+    selfcheck = [i for i, line in enumerate(lines) if "nekro_browser.selfcheck" in line]
+    assert selfcheck and fc_cache[-1] > selfcheck[-1], "fc-cache 要放在以 root 起浏览器的构建期自检之后"
+
+
+def _run_steps(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line.lstrip().startswith("RUN ")]
+
+
+def test_image_leaves_no_root_owned_user_cache_behind() -> None:
+    """XDG_CACHE_HOME 指向的目录不能在镜像里以 root 755 存在
+
+    实际跑镜像时发现：ENV 先设了 XDG_CACHE_HOME=/tmp/.cache，构建时 root 跑 uv 就把它建了出来，
+    运行时 nobody 连 /tmp/.cache/fontconfig 都建不了，报错照旧有 20 行；删掉以后实测是 0 行。
+    这条要求最后一条 RUN 把它删掉，此后不能再有 RUN 以 root 身份把它建回来。
+    """
+    text = read_dockerfile()
+    xdg = re.findall(r"\bXDG_CACHE_HOME=(/tmp/\S*)", text)
+    assert xdg
+    last_run = _run_steps(text)[-1]
+    assert f"rm -rf {xdg[0]}" in last_run, f"最后一条 RUN 没删掉构建时留下的 {xdg[0]}"
+
+
 # ---------------------------------------------------------------------------
 # 缓存必须**按实例**切开（#23 的取舍就建立在这一条上）
 #
@@ -94,7 +129,7 @@ def test_two_instances_never_share_a_cache_dir(resolve) -> None:
     "bad_key",
     [
         "onebot_v11-../../etc-group_1",  # 路径穿越
-        "onebot_v11-OB10001-group_1",    # 大写不合法（instance_key 是 ^[a-z0-9_]{1,32}$）
+        "onebot_v11-OB10001-group_1",  # 大写不合法（instance_key 是 ^[a-z0-9_]{1,32}$）
         "not-a-chat-key",
         "",
     ],

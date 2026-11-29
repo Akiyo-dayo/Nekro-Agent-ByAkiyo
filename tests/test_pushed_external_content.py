@@ -18,6 +18,8 @@ CC 工作区插件与 GitHub 插件曾经把外部内容拼进 `push_system_mess
 """
 
 import asyncio
+import hashlib
+import hmac
 import json
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -504,10 +506,19 @@ def github(monkeypatch: pytest.MonkeyPatch):
             return subscriptions if (chat_key, store_key) == (CHAT_KEY, "github_subs") else None
 
     monkeypatch.setattr(handlers, "store", _Store())
-    monkeypatch.setattr(handlers, "config", SimpleNamespace(WEBHOOK_SECRET=""))
+    # 没配密钥会被拒收，这里配一个并按 GitHub 的规则签名（对原始请求体字节算 HMAC-SHA256）
+    secret = "push-test-secret"
+    monkeypatch.setattr(handlers, "config", SimpleNamespace(WEBHOOK_SECRET=secret))
 
     async def deliver(event_type: str, payload: Dict[str, Any]) -> None:
-        request = WebhookRequest(body={"repository": {"full_name": REPO}, **payload}, headers={"x-github-event": event_type})
+        body = {"repository": {"full_name": REPO}, **payload}
+        raw = json.dumps(body).encode("utf-8")
+        signature = "sha256=" + hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        request = WebhookRequest(
+            body=body,
+            raw_body=raw,
+            headers={"x-github-event": event_type, "x-hub-signature-256": signature},
+        )
         await handlers.handle_github_webhook(AgentCtx(webhook_request=request))
 
     return deliver

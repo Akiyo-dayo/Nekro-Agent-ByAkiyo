@@ -18,10 +18,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
+import time
 from collections.abc import Sequence
-from typing import Optional
+from dataclasses import dataclass
+from typing import Dict, Optional
 
 from nekro_agent.core.config import ModelConfigGroup, config
 from nekro_agent.core.logger import get_sub_logger
@@ -31,8 +34,13 @@ logger = get_sub_logger("memory.recall_judge")
 
 # 最多交给模型的候选数。候选先按相似度排，取前这么多条；再多就是让一次筛选变慢变贵。
 JUDGE_POOL = 16
-# 整次模型调用的总预算：这一跳在回复之前，不能因为它把用户晾着。
-JUDGE_TIMEOUT_SECONDS = 8.0
+# 整次模型调用的总预算的缺省值：这一跳在回复之前，不能因为它把用户晾着。
+# 实际取 `MEMORY_RECALL_JUDGE_TIMEOUT_SECONDS`。原来写死 8 秒，实测时 53 次里 34 次等满 8 秒
+# 被掐断（成功的中位数 7.3 秒）。所有者定：模型就这个速度，宁可多等也要筛，缺省放宽到 12 秒。
+JUDGE_TIMEOUT_SECONDS = 12.0
+# 同一个模型组连续失败这么多次就先停用一阵：再调多半还是超时，只会让每条消息都多等一个预算
+BREAKER_FAILURES = 3
+BREAKER_COOLDOWN_SECONDS = 600.0
 # 每句对话、每条候选进提示词前的长度上限。
 JUDGE_TEXT_CHARS = 220
 
@@ -118,6 +126,145 @@ def parse_judge_reply(text: str, count: int) -> list[int] | None:
     return indices
 
 
+@dataclass
+class _GroupHealth:
+    # 记下这条记录时模型组与筛选预算的配置指纹（见 `_config_fingerprint`）
+    fingerprint: str = ""
+    failures: int = 0
+    paused_until: float = 0.0
+    # 停用期间上一次记「熔断中、跳过」日志的时刻；同一组按 `PAUSED_LOG_INTERVAL_SECONDS` 限频
+    last_skip_log: Optional[float] = None
+
+
+# 按模型组记连续失败；进程内状态，重启即清零。每条记录带着记下时的配置指纹：运维修好模型组
+# （换 Key、换地址、换模型、换代理）或调了筛选预算之后指纹就变，旧记录连同停用一起作废，
+# 不必等满冷却，也不必找配置保存的每个入口去清。
+_health: Dict[str, _GroupHealth] = {}
+
+# 停用期间「熔断中、跳过」这条 INFO 同一个模型组最多这么久记一次，免得每轮刷一行
+PAUSED_LOG_INTERVAL_SECONDS = 60.0
+
+
+def _judge_timeout() -> float:
+    try:
+        value = float(getattr(config, "MEMORY_RECALL_JUDGE_TIMEOUT_SECONDS", JUDGE_TIMEOUT_SECONDS))
+    except (TypeError, ValueError):
+        return JUDGE_TIMEOUT_SECONDS
+    return value if value > 0 else JUDGE_TIMEOUT_SECONDS
+
+
+def _config_fingerprint(model_group_name: str) -> str:
+    """模型组配置与筛选预算的指纹
+
+    只存在进程内存里、只用来判断「配置变没变」，不落日志；Key 与代理只以哈希的形式参与。
+    模型组不存在时也给一个指纹：运维把组补上之后指纹随之改变，停用立即解除。
+    """
+    try:
+        group = config.get_model_group_info(model_group_name)
+    except Exception:
+        material: tuple[object, ...] = ("<missing>",)
+    else:
+        material = (
+            getattr(group, "CHAT_MODEL", ""),
+            getattr(group, "BASE_URL", ""),
+            str(getattr(group, "API_FORMAT", "")),
+            getattr(group, "API_KEY", ""),
+            getattr(group, "CHAT_PROXY", ""),
+            getattr(group, "EXTRA_BODY", ""),
+        )
+    material = (*material, _judge_timeout())
+    return hashlib.sha256(repr(material).encode("utf-8")).hexdigest()[:16]
+
+
+def _current_health(model_group_name: str) -> Optional[_GroupHealth]:
+    """取这个模型组当前有效的记录；配置变了或冷却到期时顺带解除停用并记一条 INFO"""
+    health = _health.get(model_group_name)
+    if health is None:
+        return None
+    now = time.monotonic()
+    if health.fingerprint != _config_fingerprint(model_group_name):
+        _health.pop(model_group_name, None)
+        if health.paused_until > now:
+            logger.info(f"记忆筛选熔断解除，恢复调用: model_group={model_group_name}, reason=模型组或筛选预算配置已变更")
+        return None
+    if health.paused_until and health.paused_until <= now:
+        health.paused_until = 0.0
+        health.last_skip_log = None
+        logger.info(f"记忆筛选熔断解除，恢复调用: model_group={model_group_name}, reason=冷却到期")
+    return health
+
+
+def _paused_remaining(model_group_name: str) -> float:
+    health = _current_health(model_group_name)
+    if health is None:
+        return 0.0
+    return max(0.0, health.paused_until - time.monotonic())
+
+
+def _is_paused(model_group_name: str) -> bool:
+    return _paused_remaining(model_group_name) > 0
+
+
+def is_judge_paused(model_group_name: str, *, chat_key: str = "") -> bool:
+    """筛选模型组是否正在熔断停用
+
+    调用方据此把这一轮记成「熔断中、按相似度取」，与真的调用失败分开。停用中时按组限频记一条
+    INFO（写明剩余秒数）；冷却到期或配置变更后的第一次查询记一条「熔断解除」INFO。
+    """
+    if not model_group_name:
+        return False
+    remaining = _paused_remaining(model_group_name)
+    if remaining <= 0:
+        return False
+    health = _health.get(model_group_name)
+    now = time.monotonic()
+    if health is not None and (
+        health.last_skip_log is None or now - health.last_skip_log >= PAUSED_LOG_INTERVAL_SECONDS
+    ):
+        health.last_skip_log = now
+        logger.info(
+            f"记忆筛选熔断中，跳过调用、按相似度取: model_group={model_group_name}, "
+            f"chat_key={chat_key or '-'}, 剩余 {remaining:.0f}s",
+        )
+    return True
+
+
+def _note_success(model_group_name: str) -> None:
+    _health.pop(model_group_name, None)
+
+
+def _note_failure(model_group_name: str, fingerprint: str, *, chat_key: str, reason: str) -> None:
+    """记一次失败（连同一条 WARNING）；连续 `BREAKER_FAILURES` 次就熔断停用
+
+    `fingerprint` 取发起调用时的配置：调用途中配置变了，这次失败记在旧配置名下，新配置从零算起。
+    """
+    health = _health.get(model_group_name)
+    if health is None or health.fingerprint != fingerprint:
+        health = _GroupHealth(fingerprint=fingerprint)
+        _health[model_group_name] = health
+    health.failures += 1
+    logger.warning(
+        f"记忆筛选失败，按相似度取: reason={reason}, model_group={model_group_name}, "
+        f"chat_key={chat_key or '-'}, 连续失败 {health.failures}/{BREAKER_FAILURES}",
+    )
+    if health.failures >= BREAKER_FAILURES:
+        health.failures = 0
+        health.paused_until = time.monotonic() + BREAKER_COOLDOWN_SECONDS
+        health.last_skip_log = None
+        logger.warning(
+            f"记忆筛选熔断：模型组连续 {BREAKER_FAILURES} 次失败，{int(BREAKER_COOLDOWN_SECONDS // 60)} 分钟内不再调用，"
+            f"按相似度取；改好这个模型组的配置或筛选超时后立即恢复: model_group={model_group_name}",
+        )
+
+
+def reset_judge_health() -> None:
+    """清掉全部熔断状态（测试用）
+
+    改配置不需要调它：记录带着配置指纹，模型组或筛选预算一改，旧记录自动作废。
+    """
+    _health.clear()
+
+
 def _redact_error(exc: BaseException, model_group: Optional[ModelConfigGroup]) -> str:
     """把上游异常渲染成可安全落日志的文本，与规划链路共用同一套脱敏判据。"""
     from nekro_agent.services.agent.upstream_redaction import collect_llm_secret_values, redact_upstream_text
@@ -132,15 +279,23 @@ async def judge_candidates(
     conversation: Sequence[str],
     candidates: Sequence[str],
     requester: tuple[str, str] | None = None,
+    chat_key: str = "",
 ) -> list[int] | None:
     """让模型组筛一次候选，返回要留下的下标；失败时返回 `None`。
 
-    只发一次请求，不重试；整次调用包在 `JUDGE_TIMEOUT_SECONDS` 的总预算里。模型组不存在、
-    超时、任何异常、解析失败都记一条 WARNING，日志里不带对话与候选原文，也不带模型回复原文。
+    只发一次请求，不重试；整次调用包在 `MEMORY_RECALL_JUDGE_TIMEOUT_SECONDS` 的总预算里。模型组不存在、
+    超时、任何异常、解析失败都记一条 WARNING（带模型组、chat_key 与当前连续失败次数），日志里不带
+    对话与候选原文，也不带模型回复原文。同一个模型组连续失败 `BREAKER_FAILURES` 次后熔断停用
+    `BREAKER_COOLDOWN_SECONDS` 秒，期间直接返回 `None`、不发请求（见 `is_judge_paused`）；
+    这个组的配置或筛选预算一改，停用立即解除。
     """
     if not model_group_name:
         return None
+    if is_judge_paused(model_group_name, chat_key=chat_key):
+        return None
 
+    fingerprint = _config_fingerprint(model_group_name)
+    timeout = _judge_timeout()
     model_group: Optional[ModelConfigGroup] = None
     try:
         from nekro_agent.services.agent.openai import gen_openai_chat_response, parse_extra_body
@@ -156,6 +311,7 @@ async def judge_candidates(
         # 额度的「只计回复链路」口径因此自然把它算进去，不用另开一个场景。
         usage_context = LLMUsageContext(
             scene=LLMUsageScene.HISTORY_PLAN,
+            chat_key=str(chat_key or ""),
             adapter_key=str(adapter_key or ""),
             instance_key=str(instance_key or ""),
         ).with_model_group(model_group_name, model_group)
@@ -173,25 +329,32 @@ async def judge_candidates(
         # `asyncio.wait_for` 会把协程包成 Task，Task 在创建时复制上下文；创建发生在这个
         # with 块之内，因此用量归属照样传得进去。
         with usage_scope(usage_context):
-            response = await asyncio.wait_for(judge_call, timeout=JUDGE_TIMEOUT_SECONDS)
+            response = await asyncio.wait_for(judge_call, timeout=timeout)
     except TimeoutError:
-        logger.warning("记忆筛选失败，按相似度取: reason=超时")
+        _note_failure(model_group_name, fingerprint, chat_key=chat_key, reason=f"超时（{timeout:g}s）")
         return None
     except Exception as e:
-        logger.warning(f"记忆筛选失败，按相似度取: reason={_redact_error(e, model_group)}")
+        _note_failure(model_group_name, fingerprint, chat_key=chat_key, reason=_redact_error(e, model_group))
         return None
 
     verdicts = parse_judge_reply(response.response_content, len(candidates))
     if verdicts is None:
-        logger.warning("记忆筛选失败，按相似度取: reason=解析失败")
+        _note_failure(model_group_name, fingerprint, chat_key=chat_key, reason="解析失败")
+    else:
+        _note_success(model_group_name)
     return verdicts
 
 
 __all__ = [
+    "BREAKER_COOLDOWN_SECONDS",
+    "BREAKER_FAILURES",
     "JUDGE_POOL",
     "JUDGE_TEXT_CHARS",
     "JUDGE_TIMEOUT_SECONDS",
+    "PAUSED_LOG_INTERVAL_SECONDS",
     "build_judge_prompt",
+    "is_judge_paused",
     "judge_candidates",
     "parse_judge_reply",
+    "reset_judge_health",
 ]

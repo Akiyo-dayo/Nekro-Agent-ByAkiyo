@@ -68,6 +68,9 @@ interface MessageResponse {
 /** Bot 的 sender_id 固定为 "-1" */
 const BOT_SENDER_ID = '-1'
 
+/** 同一账号由其他程序发出的消息，sender_id 固定为 "-3" */
+const SELF_SENT_SENDER_ID = '-3'
+
 /** 根据 platform_userid 生成 QQ 头像 URL */
 function getAvatarUrl(platformUserid: string): string | undefined {
   if (!platformUserid || platformUserid === '-1') return undefined
@@ -1196,9 +1199,10 @@ export default function MessageHistory({ chatKey, canSend = false, aiAlwaysInclu
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
             {allMessages.map((message, index) => {
               const isBot = message.sender_id === BOT_SENDER_ID && message.sender_name !== 'SYSTEM'
+              const isSelfSent = message.sender_id === SELF_SENT_SENDER_ID
               // Web Chat 的显示名可配置，用户归属只能依赖稳定的 admin_{id} sender_id。
               const isWebUser = message.sender_id.startsWith('admin_')
-              const isOutgoing = webUserRight ? isWebUser : isBot
+              const isOutgoing = webUserRight ? isWebUser : isBot || isSelfSent
               const isSystem = message.sender_name === 'SYSTEM'
               const imageOnly = isImageOnlyMessage(message)
               const prevMsg = index > 0 ? allMessages[index - 1] : null
@@ -1371,7 +1375,9 @@ export default function MessageHistory({ chatKey, canSend = false, aiAlwaysInclu
                             fontSize: '14px',
                             fontWeight: 600,
                             bgcolor: isOutgoing
-                              ? theme.palette.primary.main
+                              ? isSelfSent
+                                ? theme.palette.text.secondary
+                                : theme.palette.primary.main
                               : nameToColor(message.sender_name),
                             mt: 0.3,
                             cursor: !isOutgoing && message.platform_userid ? 'pointer' : 'default',
@@ -1412,7 +1418,9 @@ export default function MessageHistory({ chatKey, canSend = false, aiAlwaysInclu
                                 fontWeight: 600,
                                 fontSize: '12px',
                                 color: isOutgoing
-                                  ? theme.palette.primary.main
+                                  ? isSelfSent
+                                    ? theme.palette.text.secondary
+                                    : theme.palette.primary.main
                                   : theme.palette.text.secondary,
                               }}
                             >
@@ -1437,12 +1445,19 @@ export default function MessageHistory({ chatKey, canSend = false, aiAlwaysInclu
                             background: imageOnly
                               ? 'transparent'
                               : isOutgoing
-                                ? isDark
-                                  ? 'rgba(56, 139, 253, 0.18)'
-                                  : 'rgba(56, 139, 253, 0.08)'
+                                ? isSelfSent
+                                  ? isDark
+                                    ? 'rgba(255, 255, 255, 0.09)'
+                                    : 'rgba(0, 0, 0, 0.04)'
+                                  : isDark
+                                    ? 'rgba(56, 139, 253, 0.18)'
+                                    : 'rgba(56, 139, 253, 0.08)'
                                 : isDark
                                   ? 'rgba(255, 255, 255, 0.09)'
                                   : 'rgba(0, 0, 0, 0.04)',
+                            ...(isSelfSent && isOutgoing && !imageOnly
+                              ? { border: `1px dashed ${theme.palette.divider}` }
+                              : {}),
                             borderRadius: imageOnly
                               ? 0
                               : isOutgoing
@@ -1460,9 +1475,13 @@ export default function MessageHistory({ chatKey, canSend = false, aiAlwaysInclu
                               background: imageOnly
                                 ? 'transparent'
                                 : isOutgoing
-                                  ? isDark
-                                    ? 'rgba(56, 139, 253, 0.25)'
-                                    : 'rgba(56, 139, 253, 0.13)'
+                                  ? isSelfSent
+                                    ? isDark
+                                      ? 'rgba(255, 255, 255, 0.13)'
+                                      : 'rgba(0, 0, 0, 0.06)'
+                                    : isDark
+                                      ? 'rgba(56, 139, 253, 0.25)'
+                                      : 'rgba(56, 139, 253, 0.13)'
                                   : isDark
                                     ? 'rgba(255, 255, 255, 0.13)'
                                     : 'rgba(0, 0, 0, 0.06)',

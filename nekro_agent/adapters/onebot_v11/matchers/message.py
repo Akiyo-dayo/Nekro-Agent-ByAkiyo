@@ -39,7 +39,7 @@ from nekro_agent.adapters.onebot_v11.tools.onebot_util import (
     get_user_name,
 )
 from nekro_agent.adapters.onebot_v11.tools.video import build_video_segment, quoted_video_from_record
-from nekro_agent.core import config, logger
+from nekro_agent.core import logger
 from nekro_agent.models.db_chat_channel import DBChatChannel
 from nekro_agent.models.db_user import DBUser
 from nekro_agent.services.unclaimed_dispatch import is_inbound_dispatch_allowed
@@ -69,12 +69,15 @@ def _merge_voice_content_text(content_text: str, content_data: list[ChatMessageS
     return "".join(merged_parts).strip()
 
 
-def _is_ignored_text(content_text: str) -> bool:
-    ignored_prefixes = (
-        [config.AI_COMMAND_OUTPUT_PREFIX, *config.AI_IGNORED_PREFIXES]
-        if config.AI_COMMAND_OUTPUT_PREFIX
-        else config.AI_IGNORED_PREFIXES
-    )
+async def _is_ignored_text(content_text: str, db_chat_channel: DBChatChannel) -> bool:
+    """以命令输出前缀或忽略前缀开头的消息不进 AI
+
+    按频道生效值取：命令输出前缀可以按适配器 / 实例 / 频道覆盖，之前读的是全局值，
+    某个实例改了前缀之后，它自己发出去的命令回执（协议端回传）就认不出来了。
+    """
+    effective = await db_chat_channel.get_effective_config()
+    output_prefix = effective.AI_COMMAND_OUTPUT_PREFIX
+    ignored_prefixes = [output_prefix, *effective.AI_IGNORED_PREFIXES] if output_prefix else effective.AI_IGNORED_PREFIXES
     return any(content_text.startswith(prefix) for prefix in ignored_prefixes)
 
 
@@ -130,7 +133,7 @@ async def handle_self_sent_event(adapter: BaseAdapter, event: MessageEvent, bot:
 
     content_text, _ = await gen_chat_text(event=event, bot=bot, db_chat_channel=db_chat_channel)
     content_text = content_text or _build_content_text_from_segments(content_data)
-    if _is_ignored_text(content_text):
+    if await _is_ignored_text(content_text, db_chat_channel):
         return
     for seg in content_data:
         if isinstance(seg, ChatMessageSegmentForward):
@@ -258,7 +261,7 @@ def register_matcher(adapter: BaseAdapter):
 
         # 前缀过滤必须基于消息自身文本判定。若先用转发载荷覆盖 content_text，
         # 攻击者既能把任意内容包进合并转发绕过忽略前缀，也能构造忽略前缀让整条消息被静默丢弃。
-        if _is_ignored_text(content_text):
+        if await _is_ignored_text(content_text, db_chat_channel):
             logger.info(f"忽略前缀匹配的消息: {content_text[:32]}...")
             return
 
@@ -283,7 +286,8 @@ def register_matcher(adapter: BaseAdapter):
             content_text=content_text,
             is_tome=bool(is_tome or msg_tome),
             timestamp=int(time.time()),
-            ext_data=PlatformMessageExt(ref_msg_id=ref_msg_id),
+            # `gen_chat_text` 的 is_tome 只多认 @全体成员；`msg_tome` 是真正 @Bot / 回复 Bot / 以昵称开头
+            ext_data=PlatformMessageExt(ref_msg_id=ref_msg_id, at_all_only=bool(is_tome) and not msg_tome),
         )
 
         # 提交收集消息

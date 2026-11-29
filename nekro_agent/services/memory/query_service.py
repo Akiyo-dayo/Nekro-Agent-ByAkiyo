@@ -402,6 +402,7 @@ async def trace_workspace_memory_origin(
     *,
     scope: MemoryScope,
     exclude_inactive: bool = False,
+    preview_chars: int | None = 200,
 ) -> MemoryOriginTraceResponse:
     """追溯一条记忆的来源锚点。
 
@@ -410,6 +411,8 @@ async def trace_workspace_memory_origin(
             这里吐的是原始消息正文，漏过滤比详情页漏得更狠。
         exclude_inactive: 为真时把已隔离 / 已软删的行当成不存在，给模型主动按 ID 追溯的
             工具出口用；管理端不传，为假时查询与改造前逐字相同。
+        preview_chars: 每条锚点消息给前多少个字；`None` 不截断。默认值必须保持 200：
+            给模型用的工具出口不传这个参数，那边的消息不能变长。只有管理端传 `None`。
     """
     if memory_type == MemoryObjectType.PARAGRAPH:
         paragraph = await scope.apply(
@@ -439,7 +442,11 @@ async def trace_workspace_memory_origin(
                     message_id=message.message_id,
                     sender_name=message.sender_nickname or message.sender_name,
                     send_timestamp=message.send_timestamp,
-                    content_preview=message.content_text[:200],
+                    content_preview=(
+                        message.content_text
+                        if preview_chars is None
+                        else message.content_text[: max(preview_chars, 0)]
+                    ),
                 )
                 for message in db_messages
             ]
@@ -481,6 +488,7 @@ async def trace_workspace_memory_origin(
             relation.paragraph_id,
             scope=scope,
             exclude_inactive=exclude_inactive,
+            preview_chars=preview_chars,
         )
 
     if memory_type == MemoryObjectType.EPISODE:

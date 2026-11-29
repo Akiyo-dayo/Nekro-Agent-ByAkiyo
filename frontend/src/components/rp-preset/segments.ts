@@ -62,6 +62,9 @@ export function rpWhereLabelKey(
 ): { key: string; depth: number | null } {
   if (where === 'system') return { key: 'lab.preview.rpWhere.system', depth: null }
   if (where === 'tail') return { key: 'lab.preview.rpWhere.tail', depth: null }
+  if (where === 'message:user') return { key: 'lab.preview.rpWhere.messageUser', depth: null }
+  if (where === 'message:assistant')
+    return { key: 'lab.preview.rpWhere.messageAssistant', depth: null }
   if (where.startsWith('depth:')) {
     const depth = Number(where.slice('depth:'.length))
     return {

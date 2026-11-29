@@ -76,7 +76,9 @@
     "creatingHint": "Working on it — container status refreshes automatically.",
     "beforeCreate": "The container uses roughly 300-500MB RAM on this machine. Make sure Docker is available.",
     "runningHint": "The container is running. You can scan the QR code to sign in now.",
-    "loginDone": "Signed in. The instance is connected."
+    "loginDone": "Signed in. The instance is connected.",
+    "stalled": "The container exists but is not running (state: {{state}}). Try starting it again; if it still fails, check the container logs on the instance page.",
+    "startAgain": "Start container"
   },
   "remote": {
     "noContainerNotice": "This backend creates no container. Just put the connection details below into your existing protocol backend.",
@@ -195,7 +197,10 @@
     "qrAlt": "Login QR code",
     "waiting": "Fetching QR code...",
     "scanHint": "Scan the QR code with your mobile client. It refreshes automatically.",
-    "pollingStopped": "Auto refresh stopped. Click \"Refresh QR code\" to continue."
+    "pollingStopped": "Auto refresh stopped. Click \"Refresh QR code\" to continue.",
+    "refreshRequested": "Asked NapCat for a new QR code",
+    "loggedInHint": "Account {{account}} is signed in inside the container. You can close this dialog.",
+    "expiredHint": "The QR code expired or NapCat stopped issuing codes. Click \"Refresh QR code\" to get a new one; the container is restarted if needed."
   },
   "qbob": {
     "intro": "Connect a QQ official bot to this instance. NA creates the bot in the bundled qbob, binds the account and wires up the reverse WebSocket; you never need to open qbob's own console.",
@@ -237,6 +242,9 @@
       "reloaded": "Bot reloaded",
       "rewire": "Rewire",
       "rewired": "Reverse WebSocket rewired",
+      "refreshGroupState": "Refresh group state",
+      "refreshGroupStateHint": "After a group owner changes \"proactive messages\" or \"receive all messages\" in QQ, click \"Refresh group state\" so qbob re-reads the group permissions.",
+      "groupStateRefreshed": "Asked qbob to re-read the group permissions; send a message in the group to check",
       "detach": "Disconnect",
       "detached": "Disconnected",
       "running": "Running",

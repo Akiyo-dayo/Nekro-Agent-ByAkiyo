@@ -43,7 +43,8 @@ def _order_item(identifier: str, enabled: bool) -> dict[str, Any]:
 def standard_preset() -> dict[str, Any]:
     """标准顺序：main、世界书前后两处、人设类占位段、两个自定义段、聊天记录、后置段
 
-    长的那份 `prompt_order`（角色 100000）才是生效顺序；短的那份只用来验证「取最长」。
+    `prompt_order` 里角色 100001（酒馆对话补全用的全局顺序）那份才是生效顺序；排在前面的
+    100000 是出厂那份，这里故意做得更短，用来验证「有 100001 就用它，不看长短」。
     `enhanceDefinitions` 与 `nsfw` 关闭；`orphanNote` 不在任何顺序表里，应排在最后且关闭。
     """
     prompts = [
@@ -90,8 +91,8 @@ def standard_preset() -> dict[str, Any]:
         "openai_max_tokens": 800,
         "prompts": prompts,
         "prompt_order": [
-            {"character_id": 100001, "order": short_order},
-            {"character_id": 100000, "order": long_order},
+            {"character_id": 100000, "order": short_order},
+            {"character_id": 100001, "order": long_order},
         ],
         "extensions": {
             "regex_scripts": [

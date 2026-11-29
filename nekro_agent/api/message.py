@@ -29,6 +29,8 @@ __all__ = [
     "send_image",
     "send_segments",
     "send_text",
+    "send_video",
+    "supports_forward",
 ]
 
 
@@ -148,6 +150,45 @@ async def send_image(
         raise Exception(f"发送图片消息失败: {e}") from e
 
 
+async def send_video(
+    chat_key: str,
+    video_path: str,
+    ctx: AgentCtx,
+    *,
+    caption: str = "",
+    record: bool = True,
+) -> None:
+    """发送视频：适配器支持视频消息时发成可直接播放的视频（OneBot），否则作为文件发
+
+    Args:
+        chat_key (str): 聊天标识，格式为 "{adapter_key}-{type}_{id}"，例如 "platform-group_123456"
+        video_path (str): 视频文件路径（宿主上本频道上传目录里的路径，或沙盒路径）
+        ctx (AgentCtx): 上下文对象
+        caption (str, optional): 非空时紧跟一条文字
+        record (bool, optional): 是否记录到上下文。默认为 True
+
+    Example:
+        ```python
+        from nekro_agent.api.message import send_video
+
+        await send_video(chat_key, "/app/uploads/clip.mp4", ctx, caption="最新一期")
+        ```
+    """
+    try:
+        adapter = await adapter_utils.get_adapter_for_ctx(ctx)
+        await universal_chat_service.send_video_message(
+            chat_key,
+            video_path,
+            adapter,
+            ctx,
+            caption=caption,
+            record=record,
+        )
+    except Exception as e:
+        logger.exception(f"发送视频失败: {e}")
+        raise Exception(f"发送视频失败: {e}") from e
+
+
 async def send_segments(
     chat_key: str,
     segments: List[AgentMessageSegment],
@@ -155,6 +196,7 @@ async def send_segments(
     *,
     record: bool = True,
     ref_msg_id: Optional[str] = None,
+    as_forward: bool = False,
 ) -> None:
     """发送图文混合消息（多个消息段合并为一条消息投递）
 
@@ -167,6 +209,14 @@ async def send_segments(
         ctx (AgentCtx): 上下文对象
         record (bool, optional): 是否记录到上下文。默认为 True
         ref_msg_id (Optional[str], optional): 引用消息 ID
+        as_forward (bool, optional): 为真时把整条消息打包成一条合并转发（聊天记录）发出，
+            需要适配器 `supports_forward_segments()`；此时引用会被忽略。默认为 False
+
+    Raises:
+        ValueError: 消息段列表为空；`as_forward=True` 而适配器不支持合并转发（可先调
+            `supports_forward(ctx)` 判断，或接住它退回逐条发送）；频道不存在等参数类错误。
+            原始异常保留在 `__cause__` 里。
+        Exception: 其他发送失败。
 
     Example:
         ```python
@@ -195,10 +245,37 @@ async def send_segments(
             file_mode=True,
             record=record,
             ref_msg_id=ref_msg_id,
+            as_forward=as_forward,
         )
+    except ValueError as e:
+        # 保留 ValueError 类型：插件照 `NekroPlugin.send_segments` 的文档写 `except ValueError`
+        # 退回逐条发送（适配器不支持合并转发时），包成裸 Exception 就接不住了
+        logger.exception(f"发送图文混合消息失败: {e}")
+        raise ValueError(f"发送图文混合消息失败: {e}") from e
     except Exception as e:
         logger.exception(f"发送图文混合消息失败: {e}")
         raise Exception(f"发送图文混合消息失败: {e}") from e
+
+
+async def supports_forward(ctx: AgentCtx) -> bool:
+    """这个频道所用的适配器能不能把多段图文打包成一条合并转发发出
+
+    Args:
+        ctx (AgentCtx): 上下文对象
+
+    Returns:
+        bool: 适配器支持合并转发时为 True
+
+    Example:
+        ```python
+        from nekro_agent.api.message import supports_forward
+
+        if await supports_forward(ctx):
+            ...
+        ```
+    """
+    adapter = await adapter_utils.get_adapter_for_ctx(ctx)
+    return adapter.supports_forward_segments()
 
 
 async def push_system(

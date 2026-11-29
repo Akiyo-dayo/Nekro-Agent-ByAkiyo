@@ -38,7 +38,7 @@ def test_channel_state_commands_are_advanced_permission() -> None:
     assert [command.metadata.permission for command in commands] == [CommandPermission.ADVANCED] * len(commands)
 
 
-def test_sensitive_commands_are_super_user_permission() -> None:
+def test_privileged_commands_are_super_user_permission() -> None:
     commands = [
         ExecCommand(),
         DockerRestartCommand(),

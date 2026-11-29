@@ -129,6 +129,20 @@ export const consoleQbobApi = {
     return response.data
   },
 
+  /**
+   * 让 qbob 重新读取这个 bot 各群的权限（平台方）
+   *
+   * 群主在 QQ 里改了「主动发言 / 接收全部消息」而 qbob 没跟上时用；后端用 NA 的服务账号调 qbob。
+   */
+  async refreshGroupState(instanceKey: string): Promise<ActionOkResponse> {
+    const response = await axios.post<ActionOkResponse>(
+      `${qbobPath(instanceKey)}/refresh-group-state`,
+      undefined,
+      { timeout: 120_000 }
+    )
+    return response.data
+  },
+
   /** 从 qbob 删除本实例托管的 bot 并解除账号绑定（平台方） */
   async detach(instanceKey: string): Promise<ActionOkResponse> {
     const response = await axios.delete<ActionOkResponse>(qbobPath(instanceKey))

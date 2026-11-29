@@ -310,8 +310,9 @@ async def update_plugin(
 
     logger.info(f"准备更新插件: {module_name}")
 
+    # 按本地记下的目录名更新（安装时用它建的目录）；collector 也认插件声明的名字
     await plugin_collector.update_package(
-        module_name=response.data.moduleName,
+        module_name=existing_package.module_name,
         auto_reload=True,
     )
 

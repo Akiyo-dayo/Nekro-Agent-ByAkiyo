@@ -17,6 +17,11 @@ export interface MemoryScopeParams {
   /** 选了实例时一起带：同名实例可以出现在两个适配器下 */
   adapter_key?: string
   domain?: 'self' | 'group'
+  /**
+   * 工作区：不带实例时是「按工作区授权」（看这个工作区的全部行，由后端按工作区归属放行）；
+   * 带实例时只是在实例范围里多一个筛选条件
+   */
+  workspace_id?: number
 }
 
 export const MEMORY_TYPES = ['paragraph', 'episode', 'relation', 'entity'] as const
@@ -49,8 +54,21 @@ export const KNOWLEDGE_TYPES = [
 ] as const
 export type KnowledgeType = (typeof KNOWLEDGE_TYPES)[number]
 
-export const SORTS = ['create_time', 'update_time', 'blocked_round_hits'] as const
+/** 段落列表认的排序；`event_time` 只有段落有 */
+export const SORTS = ['create_time', 'update_time', 'event_time', 'blocked_round_hits'] as const
 export type MemorySort = (typeof SORTS)[number]
+
+/** 事件列表认的排序：事件表没有「事件时间」这一列（它有的是起止时间） */
+export const EPISODE_SORTS = ['create_time', 'update_time', 'blocked_round_hits'] as const
+export type EpisodeSort = (typeof EPISODE_SORTS)[number]
+
+/** 实体与关系的列表只按两种时间排 */
+export const SIMPLE_SORTS = ['create_time', 'update_time'] as const
+export type SimpleSort = (typeof SIMPLE_SORTS)[number]
+
+/** 实体与关系只有「正常 / 失活」两态，列表筛选另有一档「全部」 */
+export const SIMPLE_STATUS_FILTERS = ['active', 'inactive', 'all'] as const
+export type SimpleStatusFilter = (typeof SIMPLE_STATUS_FILTERS)[number]
 
 export const ORDERS = ['desc', 'asc'] as const
 export type MemoryOrder = (typeof ORDERS)[number]
@@ -115,10 +133,22 @@ export interface MemoryPresetOption {
   name: string
 }
 
+export interface MemoryWorkspaceOption {
+  workspace_id: number
+  name: string
+}
+
 export interface ScopeOptionsResponse {
   instances: MemoryInstanceOption[]
   channels: MemoryChannelOption[]
   presets: MemoryPresetOption[]
+  /** 能选的工作区：平台方是全部，租户是自己可访问的那些；老后端没有这个键 */
+  workspaces?: MemoryWorkspaceOption[]
+  /**
+   * 记忆域分区开没开：没开时按频道 / 按实例重建、清理近重复都做不了，页头把按钮置灰并说明原因。
+   * 老后端没有这个键（`undefined`），按「不知道」处理，不置灰
+   */
+  domain_scope_enabled?: boolean | null
 }
 
 export interface ParagraphListItem {
@@ -152,6 +182,11 @@ export interface ParagraphListItem {
   persons?: PersonLabel[]
   /** 所属事件；没归入任何事件时为空 */
   episode_id?: number | null
+  /**
+   * 当前身份只是因为这一行所在的工作区归自己才看得到它（行上的实例不在自己名下）：
+   * 只有它自己的内容，不带「涉及的人」，能做的操作也少一些
+   */
+  limited?: boolean
 }
 
 /**
@@ -183,6 +218,8 @@ export interface MemoryPersonItem {
   name_source?: PersonNameSource
   paragraph_count: number
   last_paragraph_id: number
+  /** 这一行的人在哪些实例上出现过；全局视图下打开人物卡要从这里挑一个 */
+  instances: Array<{ adapter_key: string; instance_key: string }>
 }
 
 export interface MemoryPersonListResponse {
@@ -240,6 +277,279 @@ export interface EpisodeListResponse {
   items: EpisodeListItem[]
 }
 
+/** 实体列表的一行；`status` 只有 `active` / `inactive` 两种 */
+export interface EntityListItem {
+  id: number
+  workspace_id: number
+  adapter_key: string
+  instance_key: string
+  preset_id: number
+  origin_chat_key: string | null
+  entity_type: string
+  name: string
+  canonical_name: string
+  appearance_count: number
+  status: string
+  create_time: string
+  update_time: string
+}
+
+export interface EntityListResponse {
+  total: number
+  items: EntityListItem[]
+}
+
+/**
+ * 关系列表的一行
+ *
+ * `subject_name` / `object_name` 是主语 / 宾语实体的规范名；实体行不在、或当前身份看不见
+ * 那个实体时是空串（编号照给）。`effective_weight` 是读时衰减后的权重。
+ */
+export interface RelationListItem {
+  id: number
+  workspace_id: number
+  adapter_key: string
+  instance_key: string
+  preset_id: number
+  origin_chat_key: string | null
+  subject_entity_id: number
+  subject_name: string
+  predicate: string
+  object_entity_id: number
+  object_name: string
+  paragraph_id: number | null
+  base_weight: number
+  effective_weight: number
+  status: string
+  create_time: string
+  update_time: string
+}
+
+export interface RelationListResponse {
+  total: number
+  items: RelationListItem[]
+}
+
+/** 请求范围内的计数；「正常状态」指没有失活（隔离、软删、清理都算失活） */
+export interface MemoryStatsResponse {
+  paragraph_count: number
+  episodic_count: number
+  semantic_count: number
+  episode_count: number
+  entity_count: number
+  relation_count: number
+  /** 最近 7 天的强化记录条数 */
+  reinforcement_count_7d: number
+}
+
+/** 整库维护：清理低价值的结果 */
+export interface MemoryPruneResponse {
+  paragraphs_pruned: number
+  relations_pruned: number
+  entities_pruned: number
+}
+
+export interface MemoryRebuildChannelStatus {
+  chat_key: string
+  status: string
+  upper_bound_message_db_id: number
+  initial_cursor_db_id: number
+  last_cursor_db_id: number
+  message_count_total: number
+  messages_processed: number
+  completed: boolean
+  progress_ratio: number
+  last_error?: string | null
+}
+
+export interface MemoryRebuildStartResponse {
+  job_id: string
+  reused: boolean
+  status: string
+  message: string
+}
+
+export interface MemoryRebuildStatus {
+  workspace_id: number
+  job_id?: string | null
+  is_running: boolean
+  status: 'idle' | 'running' | 'completed' | 'failed' | string
+  phase?: string | null
+  started_at: string | null
+  finished_at: string | null
+  cutoff: string | null
+  semantic_replayed: boolean
+  cancel_requested: boolean
+  current_chat_key?: string | null
+  last_heartbeat_at?: string | null
+  failure_code?: string | null
+  failure_reason?: string | null
+  overall_progress_percent: number
+  total_channels: number
+  completed_channels: number
+  total_messages_processed: number
+  /** 这次任务要不要回放绑定频道；缺省（旧任务）按 true 处理 */
+  include_channels?: boolean
+  channels: MemoryRebuildChannelStatus[]
+}
+
+/** 按频道重建：发起之前的预估 */
+export interface ChannelRebuildEstimate {
+  chat_key: string
+  /** 要回放的消息条数 */
+  message_count: number
+  /** 大约几次模型调用 */
+  estimated_calls: number
+  /** 回看起点（ISO 时间）；`null` = 不限 */
+  cutoff: string | null
+  /** 记忆域分区开没开；没开不能按频道重建 */
+  domain_scope_enabled: boolean
+  /**
+   * 这个频道的聊天记忆开没开（频道找不到也算没开）；没开时发起会被拒（重建只删不写）。
+   * 老后端没有这个键，按开着处理
+   */
+  chat_memory_enabled?: boolean
+}
+
+export const CHANNEL_REBUILD_STATUSES = [
+  'idle',
+  'running',
+  'completed',
+  'failed',
+  'cancelled',
+] as const
+export type ChannelRebuildState = (typeof CHANNEL_REBUILD_STATUSES)[number]
+
+/**
+ * 按频道重建的进度
+ *
+ * `idle` 表示这个频道没有重建记录；记录只在服务进程里，进程重启之后也回到 `idle`。
+ */
+export interface ChannelRebuildStatus {
+  chat_key: string
+  status: ChannelRebuildState
+  is_running: boolean
+  /** 已请求取消；当前这一批跑完才停 */
+  cancel_requested: boolean
+  started_at: string | null
+  finished_at: string | null
+  message_count_total: number
+  messages_processed: number
+  /** 0 ~ 100 */
+  progress_percent: number
+  /** 开始时清掉的旧段落数 */
+  paragraphs_deleted: number
+  /** 到目前新写出的段落数 */
+  paragraphs_created: number
+  /** 失败原因；`completed` 时若有值，是「部分批次被跳过」的警告 */
+  last_error: string | null
+  /** 回放中被沉淀判为跳过的批次数；老后端没有这个键 */
+  skipped_batches?: number
+  /** 最近一次跳过的原因代码；界面翻成人话，认不出的原样显示 */
+  last_skip_reason?: string | null
+  /** 删旧记忆之前试调沉淀模型就失败了：任务失败，但旧记忆原样保留 */
+  probe_failed?: boolean
+}
+
+/** 近重复预览里的一段；正文是后端截断过的 */
+export interface DedupParagraphPreview {
+  id: number
+  content: string
+  knowledge_type: string
+  create_time: string | null
+  base_weight: number
+  is_protected: boolean
+  is_frozen: boolean
+}
+
+/** 一对近重复：`keep` 留下、`drop` 隔离 */
+export interface DedupPair {
+  keep: DedupParagraphPreview
+  drop: DedupParagraphPreview
+  score: number
+}
+
+export interface DedupScanResponse {
+  chat_key: string
+  pairs: DedupPair[]
+  /** 实际参与比较的段落数 */
+  scanned: number
+  /** 有分组超过上限，只扫了最近的那些；清完可以再扫一次 */
+  truncated: boolean
+  min_score: number
+}
+
+export interface DedupScanParams extends MemoryScopeParams {
+  chat_key: string
+  /** 不传则用服务端配置的门槛（返回值里的 `min_score` 是实际用的那个） */
+  min_score?: number
+}
+
+export interface DedupApplyResponse {
+  applied: number
+  skipped: number
+}
+
+/** 按实例重建之前的估计：只数，不调模型 */
+export interface InstanceRebuildEstimate {
+  instance_key: string
+  adapter_key: string
+  channels_total: number
+  channels_to_rebuild: number
+  channels_to_skip: number
+  message_count: number
+  estimated_calls: number
+  /** 记忆域分区开没开；没开不能按实例重建 */
+  domain_scope_enabled: boolean
+}
+
+/** 跳过的一个频道与原因代码；界面翻成人话，认不出的原样显示 */
+export interface InstanceRebuildSkipItem {
+  chat_key: string
+  reason: string
+}
+
+export const INSTANCE_REBUILD_STATUSES = [
+  'idle',
+  'running',
+  'completed',
+  'failed',
+  'cancelled',
+] as const
+export type InstanceRebuildState = (typeof INSTANCE_REBUILD_STATUSES)[number]
+
+/** 按实例重建的进度；记录只在服务进程里，进程重启之后回到 `idle` */
+export interface InstanceRebuildStatus {
+  instance_key: string
+  adapter_key: string
+  status: InstanceRebuildState
+  is_running: boolean
+  cancel_requested: boolean
+  started_at: string | null
+  finished_at: string | null
+  channels_total: number
+  channels_done: number
+  channels_skipped: number
+  channels_failed: number
+  current_chat_key: string | null
+  messages_processed: number
+  paragraphs_deleted: number
+  paragraphs_created: number
+  last_error: string | null
+  skipped_detail: InstanceRebuildSkipItem[]
+  /** 0 ~ 100，按已经轮到的频道数算 */
+  progress_percent: number
+  /** 某个频道试调沉淀模型失败，整次就此停下；老后端没有这个键 */
+  aborted_model_unavailable?: boolean
+  /** 停下时没轮到、记忆保持原样的频道数 */
+  channels_not_started?: number
+}
+
+export interface InstanceRebuildScopeParams {
+  instance_key: string
+  adapter_key: string
+}
+
 export interface QuarantineListItem {
   memory_type: string
   id: number
@@ -252,6 +562,8 @@ export interface QuarantineListItem {
   cognitive_type?: string | null
   /** 知识类型；只有段落行有，事件行为空 */
   knowledge_type?: string | null
+  /** 同段落列表行上的 `limited`：只靠所在工作区放行的行，不能放回也不能彻底删除；老后端没有这个键 */
+  limited?: boolean
 }
 
 export interface QuarantineListResponse {
@@ -307,6 +619,41 @@ export interface MemoryItemDetail {
   narrative_summary?: string
   time_start?: string | null
   time_end?: string | null
+  /** 同列表行上的 `limited`：只靠工作区放行的行，界面据此收起用不了的操作 */
+  limited?: boolean
+  /** 读时衰减后的权重；段落与关系有，算不出来时没有这个键 */
+  effective_weight?: number
+  /** 关系：主语 / 宾语实体的规范名；实体行不在或看不见时是空串 */
+  subject_name?: string
+  object_name?: string
+  subject_entity_id?: number
+  object_entity_id?: number
+  predicate?: string
+  /** 关系：它出自哪一段 */
+  paragraph_id?: number | null
+  /** 实体：原始名、规范名、类型、别名、出现次数 */
+  name?: string
+  canonical_name?: string
+  entity_type?: string
+  aliases?: string[] | null
+  appearance_count?: number
+  /** 事件：参与实体（只列当前身份看得见的） */
+  participant_entities?: MemoryEpisodeParticipant[]
+  /** 事件：成员段落，按事件时间排（只列当前身份看得见的） */
+  paragraphs?: MemoryEpisodeMember[]
+}
+
+export interface MemoryEpisodeParticipant {
+  id: number
+  name: string
+  entity_type: string
+}
+
+export interface MemoryEpisodeMember {
+  id: number
+  summary: string
+  cognitive_type: string
+  event_time: string | null
 }
 
 export interface MemoryItemUpdateBody {
@@ -542,8 +889,8 @@ export interface PromptRoundDetail {
   render_count: number
   memory_state: string
   memory_items: PromptRoundMemoryItem[]
-  /** 这一轮记忆筛选的模型判定；旧后端没有这个键 */
-  memory_judge?: { mode: 'model' | 'fallback'; pool: number; kept: number } | null
+  /** 这一轮记忆筛选的模型判定；旧后端没有这个键。`paused`：筛选模型组熔断停用中，没有调用 */
+  memory_judge?: { mode: 'model' | 'fallback' | 'paused'; pool: number; kept: number } | null
   memory_block_chars: number
   cooldown_skipped: number
   summary_state: string
@@ -628,10 +975,30 @@ export interface EpisodeListParams {
   time_from?: string
   time_to?: string
   q?: string
-  sort?: MemorySort
+  sort?: EpisodeSort
   order?: MemoryOrder
   page?: number
   page_size?: number
+}
+
+/** 实体 / 关系列表：只有范围类的筛选、两态状态、关键词与两种时间排序 */
+export interface SimpleListParams {
+  partition?: MemoryPartition
+  chat_key?: string
+  preset_id?: number | null
+  status?: SimpleStatusFilter
+  /** 实体按原始名与规范名包含，关系按谓词包含 */
+  q?: string
+  sort?: SimpleSort
+  order?: MemoryOrder
+  page?: number
+  page_size?: number
+}
+
+export interface MemoryStatsParams {
+  partition?: MemoryPartition
+  chat_key?: string
+  preset_id?: number | null
 }
 
 export interface QuarantineListParams {
@@ -766,6 +1133,181 @@ export const memoryApi = {
     params: EpisodeListParams & MemoryScopeParams
   ): Promise<EpisodeListResponse> => {
     const response = await axios.get<EpisodeListResponse>('/memory/episodes', {
+      params: compact(params),
+    })
+    return response.data
+  },
+
+  // --- 整库维护：按工作区做，范围就是这一个工作区（后端先核对工作区归属） ---
+
+  /** 清空这个工作区的全部结构化记忆与向量 */
+  resetWorkspace: async (workspaceId: number): Promise<void> => {
+    await axios.post('/memory/maintenance/reset', null, { params: { workspace_id: workspaceId } })
+  },
+
+  /** 清理这个工作区里的低价值段落、关系与孤立实体 */
+  pruneWorkspace: async (workspaceId: number): Promise<MemoryPruneResponse> => {
+    const response = await axios.post<MemoryPruneResponse>('/memory/maintenance/prune', null, {
+      params: { workspace_id: workspaceId },
+    })
+    return response.data
+  },
+
+  /** 清空并重新沉淀（后台任务，进度用 `getWorkspaceRebuildStatus` 看） */
+  rebuildWorkspace: async (workspaceId: number): Promise<MemoryRebuildStartResponse> => {
+    const response = await axios.post<MemoryRebuildStartResponse>(
+      '/memory/maintenance/rebuild',
+      null,
+      { params: { workspace_id: workspaceId } }
+    )
+    return response.data
+  },
+
+  cancelWorkspaceRebuild: async (workspaceId: number): Promise<MemoryRebuildStartResponse> => {
+    const response = await axios.post<MemoryRebuildStartResponse>(
+      '/memory/maintenance/rebuild/cancel',
+      null,
+      { params: { workspace_id: workspaceId } }
+    )
+    return response.data
+  },
+
+  getWorkspaceRebuildStatus: async (workspaceId: number): Promise<MemoryRebuildStatus> => {
+    const response = await axios.get<MemoryRebuildStatus>('/memory/maintenance/rebuild/status', {
+      params: { workspace_id: workspaceId },
+    })
+    return response.data
+  },
+
+  // --- 按频道重建：清掉这一个频道在聊天里沉淀的记忆，再从聊天记录重新沉淀（后端先核对频道归属） ---
+
+  /** 发起之前的预估：要回放多少消息、大约几次模型调用（只读） */
+  estimateChannelRebuild: async (chatKey: string): Promise<ChannelRebuildEstimate> => {
+    const response = await axios.get<ChannelRebuildEstimate>(
+      '/memory/maintenance/channel-rebuild/estimate',
+      { params: { chat_key: chatKey } }
+    )
+    return response.data
+  },
+
+  /** 发起（后台任务）；这个频道已有任务在跑时拿回的是那个任务，不会重复发起 */
+  startChannelRebuild: async (chatKey: string): Promise<ChannelRebuildStatus> => {
+    const response = await axios.post<ChannelRebuildStatus>(
+      '/memory/maintenance/channel-rebuild',
+      null,
+      { params: { chat_key: chatKey } }
+    )
+    return response.data
+  },
+
+  getChannelRebuildStatus: async (chatKey: string): Promise<ChannelRebuildStatus> => {
+    const response = await axios.get<ChannelRebuildStatus>(
+      '/memory/maintenance/channel-rebuild/status',
+      { params: { chat_key: chatKey } }
+    )
+    return response.data
+  },
+
+  /** 请求取消；当前这一批跑完才停 */
+  cancelChannelRebuild: async (chatKey: string): Promise<ChannelRebuildStatus> => {
+    const response = await axios.post<ChannelRebuildStatus>(
+      '/memory/maintenance/channel-rebuild/cancel',
+      null,
+      { params: { chat_key: chatKey } }
+    )
+    return response.data
+  },
+
+  // --- 存量近重复：扫出这个频道里该隔离的多余段落，勾选后隔离（后端逐对重新校验） ---
+
+  /** 扫描只读；门槛不传则用服务端配置值，返回值里的 `min_score` 是实际用的那个 */
+  scanDuplicates: async (params: DedupScanParams): Promise<DedupScanResponse> => {
+    const response = await axios.get<DedupScanResponse>('/memory/dedup/scan', {
+      params: compact(params),
+    })
+    return response.data
+  },
+
+  /** `pairs` 是 `{ keep_id, drop_id }`；后端逐对重新校验，不通过的对进 `skipped` */
+  applyDuplicates: async (
+    body: { chat_key: string; pairs: Array<{ keep_id: number; drop_id: number }> },
+    scope: MemoryScopeParams
+  ): Promise<DedupApplyResponse> => {
+    const response = await axios.post<DedupApplyResponse>('/memory/dedup/apply', body, {
+      params: compact(scope),
+    })
+    return response.data
+  },
+
+  // --- 按实例重建：把这个实例下开着聊天记忆的频道逐个清掉、从聊天记录重新沉淀 ---
+
+  estimateInstanceRebuild: async (
+    params: InstanceRebuildScopeParams
+  ): Promise<InstanceRebuildEstimate> => {
+    const response = await axios.get<InstanceRebuildEstimate>(
+      '/memory/maintenance/instance-rebuild/estimate',
+      { params }
+    )
+    return response.data
+  },
+
+  /** 发起（后台任务）；这个实例已有任务在跑时拿回的是那个任务，另一个实例正在跑则报错 */
+  startInstanceRebuild: async (
+    params: InstanceRebuildScopeParams
+  ): Promise<InstanceRebuildStatus> => {
+    const response = await axios.post<InstanceRebuildStatus>(
+      '/memory/maintenance/instance-rebuild',
+      null,
+      { params }
+    )
+    return response.data
+  },
+
+  getInstanceRebuildStatus: async (
+    params: InstanceRebuildScopeParams
+  ): Promise<InstanceRebuildStatus> => {
+    const response = await axios.get<InstanceRebuildStatus>(
+      '/memory/maintenance/instance-rebuild/status',
+      { params }
+    )
+    return response.data
+  },
+
+  /** 请求取消；当前频道在批次之间停下，之后的频道不再开始 */
+  cancelInstanceRebuild: async (
+    params: InstanceRebuildScopeParams
+  ): Promise<InstanceRebuildStatus> => {
+    const response = await axios.post<InstanceRebuildStatus>(
+      '/memory/maintenance/instance-rebuild/cancel',
+      null,
+      { params }
+    )
+    return response.data
+  },
+
+  /** 请求范围内正常状态的段落、事件、实体、关系各几条（只读） */
+  getStats: async (
+    params: MemoryStatsParams & MemoryScopeParams
+  ): Promise<MemoryStatsResponse> => {
+    const response = await axios.get<MemoryStatsResponse>('/memory/stats', {
+      params: compact(params),
+    })
+    return response.data
+  },
+
+  listEntities: async (
+    params: SimpleListParams & MemoryScopeParams
+  ): Promise<EntityListResponse> => {
+    const response = await axios.get<EntityListResponse>('/memory/entities', {
+      params: compact(params),
+    })
+    return response.data
+  },
+
+  listRelations: async (
+    params: SimpleListParams & MemoryScopeParams
+  ): Promise<RelationListResponse> => {
+    const response = await axios.get<RelationListResponse>('/memory/relations', {
       params: compact(params),
     })
     return response.data

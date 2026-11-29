@@ -19,6 +19,19 @@ export interface DomainAdvancedGroup {
   match: RegExp | Array<string | RegExp>
 }
 
+/**
+ * 功能页里混排的插件配置
+ *
+ * 分组规则与核心配置共用 `DomainAdvancedGroup`；插件配置不按 `i18n_category` 分类，
+ * 所以候选集直接取插件配置的全部可见键。
+ */
+export interface DomainPluginDefinition {
+  /** 插件 id，如 'Akiyo_dayo.state_table' */
+  pluginId: string
+  common: string[]
+  advancedGroups: DomainAdvancedGroup[]
+}
+
 export interface DomainSettingsDefinition {
   key: DomainKey
   /** 后端 `i18n_category` 的中文名 */
@@ -31,7 +44,19 @@ export interface DomainSettingsDefinition {
   titleKey: string
   common: string[]
   advancedGroups: DomainAdvancedGroup[]
+  /**
+   * 该功能页还混排了某个内置插件的配置时填这一项
+   *
+   * 插件配置不在核心配置的分类体系里（后端按插件作用域单独存），所以不能交给
+   * `buildDomainSections` 按 `i18n_category` 过滤；这里单独声明插件 id 与分组规则，
+   * 由 `buildPluginSections` 处理。抽屉会把同标题的小组画在同一个标题下，
+   * 用户不需要知道哪一项属于插件。
+   */
+  plugin?: DomainPluginDefinition
 }
+
+/** 角色状态内置插件的 id；抽屉与插件管理页共用，别在两处各写一遍字面量 */
+export const STATE_PLUGIN_ID = 'Akiyo_dayo.state_table'
 
 export interface DomainConfigGroup {
   title: string
@@ -172,12 +197,51 @@ export const DOMAIN_SETTINGS: Record<DomainKey, DomainSettingsDefinition> = {
     titleKey: 'title.state',
     common: ['STATE_IMAGE_SEND_MODE', 'STATE_IMAGE_EVERY_N', 'STATE_COMPAT_PARSE'],
     advancedGroups: [
+      // 核心配置在这一组没有键，但抽屉按核心分组的顺序拼出插件分组，
+      // 这里留一个空组占住「更新调用」的位置，插件那几项才会排在「状态块」之前。
+      { title: 'advanced.state.update', match: [] },
       {
         title: 'advanced.state.block',
         match: [/^STATE_PROMPT_MAX_TOKENS$/, /^STATE_PRESENT_WINDOW_MINUTES$/],
       },
       { title: 'advanced.state.image', match: [/^STATE_IMAGE_MIN_N$/] },
     ],
+    plugin: {
+      pluginId: STATE_PLUGIN_ID,
+      common: [
+        'UPDATE_MODEL_GROUP',
+        'GROUP_UPDATE_EVERY_N',
+        'PERSON_SCOPE',
+        'INLINE_UPDATE_ENABLED',
+      ],
+      advancedGroups: [
+        {
+          title: 'advanced.state.update',
+          match: [
+            'UPDATE_CONTEXT_MESSAGES',
+            'UPDATE_MAX_OUTPUT_TOKENS',
+            'MAX_OPS_PER_UPDATE',
+            'FAILURE_PAUSE_AFTER',
+          ],
+        },
+        {
+          title: 'advanced.state.block',
+          match: ['STATE_POSITION', 'STATE_DEPTH'],
+        },
+        {
+          title: 'advanced.state.command',
+          match: ['COMMAND_TEXT_COOLDOWN_SECONDS', 'COMMAND_IMAGE_COOLDOWN_SECONDS'],
+        },
+        {
+          title: 'advanced.state.data',
+          match: ['SNAPSHOT_KEEP', 'RESET_ON_CHANNEL_RESET', 'PRIVATE_WORDS'],
+        },
+        {
+          title: 'advanced.state.slots',
+          match: ['UPDATE_PRELUDE', 'UPDATE_PREFILL'],
+        },
+      ],
+    },
   },
   promptLab: {
     key: 'promptLab',
@@ -203,11 +267,7 @@ export const DOMAIN_SETTINGS: Record<DomainKey, DomainSettingsDefinition> = {
     advancedGroups: [
       {
         title: 'advanced.presets.runtime',
-        match: [
-          /^TAVERN_CARD_TEMPLATE$/,
-          /^TAVERN_TRIAL_DAILY_LIMIT$/,
-          /^PERSONA_GREETING_ENABLED$/,
-        ],
+        match: [/^TAVERN_CARD_TEMPLATE$/, /^TAVERN_TRIAL_DAILY_LIMIT$/],
       },
     ],
   },
@@ -238,30 +298,26 @@ const matchesGroup = (group: DomainAdvancedGroup, key: string): boolean =>
     : group.match.test(key)
 
 /**
- * 把某域名下的配置键拆成常用项与高级小组
+ * 把一组候选配置项按「常用 / 高级小组」拆开
  *
- * `configs` 应是接口返回的完整列表（实例层会额外带 `enable_X` 开关）。`enable_X` 不参与
- * 分组，它只用来让 `ConfigTable` 算出覆盖开关的状态。
+ * 核心配置与插件配置的候选集来源不同（前者按分类过滤，后者取插件的全部可见键），
+ * 但拆法完全一样：数组里的字符串项同时决定组内顺序，没被任何小组认领的落进「其他」。
+ * 抽成内部函数是为了让两条路径不会各写一遍后慢慢分叉。
  */
-export function buildDomainSections(
-  definition: DomainSettingsDefinition,
-  configs: ConfigItem[]
-): { commonKeys: string[]; advancedGroups: DomainConfigGroup[] } {
-  const domainItems = configs.filter(
-    item =>
-      !item.is_hidden &&
-      (categoryOf(item) === definition.category || categoryOf(item) === definition.categoryEn)
-  )
-  const allKeys = new Set(domainItems.map(item => item.key))
-  const commonKeys = definition.common.filter(key => allKeys.has(key))
+const splitSections = (
+  items: ConfigItem[],
+  rule: Pick<DomainSettingsDefinition, 'common' | 'advancedGroups'>
+): { commonKeys: string[]; advancedGroups: DomainConfigGroup[] } => {
+  const allKeys = new Set(items.map(item => item.key))
+  const commonKeys = rule.common.filter(key => allKeys.has(key))
   const commonSet = new Set(commonKeys)
-  const candidates = domainItems.filter(
+  const candidates = items.filter(
     item => !commonSet.has(item.key) && !item.key.startsWith('enable_')
   )
   const remaining = new Set(candidates.map(item => item.key))
   const advancedGroups: DomainConfigGroup[] = []
 
-  definition.advancedGroups.forEach(group => {
+  rule.advancedGroups.forEach(group => {
     const matched = candidates.filter(
       item => remaining.has(item.key) && matchesGroup(group, item.key)
     )
@@ -286,4 +342,36 @@ export function buildDomainSections(
   }
 
   return { commonKeys, advancedGroups }
+}
+
+/**
+ * 把某域名下的配置键拆成常用项与高级小组
+ *
+ * `configs` 应是接口返回的完整列表（实例层会额外带 `enable_X` 开关）。`enable_X` 不参与
+ * 分组，它只用来让 `ConfigTable` 算出覆盖开关的状态。
+ */
+export function buildDomainSections(
+  definition: DomainSettingsDefinition,
+  configs: ConfigItem[]
+): { commonKeys: string[]; advancedGroups: DomainConfigGroup[] } {
+  const domainItems = configs.filter(
+    item =>
+      !item.is_hidden &&
+      (categoryOf(item) === definition.category || categoryOf(item) === definition.categoryEn)
+  )
+  return splitSections(domainItems, definition)
+}
+
+/**
+ * 把插件配置拆成常用项与高级小组
+ *
+ * 插件配置没有核心配置那套 `i18n_category`，所以候选集就是插件的全部可见键；
+ * 其余规则（数组字符串项决定顺序、未匹配的进「其他」）与 `buildDomainSections` 相同。
+ */
+export function buildPluginSections(
+  plugin: DomainPluginDefinition,
+  configs: ConfigItem[]
+): { commonKeys: string[]; advancedGroups: DomainConfigGroup[] } {
+  const pluginItems = configs.filter(item => !item.is_hidden && !item.key.startsWith('enable_'))
+  return splitSections(pluginItems, plugin)
 }

@@ -13,6 +13,9 @@
 
 from tortoise import fields
 from tortoise.models import Model
+from tortoise.signals import pre_save
+
+from nekro_agent.models.nul_guard import strip_nul_before_save
 
 
 class DBPresetCard(Model):
@@ -52,3 +55,7 @@ class DBPresetCard(Model):
 
     class Meta:  # type: ignore
         table = "preset_card"
+
+
+# PG 的 text / varchar / jsonb 不收 NUL；写入前统一剔除
+pre_save(DBPresetCard)(strip_nul_before_save)

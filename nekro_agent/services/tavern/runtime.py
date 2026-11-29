@@ -31,7 +31,6 @@ from typing import Any, Optional
 from nekro_agent.core.config import config as global_config
 from nekro_agent.core.logger import get_sub_logger
 from nekro_agent.models.db_chat_channel import DBChatChannel, DefaultPreset
-from nekro_agent.models.db_chat_message import DBChatMessage
 from nekro_agent.models.db_preset import DBPreset
 from nekro_agent.models.db_preset_card import DBPresetCard
 from nekro_agent.models.db_rp_preset import DBRpPreset
@@ -39,6 +38,8 @@ from nekro_agent.schemas.chat_message import ChatMessage
 from nekro_agent.services.agent.prefill import PrefillSpec
 from nekro_agent.services.memory import prompt_rounds
 
+from .assemble import content_is_assembled
+from .cleanup_runtime import NON_HUMAN_SENDER_IDS, latest_human_nickname
 from .macros import MacroContext, MacroResult, expand_macros, sanitize_user_name
 from .slots import AdvancedSlots, resolve_slots
 
@@ -83,6 +84,10 @@ class TavernRound:
     slots: Optional[AdvancedSlots]
     # 这一轮启用的角色扮演预设；没选、槽位关着、看不见或读库失败时是 `None`。
     rp_preset: Optional[DBRpPreset] = None
+    # 人设正文是不是就是导入时按卡片字段拼出来的那份（见 `assemble.content_is_assembled`）。
+    # 按库里的原文算，不看宏展开后的 `persona_content`。为假时（没卡、NA 原生人设的扩展行、
+    # 正文在人设页改过）预设排布的 `charDescription` 用人设正文，不用卡片的来源字段。
+    content_assembled: bool = False
 
 
 _rounds: dict[str, TavernRound] = {}
@@ -180,23 +185,18 @@ def _examples_raw(card: Optional[DBPresetCard]) -> str:
 
 
 async def _resolve_user_name(channel: DBChatChannel, trigger_message: Optional[ChatMessage]) -> str:
-    """`{{user}}` 的名字：触发这一轮的人，没有就取最近一条非 Bot 消息，再没有用「用户」
+    """`{{user}}` 的名字：触发这一轮的人，没有就取最近一条真人消息，再没有用「用户」
 
+    推送开的回合（定时提醒、后台结果、邮件通知等）没有触发人，或者触发消息本身不是人发的，
+    都退回「最近一条真人消息」；判「人」的口径见 `cleanup_runtime.NON_HUMAN_SENDER_IDS`。
     昵称由群友自己控制，进提示词之前必须过 `sanitize_user_name`（去换行、标签、零宽，
     限 24 字），见设计稿对残余风险的说明。
     """
     nickname = ""
-    if trigger_message is not None:
+    if trigger_message is not None and str(getattr(trigger_message, "sender_id", "") or "") not in NON_HUMAN_SENDER_IDS:
         nickname = str(getattr(trigger_message, "sender_nickname", "") or "").strip()
     if not nickname:
-        latest = (
-            await DBChatMessage.filter(chat_key=channel.chat_key)
-            .exclude(sender_id="-1")
-            .order_by("-id")
-            .first()
-        )
-        if latest is not None:
-            nickname = str(latest.sender_nickname or "").strip()
+        nickname = await latest_human_nickname(channel.chat_key)
     return sanitize_user_name(nickname or None)
 
 
@@ -357,6 +357,7 @@ async def _resolve_enabled_round(
         post_history=post_history,
         prefill=prefill,
         slots=slots,
+        content_assembled=content_is_assembled(str(preset.content or ""), card),
     )
     if slots.enabled:
         result.rp_preset = await _resolve_rp_preset(channel, config)

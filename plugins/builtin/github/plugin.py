@@ -38,11 +38,14 @@ class GitHubConfig(ConfigBase):
                 en_US="GitHub Webhook Secret",
             ),
             i18n_description=i18n.i18n_text(
-                zh_CN="GitHub Webhook 的密钥，设置后会进行签名验证",
-                en_US="GitHub Webhook secret, signature verification will be performed when set",
+                zh_CN="必填。与 GitHub 仓库 Webhook 设置里的 Secret 填同一个值；没填时插件拒收所有推送，防止有人伪造事件",
+                en_US=(
+                    "Required. Use the same value as the Secret in the repository webhook settings; "
+                    "while empty the plugin rejects every delivery so nobody can forge events"
+                ),
             ),
         ).model_dump(),
-        description="GitHub Webhook 的密钥，设置后会进行签名验证",
+        description="必填。与 GitHub 仓库 Webhook 设置里的 Secret 填同一个值；没填时插件拒收所有推送，防止有人伪造事件",
     )
 
 

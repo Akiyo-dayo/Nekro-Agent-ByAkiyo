@@ -34,6 +34,7 @@ from nekro_agent.models.db_mem_paragraph import (
 )
 from nekro_agent.models.db_mem_paragraph_person import DBMemParagraphPerson
 from nekro_agent.models.db_mem_relation import DBMemRelation
+from nekro_agent.services import persona_stage
 from nekro_agent.services.channel_quota.service import background_paused
 from nekro_agent.services.identity_scope import resolve_preset_id
 from nekro_agent.services.memory.channel_summary import get_latest_summary, is_paused, save_summary
@@ -105,10 +106,83 @@ _DEDUP_JUDGE_TEXT_CHARS = 400
 # 近重复里较不具体的那段转进隔离区时的原因与动作名；后台据此认出它、可以放回。
 DEDUP_REASON = "dedup"
 
+
+def prefer_existing(new_content: str, new_knowledge_type: KnowledgeType, existing: DBMemParagraph) -> bool:
+    """近重复里留已有的那段吗
+
+    沉淀流程与后台的「清理近重复」必须给出同一个结论，否则后台清掉的那段、
+    沉淀下次又会以另一段为准，两边来回挑。所以判据只有这一份。
+
+    1. 受保护或冻结的已有段落一律留下（管理员动过它；这两种也不会被清理）。沉淀时新段刚生成、
+       不可能带这两个标记，所以这里只看已有段；存量清理两段都是老行，由 `dedup_scan._scan_keep`
+       先对称地看两边的标记，都不带时才进到这里。
+    2. 一边是稳定类型（偏好 / 事实 / 决定）、另一边不是：留稳定的那段。否则「不吃香菜」这条
+       偏好碰上一条更长的闲聊，偏好进了隔离区，留下的闲聊按情景半衰期几天后被清掉，等于没记。
+    3. 其余留内容更长、更具体的那段：「笼统的一条」与「具体的一条」说的是同一件事时，具体的
+       那条信息更多。比长短前去掉「Bot 自己说过」这类前缀，它不是信息量。一样长留已有的。
+    """
+    if existing.is_protected or existing.is_frozen:
+        return True
+    new_stable = _is_stable(new_knowledge_type)
+    existing_stable = _is_stable(existing.knowledge_type)
+    if new_stable != existing_stable:
+        return existing_stable
+    return _specificity(new_content) <= _specificity(existing.content or "")
+
+
+async def mark_paragraph_dedup(paragraph_id: int, *, skip_locked: bool = False) -> bool:
+    """把近重复里较不具体的那段转进隔离区并删点（原因与动作都记 `dedup`）
+
+    与沉淀走同一套隔离字段：后台的隔离区能认出它、可以放回，清理任务也不会再碰它。
+
+    Args:
+        paragraph_id: 要隔离的段落
+        skip_locked: 受保护或冻结的段落不动（存量清理用）。条件写在同一条 UPDATE 里，
+            读完之后才被管理员保护的行也挡得住。沉淀隔离的是刚写的新段，不需要它。
+
+    Returns:
+        这一段是否真的转进了隔离区；被 `skip_locked` 挡住时为假，也不删点。
+    """
+    now = db_now()
+    queryset = DBMemParagraph.filter(id=paragraph_id, is_inactive=False)
+    if skip_locked:
+        queryset = queryset.filter(is_protected=False, is_frozen=False)
+    updated = await queryset.update(
+        is_inactive=True,
+        quarantined_at=now,
+        quarantine_reason=DEDUP_REASON,
+        last_manual_action=DEDUP_REASON,
+        last_manual_action_at=now,
+    )
+    if skip_locked and not updated:
+        return False
+    try:
+        await memory_qdrant_manager.delete_paragraph(paragraph_id)
+    except Exception as e:
+        # 删点失败不要紧：召回回表时按 is_inactive 排除，不会因此注入
+        logger.warning(f"近重复段落删点失败（已忽略）: paragraph_id={paragraph_id}, error={e}")
+    return True
+
+
+# 别的人设借这个账号说的 Bot 行在对话文本里的标记（`名字〔Bot·客串〕`）。生成（`_other_persona_label`）、
+# 提示词里的说明与落库前的清洗共用这一份，改措辞时三处不会对不上。
+CAMEO_SPEAKER_MARK = "〔Bot·客串〕"
 # 清洗写入内容时要去掉的对话文本标记：参与者代号与 Bot 标记只属于提示词，不该留在记忆里。
-_MARKER_PATTERN = re.compile(r"〔(?:P\d+|Bot|他 Bot)〕")
+_MARKER_PATTERN = re.compile(rf"〔(?:P\d+|Bot|他 Bot|{re.escape(CAMEO_SPEAKER_MARK[1:-1])})〕")
 # 正文里独立出现的参与者代号（模型偶尔把提示词里的代号写进正文）。
 _BARE_CODE_PATTERN = re.compile(r"(?<![0-9A-Za-z_])P\d+(?![0-9A-Za-z_])")
+
+
+def _strip_cameo_mark(value: Any) -> Any:
+    """只去掉客串标记、别的一概不动（闸关路径与工作区行用）
+
+    这两条路径写库前本来不清洗；客串标记是闸关拼法里也会出现的新脚手架，单独去掉它，
+    其余写法与改造前逐字相同。不是字符串的原样返回，交给后面的既有判断处理。
+    """
+    if not isinstance(value, str):
+        return value
+    return value.replace(CAMEO_SPEAKER_MARK, "")
+
 
 # 解析失败转储的三重上限。转储只用于事后排查一次解析失败，没有任何长期价值，
 # 而单进程托管几十个实例时它的写入频率是实例数的线性倍数，不设限就是一条磁盘泄漏。
@@ -347,6 +421,8 @@ class EpisodicConsolidator:
         # 这样记忆正文里出现的是一致的人名，而不是各处的昵称或一串号码。
         self.batch_account_names: dict[str, str] = {}
         self._batch_participants_prepared = False
+        # 本批对话文本里出现过的「别的人设」名字（〔Bot·客串〕那几行），拼提示词时用；每次拼对话文本时重置
+        self._batch_other_persona_names: list[str] = []
         # 本批开始时摘要的最新版号。保存本批自动摘要时带上它，用来发现「生成期间有人
         # 手动编辑或回滚过」的撞车；`None` 表示当时还没有摘要。
         self._summary_base_version: int | None = None
@@ -456,6 +532,32 @@ class EpisodicConsolidator:
         if not name or name.isdigit() or (account and account in name):
             return "某群友"
         return name
+
+    def _other_persona_label(self, msg: DBChatMessage) -> str:
+        """别的人设借这个账号说的 Bot 行的称呼（`名字〔Bot·客串〕`）；是本批人设自己说的、或不知道是谁说的时返回空串
+
+        判据是这条消息落库时记下的说话人，不读舞台状态（后台任务拿不到本轮令牌）。名字用消息自己的快照。
+        """
+        if not persona_stage.is_other_persona(getattr(msg, "speaker_preset_id", None), self.preset_id):
+            return ""
+        name = self._display_name(msg.sender_nickname or msg.sender_name or "", "")
+        if name == "某群友":
+            name = "另一个角色"
+        names = getattr(self, "_batch_other_persona_names", None)
+        if isinstance(names, list) and name not in names:
+            names.append(name)
+        return f"{name}{CAMEO_SPEAKER_MARK}"
+
+    def _other_persona_hint(self) -> str:
+        """本批出现了别的人设的 Bot 行时，提示词里多的那一句；没有时是空串（提示词逐字不变）"""
+        names = getattr(self, "_batch_other_persona_names", None) or []
+        if not names:
+            return ""
+        me = self._bot_label()
+        return (
+            f"带{CAMEO_SPEAKER_MARK}的行是同一个账号上的另一个角色（{'、'.join(names)}）说的，不是「{me}」；"
+            "它们同样是 Bot 台词，不要记成事实。"
+        )
 
     def _bot_label(self) -> str:
         """Bot 在这批对话里的称呼"""
@@ -589,37 +691,12 @@ class EpisodicConsolidator:
 
     @staticmethod
     def _keeps_existing(new_content: str, new_knowledge_type: KnowledgeType, existing: DBMemParagraph) -> bool:
-        """近重复里留已有的那段吗
-
-        1. 受保护或冻结的已有段落一律留下（管理员动过它；这两种也不会被清理）。
-        2. 一边是稳定类型（偏好 / 事实 / 决定）、另一边不是：留稳定的那段。否则「不吃香菜」这条
-           偏好碰上一条更长的闲聊，偏好进了隔离区，留下的闲聊按情景半衰期几天后被清掉，等于没记。
-        3. 其余留内容更长、更具体的那段：「笼统的一条」与「具体的一条」说的是同一件事时，具体的
-           那条信息更多。比长短前去掉「Bot 自己说过」这类前缀，它不是信息量。一样长留已有的。
-        """
-        if existing.is_protected or existing.is_frozen:
-            return True
-        new_stable = _is_stable(new_knowledge_type)
-        existing_stable = _is_stable(existing.knowledge_type)
-        if new_stable != existing_stable:
-            return existing_stable
-        return _specificity(new_content) <= _specificity(existing.content or "")
+        """近重复里留已有的那段吗（判据见模块级 `prefer_existing`，后台清理近重复共用那一份）"""
+        return prefer_existing(new_content, new_knowledge_type, existing)
 
     async def _mark_dedup(self, paragraph_id: int) -> None:
-        """把近重复里较不具体的那段转进隔离区并删点（原因与动作都记 `dedup`）"""
-        now = db_now()
-        await DBMemParagraph.filter(id=paragraph_id, is_inactive=False).update(
-            is_inactive=True,
-            quarantined_at=now,
-            quarantine_reason=DEDUP_REASON,
-            last_manual_action=DEDUP_REASON,
-            last_manual_action_at=now,
-        )
-        try:
-            await memory_qdrant_manager.delete_paragraph(paragraph_id)
-        except Exception as e:
-            # 删点失败不要紧：召回回表时按 is_inactive 排除，不会因此注入
-            logger.warning(f"近重复段落删点失败（已忽略）: paragraph_id={paragraph_id}, error={e}")
+        """把近重复里较不具体的那段转进隔离区并删点（实现见模块级 `mark_paragraph_dedup`）"""
+        await mark_paragraph_dedup(paragraph_id)
 
     async def _load_channel(self, chat_key: str) -> DBChatChannel | None:
         """加载聊天频道对象，并同步本次沉淀的隔离标签 `(实例, 人设, 频道类型)`。"""
@@ -715,6 +792,7 @@ class EpisodicConsolidator:
             # 系统默认 → 内置）。改造前只用正则从旧配置项 `AI_CHAT_PRESET_SETTING` 里抠名字，
             # 抠不到就是 "Assistant"：对话文本里 Bot 的行被标成 Assistant，记忆、实体、关系里满是
             # 「Assistant（角色设定为……）」，群里还有同名人设的别的 Bot 时更分不清是谁说的。
+            # 读不到实际人设名时用默认名，不再去读那个旧配置项。
             persona_name = ""
             persona_brief = ""
             try:
@@ -723,13 +801,10 @@ class EpisodicConsolidator:
                 description = str(getattr(preset, "description", "") or "").strip()
                 persona_brief = (description or str(getattr(preset, "content", "") or "").strip())[:100]
             except Exception as e:
-                logger.warning(f"读取频道人设失败，回落到旧配置项: chat_key={chat_key}, error={e}")
+                logger.warning(f"读取频道人设失败，用默认名: chat_key={chat_key}, error={e}")
 
             if not persona_name:
-                channel_config = await channel.get_effective_config()
-                legacy = channel_config.AI_CHAT_PRESET_SETTING or ""
-                persona_name = self._extract_persona_name(legacy)
-                persona_brief = persona_brief or legacy[:100]
+                persona_name = self._extract_persona_name("")
 
             self.persona_context = PersonaContext(
                 bot_sender_id=BOT_SENDER_ID,  # Bot 消息的 sender_id
@@ -1088,6 +1163,9 @@ class EpisodicConsolidator:
                 f"\n注意：对话中 sender_id 为 -1 的消息是 '{self.persona_context.persona_name}' "
                 f"（{self.persona_context.persona_brief}）发送的，请在记忆中使用该名称而非 'AI' 或 '机器人'。"
             )
+        other_persona_hint = self._other_persona_hint()
+        if other_persona_hint:
+            persona_hint += f"\n注意：{other_persona_hint}"
 
         prompt = f"""请分析以下对话，提取值得记住的重要信息。
 
@@ -1308,6 +1386,8 @@ class EpisodicConsolidator:
         改用〔Bot〕标记。群里可能存在与 Bot 同名的真人账号，所以必须把「标记」和
         「昵称像不像」这两件事分开说清，否则同名账号的发言会被当成 Bot 的台词。
         """
+        other = self._other_persona_hint()
+        other_part = f"\n注意：{other}" if other else ""
         if self.persona_context:
             name = self._bot_label()
             brief = (self.persona_context.persona_brief or "").strip()
@@ -1316,11 +1396,11 @@ class EpisodicConsolidator:
                 f"\n注意：带〔Bot〕标记的行是 Bot「{name}」{brief_part}自己说的；"
                 f"记忆里提到它时用「{name}」，不要写成 'AI' 或 '机器人'。"
                 "没有〔Bot〕标记的行都是别人说的，即使昵称和 Bot 相同也不是 Bot。"
-            )
+            ) + other_part
         return (
             "\n注意：带〔Bot〕标记的行是 Bot 自己说的；"
             "没有〔Bot〕标记的行都是别人说的，即使昵称看起来像 Bot 也不是它。"
-        )
+        ) + other_part
 
     def _build_domain_prompt(
         self,
@@ -1457,6 +1537,13 @@ class EpisodicConsolidator:
         「Bot 自己的台词」与「群友说的话」，也才有代号可写进 persons。代号用全角六角括号
         包住，避免与昵称里常见的方括号混淆。
         """
+        # 多角色同台：别的人设借这个账号说的 Bot 行用那条消息自己的名字快照，标成〔Bot·客串〕，
+        # 不再一律换成本批人设的名字（见 `services/persona_stage.py`）。闸关、频道没配客串时
+        # `mark_others` 为假，两种拼法都与改造前逐字相同。
+        channel_config = getattr(self, "channel_config", None)
+        mark_others = persona_stage.speaker_marks_enabled(channel_config) if channel_config is not None else False
+        self._batch_other_persona_names = []
+
         if not is_domain_scope_enabled():
             lines = []
             for msg in messages:
@@ -1464,8 +1551,11 @@ class EpisodicConsolidator:
                 sender = msg.sender_nickname or msg.sender_name or f"User_{msg.sender_id}"
 
                 if msg.sender_id == BOT_SENDER_ID:
+                    other = self._other_persona_label(msg) if mark_others else ""
+                    if other:
+                        sender = other
                     # 标记 bot 消息
-                    if self.persona_context:
+                    elif self.persona_context:
                         sender = self.persona_context.persona_name
 
                 content = msg.content_text[:500]  # 限制单条长度
@@ -1477,7 +1567,10 @@ class EpisodicConsolidator:
         is_group = self.origin_chat_type == "group"
         for msg in messages:
             time_str = datetime.fromtimestamp(msg.send_timestamp).strftime("%H:%M")
-            if msg.sender_id == BOT_SENDER_ID:
+            other = self._other_persona_label(msg) if mark_others and msg.sender_id == BOT_SENDER_ID else ""
+            if other:
+                sender = other
+            elif msg.sender_id == BOT_SENDER_ID:
                 # 没有人设时不能用 `_bot_label()`：那会退成 "Bot"，而消息里本来就有昵称
                 bot_name = self._bot_label() if self.persona_context else (msg.sender_nickname or "Bot")
                 sender = f"{bot_name}〔Bot〕"
@@ -1852,6 +1945,24 @@ class EpisodicConsolidator:
                         **item,
                         "subject": self._scrub_for_storage(str(item.get("subject", ""))),
                         "object": self._scrub_for_storage(str(item.get("object", ""))),
+                    }
+                    if isinstance(item, dict)
+                    else item
+                    for item in relation_items
+                ]
+        else:
+            # 闸关路径与工作区行保持改造前的行为，只去掉客串标记：闸关的对话文本拼法也会给别的
+            # 人设的 Bot 行打这个标记，模型照抄进正文时这里是落库前唯一能去掉它的地方。
+            content = _strip_cameo_mark(content)
+            summary = _strip_cameo_mark(summary)
+            if isinstance(entity_names, list):
+                entity_names = [_strip_cameo_mark(name) for name in entity_names]
+            if isinstance(relation_items, list):
+                relation_items = [
+                    {
+                        **item,
+                        "subject": _strip_cameo_mark(item.get("subject", "")),
+                        "object": _strip_cameo_mark(item.get("object", "")),
                     }
                     if isinstance(item, dict)
                     else item

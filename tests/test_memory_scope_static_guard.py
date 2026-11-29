@@ -37,6 +37,7 @@ SCANNED_SOURCES = (
     ROOT / "nekro_agent" / "services" / "memory" / "qdrant_manager.py",
     ROOT / "nekro_agent" / "services" / "memory" / "round_recall.py",
     ROOT / "nekro_agent" / "services" / "memory" / "admin_service.py",
+    ROOT / "nekro_agent" / "services" / "memory" / "dedup_scan.py",
     ROOT / "nekro_agent" / "routers" / "memory_admin.py",
     ROOT / "nekro_agent" / "routers" / "worldbook.py",
     ROOT / "plugins" / "builtin" / "memory_tools" / "main.py",

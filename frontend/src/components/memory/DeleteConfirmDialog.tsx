@@ -73,7 +73,12 @@ export default function DeleteConfirmDialog({
     mutationFn: () => memoryApi.deleteItem(memoryType, itemId, hard),
     onSuccess: report => {
       if (!hard) {
-        notification.success(t('actions.deleteSuccess'))
+        // 实体与关系没有「已删除」这一档，软删之后的状态叫「已失活」，提示跟着这个说法
+        notification.success(
+          memoryType === 'entity' || memoryType === 'relation'
+            ? t('actions.deactivateSuccess')
+            : t('actions.deleteSuccess')
+        )
       } else if (memoryType === 'episode') {
         notification.success(t('hardDeleteDialog.successEpisode'))
       } else {

@@ -866,6 +866,46 @@ async def compile_memories_for_context(
     return context
 
 
+# `filter_live_memories` 按类型回哪张表核对
+_LIVE_CHECK_MODELS = {
+    "paragraph": DBMemParagraph,
+    "episode": DBMemEpisode,
+    "relation": DBMemRelation,
+}
+
+
+async def filter_live_memories(memories: Sequence[RetrievedMemory]) -> list[RetrievedMemory]:
+    """按 ID 回库核对，只留下还在、且没有失活的条目（顺序不变）
+
+    检索出口本来就按 `is_inactive` 排除了隔离与软删的记忆，但记忆预取检索出来的候选要过一会儿才
+    编进提示词（最长 `recall_prefetch.MAX_AGE_SECONDS`），这期间被删除、隔离或软删的条目会原样
+    注入。用预取结果时，在冷却、筛选、截到条数上限**之前**对整批候选调这里（每种出现了的类型各
+    一次批量查询，通常只有段落一种）：剔掉的位置由后面的候选补上，注入条数与不预取时相同。
+
+    认不出的类型一并剔除；查询出错时整批剔除（宁可这一轮少几条记忆，也不注入可能已删的内容）。
+    """
+    if not memories:
+        return []
+    wanted: dict[str, set[int]] = {}
+    for memory in memories:
+        wanted.setdefault(memory.source_type, set()).add(int(memory.target_id))
+    live: set[tuple[str, int]] = set()
+    try:
+        for source_type, ids in wanted.items():
+            model = _LIVE_CHECK_MODELS.get(source_type)
+            if model is None:
+                continue
+            rows = await model.filter(id__in=list(ids), is_inactive=False).values_list("id", flat=True)
+            live.update((source_type, int(row_id)) for row_id in rows)
+    except Exception as e:  # noqa: BLE001 - 核对不了就一条都不用
+        logger.warning(f"记忆回库核对失败，本次预取的记忆不注入: {type(e).__name__}: {e}")
+        return []
+    kept = [memory for memory in memories if (memory.source_type, int(memory.target_id)) in live]
+    if len(kept) != len(memories):
+        logger.debug(f"记忆回库核对剔除已删除或失活的条目: {len(memories) - len(kept)} 条")
+    return kept
+
+
 async def format_memories_for_context(
     memories: list[RetrievedMemory],
     max_length: int = 2000,

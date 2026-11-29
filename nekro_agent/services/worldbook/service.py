@@ -733,6 +733,8 @@ async def update_entry(
     # 继续被跳过，管理员改完却看不到效果。
     ext = dict(entry.ext or {})
     ext.pop("na_invalid_keys", None)
+    # 向量生成的失败记录也作废：管理员改过条目（多半正是在处理它），立刻重试而不是等退避。
+    ext.pop(vectors.VECTOR_FAILURE_KEY, None)
     changes["ext"] = ext
     changes["updated_by"] = username
 

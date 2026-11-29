@@ -1,6 +1,9 @@
 
 from tortoise import fields
 from tortoise.models import Model
+from tortoise.signals import pre_save
+
+from nekro_agent.models.nul_guard import strip_nul_before_save
 
 # `DBPreset.owner_instance_key` 表示"全局共享"的取值。
 # 人设库对所有实例共享，只有在某个实例作用域下新建/下载的人设才写入具体实例标识并独享隔离；
@@ -37,3 +40,7 @@ class DBPreset(Model):
 
     class Meta:
         table = "presets"
+
+
+# PG 的 text / varchar / jsonb 不收 NUL；写入前统一剔除
+pre_save(DBPreset)(strip_nul_before_save)

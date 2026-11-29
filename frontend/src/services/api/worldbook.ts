@@ -242,8 +242,10 @@ export interface WorldbookBookDetail extends WorldbookBookItem {
   ext_keys: string[]
   /** 参与语义触发的条目数 */
   vector_participating: number
-  /** 参与语义触发但还没生成向量的条目数 */
+  /** 参与语义触发、还在等着生成向量的条目数（不含生成失败的） */
   vector_pending: number
+  /** 向量生成失败、正在退避等待重试的条目数（改动条目会立刻重试） */
+  vector_failed?: number
 }
 
 export interface WorldbookBookListResponse {
@@ -451,6 +453,46 @@ export interface WorldbookTriggerTestResponse {
   total_tokens: number
 }
 
+export interface WorldbookSemanticProbeHit {
+  entry_id: number
+  comment: string
+  score: number
+}
+
+export interface WorldbookSemanticProbeSentence {
+  text: string
+  /** 这一句最像的那条条目的分数；一条候选都没有时为 null */
+  best: number | null
+  top: WorldbookSemanticProbeHit[]
+}
+
+export interface WorldbookSemanticProbeResponse {
+  off_topic: WorldbookSemanticProbeSentence[]
+  on_topic: WorldbookSemanticProbeSentence[]
+  current_threshold: number
+  off_topic_max: number | null
+  on_topic_min: number | null
+  suggested_threshold: number | null
+  /** 相关问法的地板高于闲聊的天花板才算分得开；任一类没有分数时为 null */
+  separable: boolean | null
+  /**
+   * 分得开，但两档之间放不下一个两位小数的门槛（或被 0.30 ~ 0.95 的上下限推出间隙）：
+   * 建议值挡得住闲聊，就会把最弱的相关问法也挡掉。为真时页面给警告、不给一键应用
+   */
+  gap_too_narrow?: boolean
+  /** 这本书里参与语义触发的条目数 */
+  participating: number
+  /** 其中还在等着生成向量的条数：不为 0 时分数可能偏低 */
+  pending: number
+  /** 其中向量生成失败、正在退避重试的条数：这几条校准时一定查不到 */
+  failed?: number
+}
+
+export interface WorldbookSemanticProbeRequest {
+  off_topic: string[]
+  on_topic?: string[]
+}
+
 export interface WorldbookBookCreateRequest {
   name: string
   description?: string
@@ -556,6 +598,8 @@ export interface WorldbookGraphMetadata {
   chat_key?: string
   channel_name?: string
   person_account?: string
+  /** 「人」节点出现在哪些实例上：全局视图下打开人物卡要从这里挑一个 */
+  instances?: Array<{ adapter_key: string; instance_key: string }>
   book_ids?: number[]
   book_id?: number
   uid?: number
@@ -598,7 +642,7 @@ export interface WorldbookGraphEdge {
   id: string
   source: string
   target: string
-  /** `book_entry` / `book_binding` / `key_reference` */
+  /** `book_entry` / `book_binding` / `key_reference` / `semantic_neighbor` */
   edge_type: string
   label: string
   weight: number
@@ -623,6 +667,10 @@ export interface WorldbookGraphResponse {
   books_truncated: boolean
   entries_truncated: boolean
   references_truncated: boolean
+  /** 语义相近的连线太多，只画了最相近的一部分 */
+  neighbors_truncated: boolean
+  /** 向量库连不上、出错或计算超时，这次没有画语义相近的连线 */
+  neighbors_unavailable: boolean
 }
 
 export interface WorldbookGraphParams extends WorldbookScopeParams {
@@ -633,6 +681,8 @@ export interface WorldbookGraphParams extends WorldbookScopeParams {
   include_inactive?: boolean
   /** 条目节点上限；后端夹在 50 ~ 600 */
   limit?: number
+  /** 语义相近的门槛；不传按两本书各自的阈值，传了就完全按它（0.3 ~ 0.95） */
+  neighbor_min_score?: number
 }
 
 export interface WorldbookBookListParams {
@@ -889,6 +939,18 @@ export const worldbookApi = {
     body: WorldbookTriggerTestRequest
   ): Promise<WorldbookTriggerTestResponse> => {
     const response = await axios.post<WorldbookTriggerTestResponse>('/worldbook/test', body)
+    return response.data
+  },
+
+  /** 阈值校准：逐句算相似度，连低于当前门槛的分数也一并给出，并建议一个新门槛 */
+  probeSemanticThreshold: async (
+    bookId: number,
+    body: WorldbookSemanticProbeRequest
+  ): Promise<WorldbookSemanticProbeResponse> => {
+    const response = await axios.post<WorldbookSemanticProbeResponse>(
+      `/worldbook/books/${bookId}/semantic-probe`,
+      body
+    )
     return response.data
   },
 }

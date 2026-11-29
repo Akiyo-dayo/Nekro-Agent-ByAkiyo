@@ -59,6 +59,9 @@ class ParagraphListItem(BaseModel):
     persons: list[PersonLabelItem] = Field(default_factory=list)
     # 所属事件；没归入任何事件时为空
     episode_id: Optional[int] = None
+    # 当前身份只是因为这一行所在的工作区归自己才看得到它（行上的实例不在自己名下）。
+    # 这种行只给它自己的内容，不带「涉及的人」；能做的操作也只有工作区记忆页原有的那几种。
+    limited: bool = False
 
 
 class ParagraphListResponse(BaseModel):
@@ -66,11 +69,22 @@ class ParagraphListResponse(BaseModel):
     items: list[ParagraphListItem]
 
 
+class InstancePairItem(BaseModel):
+    """一个实例对 `(adapter_key, instance_key)`
+
+    两列在组域行与单实例适配器上可能是空串；用到它挑实例的地方只收两列都非空的项。
+    """
+
+    adapter_key: str
+    instance_key: str
+
+
 class MemoryPersonItem(BaseModel):
     """「记忆里出现过的人」的一行（按段数倒序）
 
     `account` 原样传给段落列表的 `person` 筛选，筛出来的就是这一组；`accounts` 是并进这一行的
-    全部账号（选了实例时同一个人的几个账号并成一行）。
+    全部账号（选了实例时同一个人的几个账号并成一行）。`instances` 是这个人出现过的实例：
+    没选实例（全局视图）时界面靠它让人挑一个实例来打开人物卡。
     """
 
     account: str
@@ -81,6 +95,7 @@ class MemoryPersonItem(BaseModel):
     name_source: str = ""
     paragraph_count: int
     last_paragraph_id: int = 0
+    instances: list[InstancePairItem] = Field(default_factory=list)
 
 
 class MemoryPersonListResponse(BaseModel):
@@ -135,6 +150,79 @@ class EpisodeListResponse(BaseModel):
     items: list[EpisodeListItem]
 
 
+class EntityListItem(BaseModel):
+    """实体列表的一行。`status` 只有 `active` / `inactive` 两种。"""
+
+    id: int
+    workspace_id: int
+    adapter_key: str
+    instance_key: str
+    preset_id: int
+    origin_chat_key: Optional[str] = None
+    entity_type: str
+    name: str
+    canonical_name: str
+    appearance_count: int
+    status: str
+    create_time: datetime
+    update_time: datetime
+
+
+class EntityListResponse(BaseModel):
+    total: int
+    items: list[EntityListItem]
+
+
+class RelationListItem(BaseModel):
+    """关系列表的一行
+
+    `subject_name` / `object_name` 是主语 / 宾语实体的规范名；实体行不在、或当前身份看不见
+    那个实体时为空串（编号照给）。`effective_weight` 是读时衰减后的权重。
+    """
+
+    id: int
+    workspace_id: int
+    adapter_key: str
+    instance_key: str
+    preset_id: int
+    origin_chat_key: Optional[str] = None
+    subject_entity_id: int
+    subject_name: str
+    predicate: str
+    object_entity_id: int
+    object_name: str
+    paragraph_id: Optional[int] = None
+    base_weight: float
+    effective_weight: float
+    status: str
+    create_time: datetime
+    update_time: datetime
+
+
+class RelationListResponse(BaseModel):
+    total: int
+    items: list[RelationListItem]
+
+
+class MemoryStatsResponse(BaseModel):
+    """请求范围内的计数；「正常状态」指没有失活（隔离、软删、清理都算失活）。"""
+
+    # 正常状态的段落
+    paragraph_count: int
+    # 其中认知类型是 episodic 的
+    episodic_count: int
+    # 其中认知类型是 semantic 的
+    semantic_count: int
+    # 正常状态的事件
+    episode_count: int
+    # 正常状态的实体
+    entity_count: int
+    # 正常状态的关系
+    relation_count: int
+    # 最近 7 天的强化记录条数（记录指着的段落 / 关系在范围内才计）
+    reinforcement_count_7d: int
+
+
 class QuarantineListItem(BaseModel):
     """隔离区的一行：段落与 episode 合并后的形状。
 
@@ -150,6 +238,8 @@ class QuarantineListItem(BaseModel):
     blocked_round_hits: int = 0
     cognitive_type: Optional[str] = None
     knowledge_type: Optional[str] = None
+    # 同段落列表行上的 `limited`：这类行不能放回、不能彻底删除，界面据此收起
+    limited: bool = False
 
 
 class QuarantineListResponse(BaseModel):
@@ -174,12 +264,25 @@ class PresetOption(BaseModel):
     name: str
 
 
+class WorkspaceOption(BaseModel):
+    workspace_id: int
+    name: str
+
+
 class ScopeOptionsResponse(BaseModel):
-    """筛选栏的全部选项。"""
+    """筛选栏的全部选项。
+
+    `workspaces` 只有「记忆」页给：平台方是全部工作区，租户是自己可访问的那些；请求按工作区
+    授权时只有那一个。世界书页没有工作区这一维，这一组恒空。
+    """
 
     instances: list[InstanceOption] = Field(default_factory=list)
     channels: list[ChannelOption] = Field(default_factory=list)
     presets: list[PresetOption] = Field(default_factory=list)
+    workspaces: list[WorkspaceOption] = Field(default_factory=list)
+    # 记忆域分区开没开：只有「记忆」页给（世界书页恒为 None）。闸关时按频道 / 按实例重建、
+    # 清理近重复都做不了，页头据此把这几个按钮置灰并说明原因，而不是点开才报错。
+    domain_scope_enabled: Optional[bool] = None
 
 
 class MemoryItemDetail(BaseModel):
@@ -194,6 +297,8 @@ class MemoryItemDetail(BaseModel):
     id: int
     memory_type: str
     status: str
+    # 同列表行上的 `limited`：只靠工作区放行的行，界面据此收起用不了的操作
+    limited: bool = False
 
 
 class MemoryItemUpdateRequest(BaseModel):
@@ -279,7 +384,9 @@ class MemoryTraceMessage(BaseModel):
     message_id: str
     sender_name: str
     send_timestamp: int
-    content_preview: str
+    content_preview: str = Field(
+        description="锚点消息的正文。字段名沿用召回侧的「预览」，但管理端的追溯给的是全文，不截断",
+    )
 
 
 class MemoryTraceResponse(BaseModel):
@@ -504,3 +611,199 @@ class MemoryGraphResponse(BaseModel):
     edge_count: int
     nodes: list[MemoryGraphNode]
     edges: list[MemoryGraphEdge]
+
+
+# ---------------------------------------------------------------------------
+# 整库维护（`/memory/maintenance/*`）
+# ---------------------------------------------------------------------------
+
+
+class MaintenanceActionResponse(BaseModel):
+    ok: bool = True
+    message: str = ""
+
+
+class MemoryPruneResponse(BaseModel):
+    paragraphs_pruned: int
+    relations_pruned: int
+    entities_pruned: int
+
+
+class MemoryRebuildChannelStatusResponse(BaseModel):
+    chat_key: str
+    status: str
+    upper_bound_message_db_id: int
+    initial_cursor_db_id: int
+    last_cursor_db_id: int
+    message_count_total: int
+    messages_processed: int
+    completed: bool
+    progress_ratio: float
+    last_error: Optional[str] = None
+
+
+class MemoryRebuildStartResponse(BaseModel):
+    job_id: str
+    reused: bool
+    status: str
+    message: str
+
+
+class MemoryRebuildStatusResponse(BaseModel):
+    workspace_id: int
+    job_id: Optional[str] = None
+    is_running: bool
+    status: str
+    phase: Optional[str] = None
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+    cutoff: Optional[str] = None
+    semantic_replayed: bool
+    cancel_requested: bool = False
+    current_chat_key: Optional[str] = None
+    last_heartbeat_at: Optional[str] = None
+    failure_code: Optional[str] = None
+    failure_reason: Optional[str] = None
+    overall_progress_percent: float = 0.0
+    total_channels: int
+    completed_channels: int
+    total_messages_processed: int
+    include_channels: bool = True
+    channels: list[MemoryRebuildChannelStatusResponse]
+
+
+class ChannelRebuildEstimateResponse(BaseModel):
+    """重建一个频道的记忆要回放多少消息、大约几次模型调用"""
+
+    chat_key: str
+    message_count: int
+    estimated_calls: int
+    cutoff: Optional[str] = None
+    domain_scope_enabled: bool
+    # 这个频道的聊天记忆开着没有（频道找不到也算没开）；关着时发起会被拒（只删不写），
+    # 对话框据此提示并禁用「开始重建」
+    chat_memory_enabled: bool = True
+
+
+class ChannelRebuildStatusResponse(BaseModel):
+    """一个频道最近一次由后台发起的重建；没有记录时 `status` 是 `idle`"""
+
+    chat_key: str
+    status: str
+    is_running: bool = False
+    cancel_requested: bool = False
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+    message_count_total: int = 0
+    messages_processed: int = 0
+    progress_percent: float = 0.0
+    paragraphs_deleted: int = 0
+    paragraphs_created: int = 0
+    last_error: Optional[str] = None
+    # 回放中被沉淀判为跳过的批次数与最近一次原因代码（界面翻成人话，认不出的原样显示）。
+    # 部分批次被跳过仍算完成，此时 `last_error` 是给人看的警告，不是失败原因
+    skipped_batches: int = 0
+    last_skip_reason: Optional[str] = None
+    # 删旧记忆之前试调沉淀模型就失败了：任务失败，但旧记忆原样保留
+    probe_failed: bool = False
+
+
+class DedupParagraphPreview(BaseModel):
+    """近重复预览里的一段
+
+    正文只给截断版：预览只需要认出是哪一件事，整段传回前端只会让响应变大。够不够具体
+    由后端用同一份判据判过，前端不需要读全文。
+    """
+
+    id: int
+    content: str
+    knowledge_type: str
+    create_time: Optional[str] = None
+    base_weight: float = 1.0
+    is_protected: bool = False
+    is_frozen: bool = False
+
+
+class DedupPairResponse(BaseModel):
+    """一对近重复：`keep` 留、`drop` 隔离"""
+
+    keep: DedupParagraphPreview
+    drop: DedupParagraphPreview
+    score: float
+
+
+class DedupScanResponse(BaseModel):
+    """一次近重复扫描的结果"""
+
+    chat_key: str
+    pairs: list[DedupPairResponse]
+    scanned: int
+    truncated: bool
+    min_score: float
+
+
+class DedupPairRequest(BaseModel):
+    keep_id: int
+    drop_id: int
+
+
+class DedupApplyRequest(BaseModel):
+    chat_key: str
+    pairs: list[DedupPairRequest]
+
+
+class DedupApplyResponse(BaseModel):
+    applied: int
+    skipped: int
+
+
+class InstanceRebuildSkipItem(BaseModel):
+    """按实例重建时跳过的一个频道及原因代码
+
+    原因只给代码：一种是频道没开聊天记忆，一种是它正被别的重建占用，一种是回看窗口里
+    没有消息。界面按代码翻成人话，新代码在前端认不出时原样显示。
+    """
+
+    chat_key: str
+    reason: str
+
+
+class InstanceRebuildEstimateResponse(BaseModel):
+    """按实例重建之前的估计：只数，不调模型"""
+
+    instance_key: str
+    adapter_key: str
+    channels_total: int
+    channels_to_rebuild: int
+    channels_to_skip: int
+    message_count: int
+    estimated_calls: int
+    # 记忆域分区开没开；没开不能按实例重建（与按频道重建的估计同一个字段）
+    domain_scope_enabled: bool
+
+
+class InstanceRebuildStatusResponse(BaseModel):
+    """一个实例最近一次由后台发起的重建；没有记录时 `status` 是 `idle`"""
+
+    instance_key: str
+    adapter_key: str
+    status: str
+    is_running: bool = False
+    cancel_requested: bool = False
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+    channels_total: int = 0
+    channels_done: int = 0
+    channels_skipped: int = 0
+    channels_failed: int = 0
+    current_chat_key: Optional[str] = None
+    messages_processed: int = 0
+    paragraphs_deleted: int = 0
+    paragraphs_created: int = 0
+    last_error: Optional[str] = None
+    skipped_detail: list[InstanceRebuildSkipItem] = []
+    progress_percent: float = 0.0
+    # 某个频道删旧记忆之前试调沉淀模型失败，整个任务就此停下；`channels_not_started` 是没轮到、
+    # 记忆保持原样的频道数
+    aborted_model_unavailable: bool = False
+    channels_not_started: int = 0

@@ -43,6 +43,11 @@ def _truncate(text: str, limit: int) -> str:
     return text[:limit] + "…"
 
 
+def safe_last_error(last_error: Optional[str]) -> str:
+    """周期任务最近一次错误交给模型之前：先脱敏、再截断（顺序见 `_truncate`）；空值返回空串"""
+    return _truncate(redact_text(last_error), MAX_LAST_ERROR_CHARS) if last_error else ""
+
+
 def build_reminder_result(
     *,
     description: str,
@@ -113,7 +118,7 @@ def build_auto_pause_result(
         "你可以让 AI 调用 resume_recurring_timer 恢复，或 update_recurring_timer 修正参数。"
     )
 
-    safe_error = _truncate(redact_text(last_error), MAX_LAST_ERROR_CHARS) if last_error else ""
+    safe_error = safe_last_error(last_error)
     body = f"标题：{title or EMPTY_PLACEHOLDER}\n最近错误：{safe_error or EMPTY_PLACEHOLDER}"
 
     return UntrustedToolResult(

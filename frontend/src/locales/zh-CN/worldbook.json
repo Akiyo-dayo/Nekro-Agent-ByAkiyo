@@ -242,7 +242,37 @@
     "renderedAfterPersona": "人设之后",
     "renderedBeforeHistory": "聊天记录之前",
     "renderedAtDepth": "深度 {{depth}}",
-    "renderedCaption": "令牌用占位串 SESSION_TOKEN 代替；你看不到的书正文换成占位文字（平台方给全局人设建的书对你只读可见，正文照常显示）"
+    "renderedCaption": "令牌用占位串 SESSION_TOKEN 代替；你看不到的书正文换成占位文字（平台方给全局人设建的书对你只读可见，正文照常显示）",
+    "probe": {
+      "title": "阈值校准",
+      "hint": "贴几句肯定不会命中的闲聊，再贴几句应该命中的问法，看它们的相似度各落在哪，据此定这本书的相似度下限。逐句各算一次，连低于当前下限的分数也会算出来。",
+      "book": "要校准的书",
+      "bookPlaceholder": "选择书",
+      "offTopic": "无关的闲聊（一行一句）",
+      "offTopicPlaceholder": "例如：今天天气不错\n晚饭吃点什么好",
+      "onTopic": "应该命中的问法（一行一句，可不填）",
+      "onTopicPlaceholder": "例如：塔主是谁\n苍蓝塔在什么地方",
+      "linesHelper": "一行一句，最多 {{max}} 句；空行忽略",
+      "onTopicHelper": "一行一句，最多 {{max}} 句；留空就只按闲聊的上限给建议",
+      "run": "开始校准",
+      "summary": "闲聊最高 {{offMax}}，相关问法最低 {{onMin}}，当前门槛 {{current}}，建议门槛 {{suggested}}",
+      "pending": "还有 {{count}} 条没有向量，分数可能偏低，等书详情里「向量生成中」归零再试",
+      "failed": "有 {{count}} 条向量生成失败（多半是正文超过嵌入模型的输入上限或被上游拒绝），校准查不到它们；后台会隔一段时间重试，改短或修改这些条目会立刻重试",
+      "unseparable": "有相关问法的分数不高于闲聊，这个嵌入模型分不太开，这些内容建议改用关键词触发",
+      "gapTooNarrow": "闲聊最高分和相关问法最低分挨得太近，放不下一个既挡住闲聊、又不漏掉最弱那句相关问法的门槛，所以这里不给一键应用。可以手动在两者之间取舍，或者把这些内容改用关键词触发",
+      "offTopicTitle": "无关的闲聊",
+      "onTopicTitle": "应该命中的问法",
+      "empty": "还没有结果",
+      "columns": {
+        "sentence": "句子",
+        "best": "最高分",
+        "top": "最像的条目"
+      },
+      "apply": "把门槛设成 {{threshold}}",
+      "applyTitle": "修改相似度下限",
+      "applyDescription": "把《{{book}}》的相似度下限改成 {{threshold}}？只改这一项，其它设置不动。",
+      "applied": "相似度下限已设为 {{threshold}}"
+    }
   },
   "budgetExplain": {
     "line": "预算 {{budget}} token（约 {{approx}} 字）= min( {{percent}}% × ({{contextLength}} − {{outputReserve}}), {{cap}} )；模型组 {{modelGroup}}，分词系数 {{factor}}（{{source}}）",
@@ -324,7 +354,7 @@
       "maxEntriesHelper": "本书每轮最多由语义带出几条，范围 1 ~ 20，默认 5",
       "maxEntriesInvalid": "每轮最多几条需在 1 ~ 20 之间",
       "threshold": "相似度下限",
-      "thresholdHelper": "低于这个相似度不算命中，范围 0 ~ 1，默认 0.25",
+      "thresholdHelper": "低于这个相似度不算命中，范围 0 ~ 1，默认 0.55。分数高低跟嵌入模型有关，换了模型可以到「触发测试」的「阈值校准」里贴几句闲聊和几句相关的话，按结果设",
       "thresholdInvalid": "相似度下限需在 0 ~ 1 之间"
     },
     "createSuccess": "世界书已创建",
@@ -386,6 +416,8 @@
     "entriesTitle": "条目",
     "semanticParticipating": "语义触发 {{count}} 条",
     "semanticPending": "向量生成中 {{count}} 条",
+    "semanticFailed": "向量生成失败 {{count}} 条",
+    "semanticFailedHint": "嵌入模型对这几条一直生成失败（多半是正文超过输入上限或被上游拒绝），后台会隔一段时间重试；改短或修改这些条目会立刻重试",
     "searchPlaceholder": "搜索标题、关键词或正文",
     "entriesEmpty": "这本书还没有条目",
     "searchEmpty": "没有匹配的条目",
@@ -528,6 +560,10 @@
   },
   "graph": {
     "allBooks": "全部书",
+    "neighborScore": {
+      "label": "相近门槛",
+      "byBook": "按书的门槛"
+    },
     "searchPlaceholder": "搜标题、关键词或正文",
     "clearSearch": "清空搜索",
     "bookPickerError": "书列表没取到，仍可按当前作用域看图",
@@ -542,12 +578,15 @@
     "edges": {
       "bookEntry": "包含",
       "bookBinding": "绑定",
-      "keyReference": "关键词引用（推导）"
+      "keyReference": "关键词引用（推导）",
+      "semanticNeighbor": "语义相近（推导，只画互为近邻的两条）"
     },
     "legend": {
       "booksTruncated": "书太多，只画了最近更新的 {{drawn}} 本，共 {{total}} 本。",
       "entriesTruncated": "只画了最近注入最多的 {{drawn}} 条，共 {{total}} 条。",
-      "referencesTruncated": "引用关系没算完，部分「谁提到谁」没画。"
+      "referencesTruncated": "引用关系没算完，部分「谁提到谁」没画。",
+      "neighborsTruncated": "语义相近的连线太多，只画了最相近的一部分。",
+      "neighborsUnavailable": "向量库暂时连不上或计算超时，这次没有画语义相近的连线，稍后刷新再试。"
     },
     "empty": {
       "noBooks": "还没有世界书",
@@ -588,6 +627,7 @@
       "preview": "正文预览",
       "mentions": "它提到的",
       "mentionedBy": "提到它的",
+      "semanticNeighbours": "语义相近",
       "openEntry": "在书里打开这一条",
       "bindingType": "类型",
       "boundBooks": "绑着的书（{{count}}）"

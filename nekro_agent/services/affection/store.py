@@ -46,6 +46,14 @@
 之后落库，把它盖回去。两件事共用一个判据——这个人这一行最近一次**后台写入事件**的
 `create_time`（:func:`latest_admin_write_at`），不新增列：评估取对话的下界跟它取 `max`，
 落库前再在行锁下复核一遍它变没变（:class:`AdminWriteGuard`）。
+
+## 「阶段刚变过」只记在进程里
+
+模型写分跨了阶段时，按隔离键记一笔「从哪一档到哪一档、什么时候」（:func:`recent_stage_change`），
+好感块据此在一段时间内多给模型一行提示。它只是一个提示，不是账本：**只存在进程内的字典里，
+重启即清空**，多进程部署下各进程各记各的。丢了无非少提示一次，所以不落库、不加列。
+运营动作（人工调分、合并等）不登记；重置与只清印象会把这个键的登记删掉——
+这段关系刚被运营清过，再提示「刚到了新的阶段」就是在说一件已经不作数的事。
 """
 
 from __future__ import annotations
@@ -104,7 +112,25 @@ _CACHE_MAX_ENTRIES = 4096
 REASON_BLOCKED_CLEAR = "评估请求被内容审核拦下，去掉旧印象重试后成功；旧印象有嫌疑，已清空（分数不变）"
 REASON_NARRATIVE_CLEAR = "管理员清空了印象（分数不变）"
 REASON_NARRATIVE_EDIT = "管理员编辑了印象（分数不变）"
+# 改称呼那条流水的理由**前缀**，后面跟着新旧称呼（见 :func:`call_name_change_reason`）。
+# 称呼与上面几种不同：它要留得下历史，「从什么改成了什么」正是这条流水要回答的问题。
+# 要认「这是一条改称呼的流水」按前缀判断，不要按全文相等。
 REASON_CALL_NAME = "改了称呼"
+# 新旧称呼里空的那一侧写成这个
+CALL_NAME_NONE_MARK = "（无）"
+
+# 最近一次由模型写分造成的阶段变化：键 → (变化前阶段值, 变化后阶段值, 发生时刻)。
+# 只在进程内，见模块文档。条目数超过上限时，把早就过了保留时长的旧项清掉。
+_recent_stage_changes: Dict[AffectionKey, Tuple[str, str, float]] = {}
+_STAGE_CHANGE_MAX_ENTRIES = 4096
+_STAGE_CHANGE_KEEP_SECONDS = 48 * 3600
+# 这两种动作之后「刚到了新的阶段」不再作数，登记要删掉
+_STAGE_CHANGE_FORGET_SOURCES: frozenset[AffectionEventSource] = frozenset(
+    {
+        AffectionEventSource.RESET,
+        AffectionEventSource.NARRATIVE_CLEAR,
+    },
+)
 
 
 class AffectionWriteSuperseded(Exception):
@@ -239,6 +265,81 @@ def normalize_milestone_refs(raw: object) -> Tuple[Dict[str, Any], ...]:
 
 
 _cache: Dict[AffectionKey, Tuple[float, AffectionSnapshot]] = {}
+
+
+def stage_change_now() -> float:
+    """阶段变化登记用的时钟（秒级时间戳）
+
+    单独一个函数只为了用例能打桩；读侧算「过了几个小时」也要用这同一个时钟，
+    所以要经模块属性调用它（`store.stage_change_now()`），不要 `from ... import` 成自己的名字。
+    """
+    return time.time()
+
+
+def recent_stage_change(key: AffectionKey, *, within_seconds: float) -> Optional[Tuple[str, str, float]]:
+    """这个键最近一次由模型写分造成的阶段变化；没有或已经超过时限时返回 None
+
+    Args:
+        key: 隔离键
+        within_seconds: 时限。发生至今不足这么久才算「最近」
+
+    Returns:
+        `(变化前阶段值, 变化后阶段值, 发生时刻)`，或 None。登记只在进程内，重启后一律是 None。
+        返回的「变化后」不保证还是当前阶段（之后可能被人工改过分），由调用方自己对照。
+    """
+    entry = _recent_stage_changes.get(key)
+    if entry is None:
+        return None
+    if stage_change_now() - entry[2] >= within_seconds:
+        return None
+    return entry
+
+
+def reset_recent_stage_changes() -> None:
+    """清空阶段变化登记（测试用）"""
+    _recent_stage_changes.clear()
+
+
+def _note_stage_change(
+    key: AffectionKey,
+    source: AffectionEventSource,
+    stage_before: AffectionStage,
+    stage_after: AffectionStage,
+) -> None:
+    """一次写入落库之后更新阶段变化登记：模型写分跨了阶段就记，重置与只清印象就删
+
+    其余来源（人工调分、合并与撤销、入域并入、编辑印象、评估被拦后的清理）既不记也不删：
+    它们不是关系里发生的事，也没有把这段关系清掉。人工调分把阶段改走之后，旧登记留着也不会
+    被读出来用——读侧会对照「变化后」是不是还等于当前阶段。
+    """
+    if source in _STAGE_CHANGE_FORGET_SOURCES:
+        _recent_stage_changes.pop(key, None)
+        return
+    if source not in MODEL_SOURCES or stage_before == stage_after:
+        return
+    now = stage_change_now()
+    _recent_stage_changes[key] = (stage_before.value, stage_after.value, now)
+    if len(_recent_stage_changes) > _STAGE_CHANGE_MAX_ENTRIES:
+        stale = [k for k, (_, _, at) in _recent_stage_changes.items() if now - at > _STAGE_CHANGE_KEEP_SECONDS]
+        for stale_key in stale:
+            del _recent_stage_changes[stale_key]
+
+
+def call_name_change_reason(old: str, new: str) -> str:
+    """改称呼那条流水的理由：前缀加新旧称呼，空的一侧写「（无）」
+
+    新旧值各自按称呼的口径清洗截断后再拼。拼出来的整句仍是不可信内容（称呼是模型写的字），
+    落库前还要过 `_write` 里理由那一道清洗与长度上限。
+    """
+    clean_old = sanitize_inline_text(strip_nul(old), MAX_CALL_NAME_LENGTH)
+    clean_new = sanitize_inline_text(strip_nul(new), MAX_CALL_NAME_LENGTH)
+    if clean_old and clean_new:
+        return f"{REASON_CALL_NAME}：{clean_old} → {clean_new}"
+    if clean_new:
+        return f"{REASON_CALL_NAME}：{CALL_NAME_NONE_MARK}→ {clean_new}"
+    if clean_old:
+        return f"{REASON_CALL_NAME}：{clean_old} →{CALL_NAME_NONE_MARK}"
+    return f"{REASON_CALL_NAME}：{CALL_NAME_NONE_MARK}→{CALL_NAME_NONE_MARK}"
 
 
 def key_of_record(record: DBAffection) -> AffectionKey:
@@ -500,6 +601,8 @@ async def clear_narrative(
         guard=guard,
         call_name="" if clear_call_name else None,
     )
+    if clear_call_name:
+        await _redact_call_name_history(key, operator=operator)
     return snapshot
 
 
@@ -520,6 +623,10 @@ async def edit_narrative(
     `call_name` 传 None 表示不改称呼（前端还没传这一栏时就是 None）；传字符串时同样先
     去 NUL 再截到 `MAX_CALL_NAME_LENGTH`，空串表示清掉称呼。这里截断不用
     `sanitize_inline_text`：`_write` 里还会再清洗一遍，两处都加省略号会出现「…….」。
+
+    称呼被清空（传了这一栏、清洗后是空的）时，与「只清印象 / 重置」一样连流水里的旧称呼一起清
+    （:func:`_redact_call_name_history`）：管理员在编辑框里把一个冒犯性的称呼删掉，详情时间线里
+    「改了称呼：A → B」还原样显示，等于没删。改成另一个称呼不清：那是正常的改名历史。
     """
     snapshot, _outcome = await _write(
         key,
@@ -533,6 +640,8 @@ async def edit_narrative(
         bump_interaction=False,
         call_name=None if call_name is None else strip_nul(call_name)[:MAX_CALL_NAME_LENGTH],
     )
+    if call_name is not None and not snapshot.call_name:
+        await _redact_call_name_history(key, operator=operator)
     return snapshot
 
 
@@ -565,7 +674,27 @@ async def set_score(
         bump_interaction=False,
         call_name="" if clear_state_text else None,
     )
+    if clear_state_text:
+        await _redact_call_name_history(key, operator=operator)
     return snapshot
+
+
+async def _redact_call_name_history(key: AffectionKey, *, operator: str) -> None:
+    """管理员清掉称呼时，连流水里留着的旧称呼一起清
+
+    改称呼的流水带着新旧称呼正文（见 :func:`call_name_change_reason`）。「重置」「只清印象」与
+    「编辑印象」里把称呼清空，意思都是把模型写在这段关系上的字清掉；列上清了、流水里还原样留着，等于换个地方保存了
+    要清掉的内容。做法与单条「删除流水理由」相同：理由置空、记下时间与操作者，行不动。
+    失败只告警：称呼已经清掉这件事不该因为这一步出问题而报错。
+    """
+    try:
+        await (
+            (await _person_events(key))
+            .filter(reason__startswith=REASON_CALL_NAME, deleted_at__isnull=True)
+            .update(reason="", deleted_at=db_now(), deleted_by=operator[:128])
+        )
+    except Exception as e:  # noqa: BLE001 - 附带清理，不能让主动作失败
+        logger.warning(f"清掉流水里的旧称呼失败（已忽略）: error={e!r}")
 
 
 async def set_call_name(
@@ -578,11 +707,12 @@ async def set_call_name(
 ) -> AffectionSnapshot:
     """只改称呼：分数、阶段、两段描述与互动次数都不动
 
-    记一条 `delta=0`、`source=tool` 的流水，理由是宿主固定文案——称呼正文不进流水，
-    它已经原样存在 `call_name` 列上，抄进流水只是换个地方多留一份。
+    记一条 `delta=0`、`source=tool` 的流水，理由带新旧称呼（:func:`call_name_change_reason`）：
+    `call_name` 列上只有当前值，「从什么改成了什么」只有流水留得下。旧值在行锁里读
+    （`call_name_history=True`），锁外先读一遍再拼，并发下会把别人刚改掉的值记成「旧」。
 
-    `update_event_text=False` 是关键：否则「改了称呼」会写进 `last_event_text`，
-    下一轮好感块的 `recently:` 就变成了这句宿主文案，把真正最近发生的事挤掉。
+    `update_event_text=False` 是关键：否则「改了称呼…」会写进 `last_event_text`，
+    下一轮好感块的 `recently:` 就变成了这句流水文案，把真正最近发生的事挤掉。
 
     **`last_interact_at` 不更新**：改称呼不算一次互动，久别提示按「最近一次有好感记录的
     互动」算，记个称呼不该让「好久不见」消失。因此这里也不累加 `interaction_count`。
@@ -601,6 +731,7 @@ async def set_call_name(
         source_platform_userid=source_platform_userid,
         update_event_text=False,
         call_name=call_name,
+        call_name_history=True,
     )
     return snapshot
 
@@ -622,6 +753,7 @@ async def _write(
     update_event_text: bool = True,
     call_name: Optional[str] = None,
     guard: Optional[AdminWriteGuard] = None,
+    call_name_history: bool = False,
 ) -> Tuple[AffectionSnapshot, AffectionWriteOutcome]:
     """好感度的唯一写入口
 
@@ -642,6 +774,10 @@ async def _write(
 
     `call_name` 传 None 表示不动这一列；传字符串则先剥 NUL 再按 `MAX_CALL_NAME_LENGTH` 清洗，
     空串表示清除——「不特别称呼」与「没改过」必须是两个状态，所以不能用 None 兼职。
+    `call_name_history=True`（只有模型改称呼那条路传）时，流水的理由换成带新旧称呼的那一句：
+    旧值要在行锁里、覆盖之前读，所以只能在这里拼，传进来的 `reason` 不用。
+
+    落库之后（事务已提交）更新进程内的阶段变化登记，见 :func:`_note_stage_change`。
 
     Returns:
         `(更新后的快照, 这次写入发生了什么)`。只有模型写分那条路径需要后半段
@@ -676,6 +812,11 @@ async def _write(
         if update_event_text:
             record.last_event_text = clean_event
         if clean_call_name is not None:
+            if call_name_history:
+                clean_reason = sanitize_inline_text(
+                    call_name_change_reason(record.call_name, clean_call_name),
+                    MAX_EVENT_TEXT_LENGTH,
+                )
             record.call_name = clean_call_name
         if chat_key:
             record.last_chat_key = chat_key[:256]
@@ -704,6 +845,8 @@ async def _write(
         stage_after=stage_of(record.score),
         score_after=record.score,
     )
+    # 事务已经提交：到这里这一笔确实落了库，才去动进程内的登记
+    _note_stage_change(key, source, outcome.stage_before, outcome.stage_after)
     invalidate_cache(key)
     return snapshot, outcome
 

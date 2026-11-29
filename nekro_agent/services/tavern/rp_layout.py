@@ -8,12 +8,27 @@
 
 预设里启用的 `worldInfoAfter` 优先，否则 `worldInfoBefore`；两个都没启用时接在最后
 一个人设类占位段之后，连人设类占位段都没有就接在系统块末尾。另一个世界书占位段给空。
+这里只看聊天记录之前的段：排在聊天记录之后的世界书占位段给空，世界书仍落在系统块里。
 
 ## 聊天记录之后的段
 
-最后一段启用的后置段若是 assistant，它的正文只作为预填带出预览，这一版不发送；其余
-后置段按顺序用空行连接。`jailbreak` 段由后置指令槽位覆盖，槽位或段里的 `{{original}}`
-换成预设原文；预设里没有启用的 `jailbreak` 时，槽位文本追加在最后。
+人设类与示例对话占位段（`charDescription` / `charPersonality` / `scenario` /
+`dialogueExamples`）排在聊天记录之后时，和酒馆一样在那个位置填卡片的对应字段，与其它
+后置段一样成消息；不会因为挪到了后面就不发。
+
+后置段按角色成消息：system 与 user 都按 user 发（有的接口只认 user / assistant 两种
+角色，有的会把后出现的 system 挪到最前面），assistant 按 assistant 发。相邻同角色的段
+用空行并成一条，顺序不变——连续同角色的消息有的接口直接拒收。
+
+聊天记录本身是一条 user 消息，所以开头那一串 user 段并进它的末尾（`tail_text`），其后
+的才是独立消息（`tail_messages`）。排在最后的 assistant 段就是酒馆里的「预填」：这里
+不让模型续写它（NA 要求模型按固定格式输出，续写一段散文会解析不出来），而是把它当成
+一条已经说过的 assistant 消息，由调用方在后面补一句 :data:`CONTINUE_NUDGE` 让模型另起
+一条回复。
+
+`jailbreak` 段由后置指令槽位覆盖，槽位或段里的 `{{original}}` 换成预设原文；预设里没有
+启用的 `jailbreak` 时，槽位文本追加在后置段末尾——但排在结尾那串 assistant 段之前，
+预填始终是最后一条。
 """
 
 from __future__ import annotations
@@ -31,6 +46,9 @@ _WORLD_INFO_IDS = frozenset({"worldInfoBefore", "worldInfoAfter"})
 # 世界书没有占位段可落时，接在这些占位段之后。
 _PERSONA_IDS = frozenset({"charDescription", "charPersonality", "scenario"})
 
+# 排布以 assistant 消息结尾时，调用方在后面补的那条 user 消息的正文。宿主写的固定文字。
+CONTINUE_NUDGE = "Continue from here and write your reply in the required response format."
+
 _FIELD_BY_PLACEHOLDER = {
     "charDescription": "description",
     "charPersonality": "personality",
@@ -43,10 +61,15 @@ _FIELD_BY_PLACEHOLDER = {
 class RpLayout:
     """一轮排布的结果
 
-    `system_block` 原样替换人设节（世界书块已经在里面）；`tail_text` 拼在聊天记录之后；
-    `depth_blocks` 按 `injection_order` 升序给深度注入；`prefill_text` 这一版只带出去
-    给预览看，不发送。`used` 是真正产出文字的段，`where` 取 `system` / `tail` /
-    `depth:<n>`。
+    `system_block` 原样替换人设节（世界书块已经在里面）；`tail_text` 拼在聊天记录那条
+    user 消息的末尾；`tail_messages` 是其后的独立消息 `(角色, 正文)`，角色只有 `user` /
+    `assistant`，相邻两条角色必不相同，第一条（若有）必是 assistant；`depth_blocks` 按
+    `injection_order` 升序给深度注入；`prefill_text` 是结尾那条 assistant 消息的正文
+    （没有则为空），只给预览说明用，发送看 `tail_messages`。`used` 是真正产出文字的段，
+    `where` 取 `system` / `tail` / `message:user` / `message:assistant` / `depth:<n>`。
+    `post_history_sent` 说的是后置指令槽位的文字有没有进排布：不管它落在 `tail_text`
+    还是 `tail_messages` 里、是原地替换 `jailbreak` 还是追加。调用方据此回写提示词明细，
+    不从「`tail_text` 非空」去猜——那一段也可能只是预设自己的 user 段。
     """
 
     system_block: str
@@ -54,6 +77,17 @@ class RpLayout:
     depth_blocks: tuple[tuple[int, str], ...]
     prefill_text: str
     used: tuple[dict[str, Any], ...]
+    tail_messages: tuple[tuple[str, str], ...] = ()
+    post_history_sent: bool = False
+
+
+def wrap_post_history(code: str, text: str) -> str:
+    """把一段宿主写的后置指令包进带当轮令牌的标签
+
+    聊天记录那条消息末尾的后置指令与其后独立成条的 user 段用同一种包法：模型据此分辨
+    「这是提示词自带的指令」而不是聊天里的人说的话。
+    """
+    return f"<{code} | PostHistoryInstructions source:host>\n{text}\n<{code} | /PostHistoryInstructions>"
 
 
 def _expand_text(expand: Callable[[str], str], text: str) -> str:
@@ -211,16 +245,15 @@ def build_layout(
             },
         )
 
-    prefill_text = ""
-    tail_pieces: list[tuple[str, str, str]] = []
+    # (标识, 名字, 角色, 正文)；角色已经折成 user / assistant 两种。
+    tail_pieces: list[tuple[str, str, str, str]] = []
     slot_used_in_place = False
     slot_append = False
+    # 槽位文字真的进了排布（原地替换 jailbreak 且结果非空，或追加了一块）：明细据此记「已发出」。
+    slot_emitted = False
     has_jailbreak = any(segment.identifier == "jailbreak" for segment in post_segments)
-    last_index = len(post_segments) - 1
-    for index, segment in enumerate(post_segments):
-        if index == last_index and segment.role == "assistant":
-            prefill_text = _expand_text(expand, segment.content)
-            continue
+    for segment in post_segments:
+        role = "assistant" if segment.role == "assistant" else "user"
         if segment.identifier == "jailbreak":
             if post_history_slot:
                 if segment.forbid_overrides:
@@ -229,43 +262,62 @@ def build_layout(
                 else:
                     text = _expand_text(expand, _substitute_original(post_history_slot, segment.content))
                     slot_used_in_place = True
+                    slot_emitted = slot_emitted or bool(text)
             else:
                 text = _expand_text(expand, segment.content)
+        elif segment.marker:
+            # 人设类与示例对话占位段排在聊天记录之后：和酒馆一样，在这个位置发卡片的对应字段，
+            # 与其它后置段一样按角色成消息。世界书只放系统块一处，这里的世界书占位段给空。
+            text = _expand_text(expand, _fill_placeholder(segment, fields))
         else:
             text = _expand_text(expand, segment.content)
-        _with_piece(tail_pieces, segment, text)
-        if not text:
-            continue
-        used.append(
-            {
-                "identifier": segment.identifier,
-                "name": segment.name,
-                "where": "tail",
-                "chars": len(text),
-            },
-        )
+        if text:
+            tail_pieces.append((segment.identifier, segment.name, role, text))
 
     if post_history_slot and (not has_jailbreak or slot_append or not slot_used_in_place):
         text = post_history_slot.strip("\n")
         if text:
-            tail_pieces.append(("post_history", "后置指令", text))
-            used.append(
-                {
-                    "identifier": "post_history",
-                    "name": "后置指令",
-                    "where": "tail",
-                    "chars": len(text),
-                },
-            )
+            # 槽位文本接在后置段末尾，但排在结尾那串 assistant 段之前：预填始终是最后一条。
+            insert_at = len(tail_pieces)
+            while insert_at > 0 and tail_pieces[insert_at - 1][2] == "assistant":
+                insert_at -= 1
+            tail_pieces.insert(insert_at, ("post_history", "后置指令", "user", text))
+            slot_emitted = True
 
-    tail_text = "\n\n".join(text for _identifier, _name, text in tail_pieces if text)
+    # 相邻同角色的段并成一条；开头那一串 user 段并进聊天记录那条消息的末尾。
+    runs: list[tuple[str, list[str]]] = []
+    in_history = True
+    for identifier, name, role, text in tail_pieces:
+        if in_history and role != "user":
+            in_history = False
+        if runs and runs[-1][0] == role:
+            runs[-1][1].append(text)
+        else:
+            runs.append((role, [text]))
+        used.append(
+            {
+                "identifier": identifier,
+                "name": name,
+                "where": "tail" if in_history else f"message:{role}",
+                "chars": len(text),
+            },
+        )
+
+    merged = [(role, "\n\n".join(texts)) for role, texts in runs]
+    tail_text = ""
+    if merged and merged[0][0] == "user":
+        tail_text = merged[0][1]
+        merged = merged[1:]
+    prefill_text = merged[-1][1] if merged and merged[-1][0] == "assistant" else ""
     return RpLayout(
         system_block=system_block,
         tail_text=tail_text,
         depth_blocks=tuple(depth_pieces),
         prefill_text=prefill_text,
         used=tuple(used),
+        tail_messages=tuple(merged),
+        post_history_sent=slot_emitted,
     )
 
 
-__all__ = ["RpLayout", "build_layout"]
+__all__ = ["CONTINUE_NUDGE", "RpLayout", "build_layout", "wrap_post_history"]

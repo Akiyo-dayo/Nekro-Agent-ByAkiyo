@@ -3,9 +3,11 @@ import json
 import random
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterator, List, Optional, Union
 
 import magic
 
@@ -24,6 +26,10 @@ from nekro_agent.schemas.agent_message import (
     convert_agent_message_to_prompt,
 )
 from nekro_agent.schemas.chat_message import (
+    HOST_ORIGIN_BOT_NOTICE,
+    HOST_ORIGIN_BOT_REPLY,
+    HOST_ORIGIN_EXT_KEY,
+    HOST_ORIGIN_SANDBOX_RESULT,
     TOOL_RESULT_SENDER_ID,
     TOOL_RESULT_SENDER_NAME,
     ChatMessage,
@@ -35,10 +41,11 @@ from nekro_agent.schemas.chat_message import (
 )
 from nekro_agent.schemas.errors import AdapterUnavailableError
 from nekro_agent.schemas.signal import MsgSignal
-from nekro_agent.services import channel_quota
+from nekro_agent.services import channel_quota, persona_stage
 from nekro_agent.services.agent.round_trigger_accounts import note_pending_trigger
 from nekro_agent.services.channel_broadcaster import channel_broadcaster
 from nekro_agent.services.channel_delivery import ChannelUndeliverableError, channel_delivery_blocks
+from nekro_agent.services.memory import recall_prefetch
 from nekro_agent.services.memory.feature_flags import (
     is_domain_scope_enabled,
     is_memory_enabled_for_channel,
@@ -72,6 +79,19 @@ from nekro_agent.tools.text_sanitize import strip_nul
 from nekro_agent.tools.untrusted_content import MAX_TOOL_RESULT_BODY_CHARS, TRUNCATION_MARK, UntrustedToolResult
 
 logger = get_sub_logger("message_pipeline")
+
+# push_bot_message 是否写聊天记录；默认写，`bot_message_not_persisted()` 期间不写
+_BOT_MESSAGE_PERSIST: ContextVar[bool] = ContextVar("bot_message_persist", default=True)
+
+
+@contextmanager
+def bot_message_not_persisted() -> Iterator[None]:
+    """期间调用的 `push_bot_message` 只推给前端、不落聊天记录（见其说明）"""
+    token = _BOT_MESSAGE_PERSIST.set(False)
+    try:
+        yield
+    finally:
+        _BOT_MESSAGE_PERSIST.reset(token)
 
 
 def _without_nul(message: ChatMessage) -> ChatMessage:
@@ -298,6 +318,10 @@ class MessageService:
         if chat_key in self.running_tasks and not self.running_tasks[chat_key].done():
             return
 
+        # 新消息让已经开跑的防抖预取作废（消息指纹必然对不上）：立刻取消，省下它后面的模型调用。
+        # 新的那个由防抖任务在宽限过后再开，见 `_debounce_task`。
+        recall_prefetch.cancel(chat_key)
+
         # 创建防抖任务
         asyncio.create_task(self._debounce_task(chat_key, current_time, ctx))
 
@@ -310,16 +334,38 @@ class MessageService:
         """
         db_chat_channel = await DBChatChannel.get(chat_key=chat_key)
         config = await db_chat_channel.get_effective_config()
-        # 等待防抖时间
-        await asyncio.sleep(config.AI_DEBOUNCE_WAIT_SECONDS)
+        wait_seconds = max(0.0, float(config.AI_DEBOUNCE_WAIT_SECONDS))
+        grace_seconds = wait_seconds * recall_prefetch.DEBOUNCE_GRACE_RATIO
+        # 记忆召回预取的投机开跑点：防抖开始后先等一小段宽限。宽限内来了新消息，这个任务就此作罢、
+        # 一个请求都不发（新消息自己的防抖任务接着计时）；宽限过完仍是最新的一条才开跑。
+        # 正式一轮按消息指纹核对，对不上就不用。
+        await asyncio.sleep(grace_seconds)
+        if start_time != self.debounce_timers.get(chat_key):
+            return
+        running = self.running_tasks.get(chat_key)
+        if running is None or running.done():
+            # 已有回合在跑时不开：那一轮会写新消息，现在开跑注定对不上
+            recall_prefetch.start(chat_key, origin=recall_prefetch.ORIGIN_DEBOUNCE)
 
-        # 检查是否在防抖期间有新消息
-        if start_time != self.debounce_timers[chat_key]:
+        # 等完剩下的防抖时间
+        await asyncio.sleep(max(0.0, wait_seconds - grace_seconds))
+
+        # 检查是否在防抖期间有新消息（计时器可能已被上一轮的收尾取走，所以用 get）
+        if start_time != self.debounce_timers.get(chat_key):
+            return
+
+        # 已有回合在跑就只排队：消息留在 `pending_messages` 里，由那一轮收尾时接手。
+        # 同一频道的回合必须串行——发言人、插话起点、记忆预取、客串舞台都按 chat_key 存，
+        # 两轮同时跑会互相覆盖、互相清掉。交接本身已经是一步完成的，这里是兜底。
+        running = self.running_tasks.get(chat_key)
+        if running is not None and not running.done():
             return
 
         # 获取最终要处理的消息
         final_message = self.pending_messages.pop(chat_key, None)
         if not final_message:
+            # 这次防抖不开回合：为它开跑的记忆预取没人会用
+            recall_prefetch.cancel(chat_key)
             return
 
         # 创建新的agent任务
@@ -335,6 +381,7 @@ class MessageService:
     async def _run_chat_agent_task(self, chat_key: str, message: Optional[ChatMessage] = None, ctx: Optional[AgentCtx] = None):
         """执行agent任务"""
         from nekro_agent.services import instance_concurrency
+        from nekro_agent.services.agent import run_journal
         from nekro_agent.services.agent.failure_feedback import (
             NOTICE_ROUND_ERROR,
             NOTICE_ROUND_NO_CODE,
@@ -355,6 +402,7 @@ class MessageService:
         )
         from nekro_agent.services.chat.universal_chat_service import universal_chat_service
         from nekro_agent.services.instance_concurrency import InstanceConcurrencyRejected
+        from nekro_agent.services.sandbox.credential_guard import redact_sandbox_text
         from nekro_agent.services.system_broadcast import (
             AgentActiveEvent,
             AgentRuntimeStatusEvent,
@@ -367,6 +415,8 @@ class MessageService:
         preset_id: Optional[int] = preset.id if hasattr(preset, "id") else None  # type: ignore[union-attr]
         preset_name: Optional[str] = preset.name if hasattr(preset, "name") else None  # type: ignore[union-attr]
         adapter = None
+        # 广播「开始处理」时才赋值；finally 据此判断要不要广播结束
+        started_at: Optional[int] = None
 
         try:
             try:
@@ -409,14 +459,18 @@ class MessageService:
                 except Exception as _e:
                     logger.warning(f"[message_service] 设置 emoji 失败: {_e}")
 
-            async def _notify_round_failure(notice: str) -> None:
+            async def _notify_round_failure(notice: str) -> bool:
                 """给用户一条可见回执
 
                 四个前提缺一不可：开关开着、这个频道不是确定发不出去、冷却窗口过了、
                 发送本身不能把 Agent 的失败变成第二个异常（适配器此刻很可能也不可用）。
+
+                Returns:
+                    这一条真的发出去了才返回 True。被任何一道闸门挡住、或发送本身抛错都是
+                    False —— 下一轮的自省块要说清「有没有告诉过用户」，猜出来的会说谎。
                 """
                 if not config.SESSION_ENABLE_FAILED_LLM_FEEDBACK:
-                    return
+                    return False
                 blocked = channel_delivery_blocks.get(chat_key)
                 if blocked is not None:
                     # 放在冷却闸门之前：注定发不出去的这条不该白占掉冷却窗口，
@@ -424,14 +478,42 @@ class MessageService:
                     logger.info(
                         f"[message_service] 频道 {chat_key} 当前确定发不出去（{blocked.value}），不发失败回执",
                     )
-                    return
+                    return False
                 if not failure_notice_throttle.should_send(chat_key, config.SESSION_FAILED_FEEDBACK_COOLDOWN_SECONDS):
                     logger.info(f"[message_service] 频道 {chat_key} 的失败回执处于冷却窗口内，本次只记日志不发送")
-                    return
+                    return False
                 try:
                     await universal_chat_service.send_operation_message(chat_key, notice)
                 except Exception as _e:
                     logger.warning(f"[message_service] 频道 {chat_key} 的失败回执发送失败: {_e}")
+                    return False
+                return True
+
+            def _record_round_failure(
+                stage: str,
+                *,
+                notice_sent: Optional[bool] = None,
+                attempts: Optional[List[Any]] = None,
+                extra: str = "",
+            ) -> None:
+                """把这一轮失败记进自省簿
+
+                记的是给**下一轮**用的事实，所以只写宿主自己的结论（阶段、次数、状态码）。
+                `extra` 里可能出现沙盒输出或异常原文，先过沙盒出口的脱敏再落账；
+                任何一步出错都只丢这一条记录——回执已经发完，别在收尾路径上再生一个异常。
+                """
+                try:
+                    safe_extra = redact_sandbox_text(extra) if extra else ""
+                except Exception as _e:  # noqa: BLE001
+                    logger.warning(f"[message_service] 频道 {chat_key} 的失败记录脱敏失败，这一条不带补充信息: {_e}")
+                    safe_extra = ""
+                run_journal.record(
+                    chat_key,
+                    stage,
+                    attempts=list(attempts or []),
+                    notice_sent=notice_sent,
+                    extra=safe_extra,
+                )
 
             try:
                 async with asyncio.timeout(_max_total_timeout):
@@ -442,17 +524,23 @@ class MessageService:
                         # "机器人偶尔就是不理人"，排查时既没有日志线索也没有用户反馈。
                         # 提示本身按实例做冷却，避免过载时把提示刷成新的洪水。
                         logger.warning(f"[message_service] 频道 {chat_key} 的执行被实例并发配额拒绝: {e.detail}")
+                        # 这条分支不走 `_notify_round_failure`（提示是独立的、按实例冷却），
+                        # 所以「有没有发出去」只能在这里单独判一次
+                        rejection_notified = False
                         if instance_concurrency.scheduler.should_notify_rejection(e.instance_key):
                             await universal_chat_service.send_operation_message(
                                 chat_key,
                                 "当前实例同时处理的请求太多啦，这条先跳过了，稍后再说一次吧~ QwQ",
                             )
+                            rejection_notified = True
+                        _record_round_failure("concurrency_rejected", notice_sent=rejection_notified)
                     except Exception as e:
                         logger.exception(f"执行失败: {e}")
                         logger.error("Failed to Run Chat Agent.")
                         # 实例离线时 Agent 在取自身信息那一步就抛，根本没走到适配器的发送，
                         # 所以要在这里补记一次，紧接着的失败回执才会被挡住
-                        if isinstance(e, ChannelUndeliverableError):
+                        undeliverable = isinstance(e, ChannelUndeliverableError)
+                        if undeliverable:
                             channel_delivery_blocks.mark(chat_key, e.undeliverable_reason, str(e))
                         # 改造前只有 `AllLLMRequestsFailedError` 会有回执，其余异常（沙盒侧、
                         # 多模态结果解析 ValueError 等）一律只留一行 ERROR —— 对用户就是装死。
@@ -461,34 +549,98 @@ class MessageService:
                         # 对用户意味着不同的下一步，都退回 `NOTICE_ROUND_UNFINISHED`（潜台词是
                         # 「再说一次也许就好」）会把用户往错的方向引。三条异常互不继承，
                         # 所以这条 isinstance 链的顺序不影响判定结果。
-                        if isinstance(e, AllLLMRequestsFailedError):
-                            await _notify_round_failure(describe_llm_failure(e.kinds))
+                        if undeliverable:
+                            # 这一类的回执文案沿用通用那条：频道本身发不出去，说什么都一样
+                            notice_sent = await _notify_round_failure(NOTICE_ROUND_ERROR)
+                            _record_round_failure("undeliverable", notice_sent=notice_sent)
+                        elif isinstance(e, AllLLMRequestsFailedError):
+                            notice_sent = await _notify_round_failure(describe_llm_failure(e.kinds))
+                            _record_round_failure(
+                                "llm_failed",
+                                notice_sent=notice_sent,
+                                attempts=getattr(e, "attempts", []),
+                            )
                         elif isinstance(e, AgentNoExecutableCodeError):
-                            await _notify_round_failure(NOTICE_ROUND_NO_CODE)
+                            notice_sent = await _notify_round_failure(NOTICE_ROUND_NO_CODE)
+                            _record_round_failure(
+                                "no_code",
+                                notice_sent=notice_sent,
+                                extra=f"{e.attempts} attempts",
+                            )
                         elif isinstance(e, AgentProviderRefusalError):
                             # 渠道把「拒绝受理」当正文返回。不能退回 `NOTICE_ROUND_NO_CODE`：
                             # 那条的潜台词是「模型没写代码」，而这一类请求压根没到模型那儿，
                             # 用户需要知道的是「换个说法」而不是「再说一次」。
-                            await _notify_round_failure(NOTICE_ROUND_PROVIDER_REFUSAL)
+                            notice_sent = await _notify_round_failure(NOTICE_ROUND_PROVIDER_REFUSAL)
+                            _record_round_failure("provider_refusal", notice_sent=notice_sent)
                         elif isinstance(e, AgentRoundStalledError):
-                            await _notify_round_failure(NOTICE_ROUND_STALLED)
+                            notice_sent = await _notify_round_failure(NOTICE_ROUND_STALLED)
+                            _record_round_failure(
+                                "stalled",
+                                notice_sent=notice_sent,
+                                extra=e.signature,
+                            )
                         elif isinstance(e, AgentRoundUnfinishedError):
-                            await _notify_round_failure(NOTICE_ROUND_UNFINISHED)
+                            notice_sent = await _notify_round_failure(NOTICE_ROUND_UNFINISHED)
+                            _record_round_failure("unfinished", notice_sent=notice_sent)
                         else:
-                            await _notify_round_failure(NOTICE_ROUND_ERROR)
+                            # 兜底分支只记异常类型名：这一类的文案里全是本地路径与
+                            # 上游/沙盒原文，进模型上下文没有边际收益，风险却是实打实的
+                            notice_sent = await _notify_round_failure(NOTICE_ROUND_ERROR)
+                            _record_round_failure(
+                                "error",
+                                notice_sent=notice_sent,
+                                extra=type(e).__name__,
+                            )
             except TimeoutError:
                 logger.error(
                     f"[message_service] 频道 {chat_key} Agent 任务超过兜底超时 {_max_total_timeout}s，强制终止以释放频道锁"
                 )
                 # 兜底超时同样不能静默：这条分支改造前只有一行 ERROR
-                await _notify_round_failure(NOTICE_ROUND_TIMEOUT)
+                notice_sent = await _notify_round_failure(NOTICE_ROUND_TIMEOUT)
+                _record_round_failure("round_timeout", notice_sent=notice_sent)
         finally:
-            # 清理任务状态
-            if chat_key in self.running_tasks:
-                del self.running_tasks[chat_key]
-
-            final_message = self.pending_messages.pop(chat_key, None)
-            self.debounce_timers.pop(chat_key, None)
+            # 顺序是「广播结束 → 交接 → 取消表情」：
+            # - 结束广播必须排在交接之前。快照与前端都按 chat_key 收到 active=False 就删条目、不比对 started_at，
+            #   交接后下一轮可能先开跑、先广播 active=True，上一轮的结束广播晚到就会把它删掉。
+            #   广播不经网络、不让出事件循环；这时槽位仍是本轮的登记，期间到的消息照样只排队。
+            # - 交接本身是同步的一步，中间没有 await，新消息看不到「没有在跑的回合」的空档。
+            #   放在 finally 里：广播被取消或出错也照样交接，排队的消息不会丢。
+            # - 取消表情要和协议端往返一次，留在交接之后，不拖慢下一轮开跑。
+            try:
+                # 没走到「开始处理」广播的（适配器不可用提前返回）也就没有要结束的条目
+                if started_at is not None:
+                    try:
+                        await publish_system_event(
+                            AgentActiveEvent(
+                                chat_key=chat_key,
+                                active=False,
+                                channel_name=db_channel.channel_name,
+                                chat_type=db_channel.channel_type,
+                                preset_id=preset_id,
+                                preset_name=preset_name,
+                                started_at=started_at,
+                            )
+                        )
+                    except Exception as _e:
+                        logger.warning(f"[message_service] 广播 AgentActive 结束事件失败: {_e}")
+                    try:
+                        await publish_system_event(
+                            AgentRuntimeStatusEvent(
+                                chat_key=chat_key,
+                                active=False,
+                                channel_name=db_channel.channel_name,
+                                chat_type=db_channel.channel_type,
+                                preset_id=preset_id,
+                                preset_name=preset_name,
+                                started_at=started_at,
+                                updated_at=int(time.time() * 1000),
+                            )
+                        )
+                    except Exception as _e:
+                        logger.warning(f"[message_service] 广播 AgentRuntime 结束事件失败: {_e}")
+            finally:
+                self._hand_over_round(chat_key, ctx)
 
             # 取消处理emoji（如果设置过）；这里处于 finally 清理路径，任何失败都不能影响后续清理。
             # 同上：旧的 "No OneBot V11 bot instance found" 文案匹配分支已随多实例改造失效，删除。
@@ -498,41 +650,32 @@ class MessageService:
                 except Exception as _e:
                     logger.warning(f"[message_service] 取消 emoji 失败: {_e}")
 
-            # 广播 Agent 处理结束
-            try:
-                await publish_system_event(
-                    AgentActiveEvent(
-                        chat_key=chat_key,
-                        active=False,
-                        channel_name=db_channel.channel_name,
-                        chat_type=db_channel.channel_type,
-                        preset_id=preset_id,
-                        preset_name=preset_name,
-                        started_at=started_at,
-                    )
-                )
-            except Exception as _e:
-                logger.warning(f"[message_service] 广播 AgentActive 结束事件失败: {_e}")
-            try:
-                await publish_system_event(
-                    AgentRuntimeStatusEvent(
-                        chat_key=chat_key,
-                        active=False,
-                        channel_name=db_channel.channel_name,
-                        chat_type=db_channel.channel_type,
-                        preset_id=preset_id,
-                        preset_name=preset_name,
-                        started_at=started_at,
-                        updated_at=int(time.time() * 1000),
-                    )
-                )
-            except Exception as _e:
-                logger.warning(f"[message_service] 广播 AgentRuntime 结束事件失败: {_e}")
+    def _hand_over_round(self, chat_key: str, ctx: Optional[AgentCtx]) -> None:
+        """一轮结束时把频道交给排队的消息，或者让出登记
 
-            # 如果有待处理消息，创建新的任务处理最后一条消息
-            if final_message:
-                new_task = asyncio.create_task(self._run_chat_agent_task(chat_key=chat_key, message=final_message, ctx=ctx))
-                self.running_tasks[chat_key] = new_task
+        必须是同步的一步：以前先删登记、再 await 取消处理表情和广播、最后才登记下一轮，
+        空档里来的消息看到「没有在跑的回合」就自己开防抖，同一频道于是两轮并发。
+
+        只动属于自己的登记：被 `cancel_agent_task` 让出后槽位可能已经是别的回合，
+        这时排队消息和记忆预取都是那一轮的，留给它的收尾去接。
+        """
+        holder = self.running_tasks.get(chat_key)
+        if holder is not None and holder is not asyncio.current_task() and not holder.done():
+            return
+
+        # 这一轮没用上的记忆预取（组装前就失败、被并发配额拒绝等）在这里取消。
+        # 排在登记下一轮之前：下一轮会自己开跑新的预取，不能误伤它。
+        recall_prefetch.cancel(chat_key)
+
+        final_message = self.pending_messages.pop(chat_key, None)
+        self.debounce_timers.pop(chat_key, None)
+        if final_message:
+            # 直接覆盖自己的登记，不先删：交接前后槽位里始终有一个活着的回合
+            self.running_tasks[chat_key] = asyncio.create_task(
+                self._run_chat_agent_task(chat_key=chat_key, message=final_message, ctx=ctx),
+            )
+        else:
+            self.running_tasks.pop(chat_key, None)
 
     async def push_human_message(
         self,
@@ -541,6 +684,7 @@ class MessageService:
         trigger_agent: bool = False,
         db_chat_channel: Optional[DBChatChannel] = None,
         self_sent: bool = False,
+        from_notice: bool = False,
     ):
         """推送人类用户消息
 
@@ -548,6 +692,10 @@ class MessageService:
         只落库、广播，不调 `on_user_message`，也不进后面任何触发判断。两边都接在同一账号上时，
         这里只要漏出一条触发，NA 回话会让对方再回话，就是死循环；好感、配额、随机搭话、关键词
         也都在这条返回之后，一并绕开。
+
+        `from_notice` 为真表示这条是适配器把通知事件（戳一戳、禁言、入群等）包装成的人类消息：
+        触发规则照旧，但它触发的回合不算「明示叫 Bot」（`RoundTrigger.explicit`）——禁言通知会把
+        操作人当作发送者，管理员禁言了某人不等于他在要求 Bot 做事。
         """
         # 清洗必须排在最前面：下面要用 `message.chat_key` 查频道，而触发判断、落库、
         # 广播都应当基于同一份数据——否则落库的那行（被 pre_save 清洗过）与广播出去的
@@ -598,12 +746,44 @@ class MessageService:
 
         should_ignore = (user and user.is_prevent_trigger) or (user and not user.is_active)
 
+        # 客串进场判断（`services/persona_stage.py`）：被点名必定、被提到按概率，过冷却与上限。
+        # 命中按明示触发处理（与喊主演名字同一档，不过好感软门）；请求等确定开回合时才登记。
+        # 闸关时 `is_enabled()` 为假，这里一次查询都不做；被设为不触发 / 停用的用户不能引出客串。
+        cameo_match: Optional[persona_stage.CameoMatch] = None
+        if not should_ignore and persona_stage.is_enabled():
+            try:
+                cameo_match = await persona_stage.match_cameo(message, db_chat_channel, config, lead_preset=preset)
+            except Exception as e:  # noqa: BLE001 - 客串判断出错就当没命中，主演照常
+                logger.warning(f"客串进场判断失败，按没命中处理: chat_key={message.chat_key} | {type(e).__name__}: {e}")
+                cameo_match = None
+
         # 检查是否需要触发回复
         explicit_triggered = (
             trigger_agent
             or signal == MsgSignal.FORCE_TRIGGER
             or preset.name in message.content_text
             or message.is_tome
+            or cameo_match is not None
+        )
+        # 给管理类动作用的「明示叫 Bot」比上面的 `explicit_triggered` 窄（见 `RoundTrigger.explicit`）：
+        # 通知事件不算；名字要在句首被叫到才算（只是提到不算）；客串只有被点名才算（被提到按概率出场不算）；
+        # 调用方传的 `trigger_agent` 也不算——那是代码要求开一轮，不是这个人在叫 Bot。
+        # 适配器标了 `ext_data.forwarded` 的（Telegram 转发、WeChatPad 的引用 / 合并转发等非文本类型）也不算：
+        # 正文是别人写的，开头的名字、里面的 @ 都不是转发的人在叫 Bot。与聊天登记跳过转发行同一口径。
+        forwarded = isinstance(message.ext_data, dict) and bool(message.ext_data.get("forwarded"))
+        # 适配器标了 `ext_data.at_all_only` 的（OneBot 的 @全体成员，且没有同时 @Bot / 回复 Bot / 以昵称开头）：
+        # `is_tome` 照旧为真、照旧开一轮，但那是发给全群的公告，不是这个人在叫 Bot
+        at_all_only = isinstance(message.ext_data, dict) and bool(message.ext_data.get("at_all_only"))
+        addressed = (
+            not from_notice
+            and not forwarded
+            and (
+                (bool(message.is_tome) and not at_all_only)
+                or db_chat_channel.chat_type == ChatType.PRIVATE
+                or signal == MsgSignal.FORCE_TRIGGER
+                or persona_stage.addressed_at_start(message.content_text, preset.name)
+                or persona_stage.is_named_match(cameo_match)
+            )
         )
         random_triggered = random_chat_check(config)
         content_triggered = check_content_trigger(message.content_text, config)
@@ -685,17 +865,29 @@ class MessageService:
                             )
                     return
 
+            # 确定要开回合了才登记客串请求：被频道停用、旁观、插件、额度挡下的消息不留下请求
+            if cameo_match is not None:
+                persona_stage.register_pending(message.chat_key, cameo_match)
+
             # 本函数已经判过统一闸门（平台额度 + 租户自限），豁免的人也要能过，
             # 所以让调度跳过它自己的闸门
             await self.schedule_agent_task(
                 message=message,
                 ctx=ctx,
                 bypass_channel_quota=True,
-                trigger=await self._human_trigger(message, db_chat_channel),
+                trigger=await self._human_trigger(message, db_chat_channel, explicit=addressed),
             )
 
-    async def _human_trigger(self, message: ChatMessage, db_chat_channel: DBChatChannel) -> RoundTrigger:
+    async def _human_trigger(
+        self,
+        message: ChatMessage,
+        db_chat_channel: DBChatChannel,
+        *,
+        explicit: bool = False,
+    ) -> RoundTrigger:
         """入站人类消息的触发记录
+
+        `explicit` 由调用方判好传进来（这条消息是不是明示在叫 Bot），原样记进触发。
 
         `operator_trusted` 必须在这里算：来源可信与否要读**当前事件所在连接**的握手记录，
         离开这个入站任务就算不出来了（见 `services/user/super_users.py: is_trusted_super_user_source`
@@ -724,9 +916,19 @@ class MessageService:
             entries = [*_config.SSH_GATEWAY_OWNER_ACCOUNTS, *_config.SSH_GATEWAY_USER_ACCOUNTS]
             gateway_matched = matches_super_users(adapter_key, sender_id, entries)
 
+        source_checked = operator_matched or gateway_matched
         source_trusted = False
-        if operator_matched or gateway_matched:
+        if source_checked:
             source_trusted = await is_trusted_super_user_source(adapter_key, instance_key)
+
+        # 超级用户同样只能在这里判（同一条调用约束）：回合里的工具要认「这一轮是超级用户发起的」
+        # 时读这个标志，不能到时候再查。只有名单里的账号才多查一次来源；上面查过就共用那个结果。
+        # `source_trusted` 的取值不因此改变：它仍然只在运维 / 网关名单命中时才为真。
+        super_user = False
+        if sender_id and matches_super_users(adapter_key, sender_id):
+            super_user = (
+                source_trusted if source_checked else await is_trusted_super_user_source(adapter_key, instance_key)
+            )
 
         return RoundTrigger(
             kind=TRIGGER_KIND_HUMAN,
@@ -735,6 +937,8 @@ class MessageService:
             sender_id=sender_id,
             operator_trusted=operator_matched and source_trusted,
             source_trusted=source_trusted,
+            super_user=super_user,
+            explicit=explicit,
         )
 
     async def record_human_message(
@@ -825,10 +1029,29 @@ class MessageService:
         ref_msg_id: Optional[str] = None,
         normalize_at_markup: bool = True,
     ):
-        """推送机器人消息"""
+        """推送机器人消息
+
+        在 `bot_message_not_persisted()` 里调用时只实时推给前端，不写进聊天记录、不通知记忆调度。
+        网页适配器发 `record=False` 的消息（一次性确认码、宿主的临时通知）时用：它们不该进后续轮次的
+        上下文与记忆，但网页会话里用户得当场看到。不做成参数，是因为插件会替换这个函数，
+        按旧签名写的包装接不住新参数。
+        """
+        persist = _BOT_MESSAGE_PERSIST.get()
         logger.info(f"Pushing Bot Message To Chat {chat_key}")
         db_chat_channel = db_chat_channel or await DBChatChannel.get_channel(chat_key=chat_key)
         preset = await db_chat_channel.get_preset()
+        # 说这句话的人设：带本轮令牌的发送由 `universal_chat_service` 在发送期间记下（见
+        # `persona_stage.sending_as`，适配器自己落库的也走这里）——客串那一轮记客串，主演轮记本轮开头
+        # 的主演（一轮中途换了人设时仍记旧的）；其余（不带 ctx 的手发、公告、命令输出）都是当时的主演。
+        # 内置默认人设没有行 ID，记 NULL。
+        sending = persona_stage.current_send_speaker()
+        if sending is not None:
+            speaker_preset_id: Optional[int] = sending.preset_id if sending.preset_id > 0 else None
+            speaker_name = sending.name or preset.name
+        else:
+            lead_id = getattr(preset, "id", None)
+            speaker_preset_id = lead_id if isinstance(lead_id, int) and lead_id > 0 else None
+            speaker_name = preset.name
 
         if isinstance(agent_messages, str):
             agent_messages = [AgentMessageSegment(type=AgentMessageSegmentType.TEXT, content=agent_messages)]
@@ -941,39 +1164,48 @@ class MessageService:
         else:
             platform_userid = (await adapter.get_self_info(chat_key)).user_id
 
-        await DBChatMessage.create(
-            message_id=plt_response.message_id if plt_response and plt_response.message_id else "",
-            sender_id=-1,
-            sender_name=preset.name,
-            sender_nickname=preset.name,
-            adapter_key=db_chat_channel.adapter_key,
-            instance_key=db_chat_channel.instance_key,
-            platform_userid=platform_userid,
-            is_tome=0,
-            is_recalled=False,
-            chat_key=chat_key,
-            chat_type=db_chat_channel.chat_type,
-            content_text=content_text,
-            content_data=json.dumps(content_data, ensure_ascii=False),
-            raw_cq_code="",
-            ext_data=json.dumps(PlatformMessageExt(ref_msg_id=ref_msg_id or "").model_dump(), ensure_ascii=False),
-            send_timestamp=int(time.time()),
-        )
+        if persist:
+            await DBChatMessage.create(
+                message_id=plt_response.message_id if plt_response and plt_response.message_id else "",
+                sender_id=-1,
+                sender_name=speaker_name,
+                sender_nickname=speaker_name,
+                adapter_key=db_chat_channel.adapter_key,
+                instance_key=db_chat_channel.instance_key,
+                platform_userid=platform_userid,
+                is_tome=0,
+                is_recalled=False,
+                chat_key=chat_key,
+                chat_type=db_chat_channel.chat_type,
+                content_text=content_text,
+                content_data=json.dumps(content_data, ensure_ascii=False),
+                raw_cq_code="",
+                # 来源标记：管理类动作的插话检查据此认出 Bot 自己的发言（见 `round_admin`）
+                ext_data=json.dumps(
+                    {
+                        **PlatformMessageExt(ref_msg_id=ref_msg_id or "").model_dump(),
+                        HOST_ORIGIN_EXT_KEY: HOST_ORIGIN_BOT_REPLY,
+                    },
+                    ensure_ascii=False,
+                ),
+                send_timestamp=int(time.time()),
+                speaker_preset_id=speaker_preset_id,
+            )
 
-        # 通知记忆调度器（非阻塞）
-        asyncio.create_task(
-            _notify_memory_scheduler(
-                channel=db_chat_channel,
-                content_length=len(content_text),
-            ),
-        )
+            # 通知记忆调度器（非阻塞）
+            asyncio.create_task(
+                _notify_memory_scheduler(
+                    channel=db_chat_channel,
+                    content_length=len(content_text),
+                ),
+            )
 
         # 广播消息到所有订阅者 - 构建 ChatMessage 对象用于广播
         broadcast_message = ChatMessage(
             message_id=plt_response.message_id if plt_response and plt_response.message_id else "",
             sender_id="-1",
-            sender_name=preset.name,
-            sender_nickname=preset.name,
+            sender_name=speaker_name,
+            sender_nickname=speaker_name,
             adapter_key=db_chat_channel.adapter_key,
             instance_key=db_chat_channel.instance_key,
             platform_userid=platform_userid,
@@ -1004,8 +1236,19 @@ class MessageService:
         agent_messages: Union[str, List[AgentMessageSegment]],
         trigger_agent: bool = False,
         db_chat_channel: Optional[DBChatChannel] = None,
+        *,
+        from_round_sandbox: bool = False,
+        bot_notice: bool = False,
     ):
-        """推送系统消息"""
+        """推送系统消息
+
+        Args:
+            from_round_sandbox: 只有 RPC 落回合沙盒调插件方法的普通返回值时置真（`routers/rpc.py`）。
+                置真的行带 `HOST_ORIGIN_SANDBOX_RESULT` 标记，管理类动作的插话检查不把它算作别人说的；
+                插件、定时任务、通知事件推来的系统消息不带标记，算插话。
+            bot_notice: Bot 发消息时内置插件同步推的固定提示（basic 的重复 / 相似提醒）置真，
+                落库带 `HOST_ORIGIN_BOT_NOTICE` 标记，同样不算插话。正文必须是写死的文案。
+        """
         logger.info(f"Pushing System Message To Chat {chat_key}")
         db_chat_channel = db_chat_channel or await DBChatChannel.get_channel(chat_key=chat_key)
 
@@ -1028,6 +1271,11 @@ class MessageService:
             logger.info(f"系统消息 {content_text} 被插件阻止响应，跳过本次处理...")
             return
 
+        host_origin_ext: Dict[str, Any] = {}
+        if from_round_sandbox:
+            host_origin_ext = {HOST_ORIGIN_EXT_KEY: HOST_ORIGIN_SANDBOX_RESULT}
+        elif bot_notice:
+            host_origin_ext = {HOST_ORIGIN_EXT_KEY: HOST_ORIGIN_BOT_NOTICE}
         await DBChatMessage.create(
             message_id="",
             sender_id=-1,
@@ -1043,7 +1291,7 @@ class MessageService:
             content_text=content_text,
             content_data=json.dumps([], ensure_ascii=False),
             raw_cq_code="",
-            ext_data={},
+            ext_data=json.dumps(host_origin_ext, ensure_ascii=False),
             send_timestamp=int(time.time()),
         )
 
@@ -1184,14 +1432,32 @@ class MessageService:
         if not await DBAdapterInstance.is_instance_active(db_chat_channel.adapter_key, db_chat_channel.instance_key):
             logger.debug(f"实例或其所属租户已停用，丢弃工具结果: chat_key={chat_key}")
             return
-        await self._record_untrusted_result(chat_key, db_chat_channel, result)
+        # 只有 RPC 调这里（回合沙盒调插件方法的返回值）：带来源标记，说明它是本轮沙盒拿回来的。
+        # 正文是外部内容，管理类动作的执行前检查不因这个标记放过它（见 `round_admin`）
+        await self._record_untrusted_result(
+            chat_key,
+            db_chat_channel,
+            result,
+            ext_data={HOST_ORIGIN_EXT_KEY: HOST_ORIGIN_SANDBOX_RESULT},
+        )
 
-    async def _record_untrusted_result(self, chat_key: str, db_chat_channel: DBChatChannel, result: UntrustedToolResult) -> None:
+    async def _record_untrusted_result(
+        self,
+        chat_key: str,
+        db_chat_channel: DBChatChannel,
+        result: UntrustedToolResult,
+        *,
+        ext_data: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """落库并广播一条不可信结果行（`push_tool_result` 与 `push_untrusted_message` 共用）
 
         落库与广播的都是 `stored_body`：插件设了 `history_body` 时，完整正文只在本轮交给模型，
         聊天记录、消息接口与之后轮次的历史里看不到它。
+
+        `ext_data` 只有 `push_tool_result` 传（来源标记）；插件主动推送的外部内容不带标记，
+        管理类动作的插话检查把它算作插话。
         """
+        ext = dict(ext_data or {})
         segment = ChatMessageSegmentUntrusted(
             type=ChatMessageSegmentType.UNTRUSTED,
             text=result.stored_body,
@@ -1211,13 +1477,13 @@ class MessageService:
             "chat_key": chat_key,
             "content_text": result.summary,
             "raw_cq_code": "",
-            "ext_data": {},
             "send_timestamp": int(time.time()),
         }
         await DBChatMessage.create(
             sender_id=TOOL_RESULT_SENDER_ID,
             chat_type=db_chat_channel.chat_type,
             content_data=json.dumps([segment.model_dump()], ensure_ascii=False),
+            ext_data=json.dumps(ext, ensure_ascii=False),
             **identity,
         )
         await message_broadcaster.publish(
@@ -1226,6 +1492,7 @@ class MessageService:
                 sender_id=TOOL_RESULT_SENDER_ID,
                 chat_type=ChatType(db_chat_channel.chat_type),
                 content_data=[segment],
+                ext_data=ext,
                 **identity,
             ),
         )

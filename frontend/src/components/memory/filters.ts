@@ -1,23 +1,30 @@
 import {
   COGNITIVE_TYPES,
+  EPISODE_SORTS,
   KNOWLEDGE_TYPES,
   MEMORY_STATUS_FILTERS,
   ORDERS,
   ORIGIN_KINDS,
   PARTITIONS,
+  SIMPLE_SORTS,
+  SIMPLE_STATUS_FILTERS,
   SORTS,
   type CognitiveType,
   type EpisodeListParams,
+  type EpisodeSort,
   type KnowledgeType,
   type MemoryGraphParams,
   type MemoryOrder,
   type MemoryPartition,
+  type MemoryScopeParams,
   type MemorySort,
   type MemoryStatusFilter,
   type OriginKind,
   type ParagraphFilterSelection,
   type ParagraphListParams,
   type QuarantineListParams,
+  type SimpleListParams,
+  type SimpleStatusFilter,
 } from '../../services/api/memory'
 import type { MemoryPageTab } from '../../router/routes'
 
@@ -36,8 +43,17 @@ export const DEFAULT_MEMORY_PAGE_SIZE = 20
 export const MEMORY_DOMAINS = ['self', 'group'] as const
 export type MemoryDomain = (typeof MEMORY_DOMAINS)[number]
 
-export const MEMORY_KINDS = ['paragraph', 'episode'] as const
+/** 「记忆条目」里能列的四种类型（地址栏 `kind`） */
+export const MEMORY_KINDS = ['paragraph', 'episode', 'entity', 'relation'] as const
 export type MemoryKind = (typeof MEMORY_KINDS)[number]
+
+/**
+ * 状态筛选的取值
+ *
+ * 段落与事件是四态加「全部」；实体与关系只有「正常 / 失活」两态加「全部」，多出来的那个
+ * `inactive` 只对它们有意义。两套共用地址栏的 `status`，发请求时各自收窄（见下面两个函数）。
+ */
+export type MemoryFilterStatus = MemoryStatusFilter | SimpleStatusFilter
 
 /** 敏感筛选：空串看全部，`only` 只看敏感，`exclude` 不含敏感 */
 export const MEMORY_SENSITIVE_FILTERS = ['only', 'exclude'] as const
@@ -46,10 +62,12 @@ export type MemorySensitiveFilter = '' | (typeof MEMORY_SENSITIVE_FILTERS)[numbe
 export interface MemoryFilterState {
   /** 发给后端时叫 `q` */
   search: string
-  status: MemoryStatusFilter
+  status: MemoryFilterStatus
   chatKey: string
   presetId: number | null
   partition: MemoryPartition
+  /** 只看某一个工作区；`null` 不筛。发给后端时并进作用域（`workspace_id`） */
+  workspaceId: number | null
   domain: MemoryDomain
   person: string
   cognitiveType: CognitiveType | ''
@@ -77,6 +95,7 @@ export const DEFAULT_MEMORY_FILTERS: MemoryFilterState = {
   chatKey: '',
   presetId: null,
   partition: 'all',
+  workspaceId: null,
   domain: 'self',
   person: '',
   cognitiveType: '',
@@ -101,13 +120,23 @@ export const MEMORY_TAB_FILTER_FIELDS: Record<
   MemoryPageTab,
   readonly (keyof MemoryFilterState)[]
 > = {
-  graph: ['chatKey', 'presetId', 'partition', 'domain', 'person', 'timeFrom', 'timeTo'],
+  graph: [
+    'chatKey',
+    'presetId',
+    'partition',
+    'workspaceId',
+    'domain',
+    'person',
+    'timeFrom',
+    'timeTo',
+  ],
   items: [
     'search',
     'status',
     'chatKey',
     'presetId',
     'partition',
+    'workspaceId',
     'domain',
     'person',
     'cognitiveType',
@@ -119,7 +148,7 @@ export const MEMORY_TAB_FILTER_FIELDS: Record<
     'sort',
     'order',
   ],
-  quarantine: ['chatKey', 'presetId', 'partition'],
+  quarantine: ['chatKey', 'presetId', 'partition', 'workspaceId'],
 }
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
@@ -150,6 +179,16 @@ function parsePresetId(value: string | null): number | null {
   if (value === null || value.trim() === '') return null
   const parsed = Number(value)
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : null
+}
+
+// 数据库里工作区编号是 32 位有符号整数
+const MAX_WORKSPACE_ID = 2 ** 31 - 1
+
+/** 工作区编号只认正整数（32 位以内）；别的回落成不筛 */
+function parseWorkspaceId(value: string | null): number | null {
+  if (value === null || !/^[1-9][0-9]{0,9}$/.test(value.trim())) return null
+  const parsed = Number(value.trim())
+  return parsed <= MAX_WORKSPACE_ID ? parsed : null
 }
 
 function parsePage(value: string | null): number {
@@ -187,10 +226,14 @@ export function filtersFromSearchParams(searchParams: URLSearchParams): MemoryFi
 
   return {
     search: (searchParams.get('search') ?? '').slice(0, MEMORY_SEARCH_MAX_LENGTH),
-    status: includes(MEMORY_STATUS_FILTERS, status) ? status : 'active',
+    status:
+      includes(MEMORY_STATUS_FILTERS, status) || includes(SIMPLE_STATUS_FILTERS, status)
+        ? status
+        : 'active',
     chatKey: searchParams.get('chat') ?? '',
     presetId: parsePresetId(searchParams.get('preset')),
     partition: includes(PARTITIONS, partition) ? partition : 'all',
+    workspaceId: parseWorkspaceId(searchParams.get('workspace')),
     domain: includes(MEMORY_DOMAINS, domain) ? domain : 'self',
     person: searchParams.get('person') ?? '',
     cognitiveType: includes(COGNITIVE_TYPES, cognitive) ? cognitive : '',
@@ -218,6 +261,7 @@ export function filtersToSearchParams(filters: MemoryFilterState): URLSearchPara
   put('chat', filters.chatKey)
   if (filters.presetId !== null) put('preset', String(filters.presetId))
   if (filters.partition !== DEFAULT_MEMORY_FILTERS.partition) put('partition', filters.partition)
+  if (filters.workspaceId !== null) put('workspace', String(filters.workspaceId))
   if (filters.domain !== DEFAULT_MEMORY_FILTERS.domain) put('domain', filters.domain)
   put('person', filters.person.trim())
   put('cognitive', filters.cognitiveType)
@@ -232,6 +276,33 @@ export function filtersToSearchParams(filters: MemoryFilterState): URLSearchPara
   if (filters.page !== DEFAULT_MEMORY_FILTERS.page) put('page', String(filters.page))
 
   return params
+}
+
+/**
+ * 这个范围是不是「按工作区授权」：带了工作区、没带实例
+ *
+ * 这种范围下可见的行由后端按工作区归属放行，里面可能有行上实例不在当前身份名下的；
+ * 租户在这种范围里批量只能删除、冻结、解冻（后端别的一律拒绝）。
+ */
+export const isWorkspaceAuthorizedScope = (scope: MemoryScopeParams): boolean =>
+  scope.workspace_id !== undefined && !scope.instance_key
+
+/**
+ * 把宿主放在地址栏里的参数带到新的查询串上
+ *
+ * 三个标签写回地址栏时是整串重写的。嵌进别的页面后，宿主自己放在地址栏里的参数
+ * （比如当前在看哪个内部视图）不能被一次改筛选冲掉，由宿主点名要留哪几个。
+ */
+export function keepSearchParams(
+  next: URLSearchParams,
+  current: URLSearchParams,
+  keys: readonly string[] = []
+): URLSearchParams {
+  keys.forEach(key => {
+    const value = current.get(key)
+    if (value !== null) next.set(key, value)
+  })
+  return next
 }
 
 /**
@@ -262,6 +333,16 @@ function sensitiveParam(value: MemorySensitiveFilter): boolean | undefined {
   return undefined
 }
 
+/** 段落 / 事件的状态筛选不认 `inactive`（那是实体与关系的），带着它时回落默认 */
+export function fullStatusFilter(status: MemoryFilterStatus): MemoryStatusFilter {
+  return status === 'inactive' ? 'active' : status
+}
+
+/** 实体 / 关系的状态筛选只认「正常 / 失活 / 全部」，别的回落默认 */
+export function simpleStatusFilter(status: MemoryFilterStatus): SimpleStatusFilter {
+  return includes(SIMPLE_STATUS_FILTERS, status) ? status : 'active'
+}
+
 /** 段落列表的查询参数（不含作用域，作用域由调用方拼上） */
 export function filtersToParagraphQuery(
   filters: MemoryFilterState,
@@ -272,7 +353,7 @@ export function filtersToParagraphQuery(
     chat_key: filters.chatKey || undefined,
     preset_id: filters.presetId ?? undefined,
     person: filters.person.trim() || undefined,
-    status: filters.status,
+    status: fullStatusFilter(filters.status),
     cognitive_type: filters.cognitiveType || undefined,
     knowledge_type: filters.knowledgeType || undefined,
     sensitive: sensitiveParam(filters.sensitive),
@@ -308,6 +389,11 @@ export function filtersToGroupQuery(
   return by === 'person' ? { ...rest, person: undefined } : { ...rest, episode: undefined }
 }
 
+/** 事件列表不认「事件时间」排序（那是段落的），带着它时回落默认，不交给后端换一个 400 */
+function episodeSort(sort: MemorySort): EpisodeSort {
+  return includes(EPISODE_SORTS, sort) ? sort : 'create_time'
+}
+
 /** episode 列表不接受按人 / 认知类型 / 知识类型筛选 */
 export function filtersToEpisodeQuery(
   filters: MemoryFilterState,
@@ -317,11 +403,29 @@ export function filtersToEpisodeQuery(
     partition: filters.partition,
     chat_key: filters.chatKey || undefined,
     preset_id: filters.presetId ?? undefined,
-    status: filters.status,
+    status: fullStatusFilter(filters.status),
     time_from: localDayStart(filters.timeFrom),
     time_to: localDayEnd(filters.timeTo),
     q: filters.search.trim().slice(0, MEMORY_SEARCH_MAX_LENGTH) || undefined,
-    sort: filters.sort,
+    sort: episodeSort(filters.sort),
+    order: filters.order,
+    page: filters.page,
+    page_size: pageSize,
+  }
+}
+
+/** 实体 / 关系列表：只有频道、人设、分区、两态状态、关键词与两种时间排序 */
+export function filtersToSimpleQuery(
+  filters: MemoryFilterState,
+  pageSize: number
+): SimpleListParams {
+  return {
+    partition: filters.partition,
+    chat_key: filters.chatKey || undefined,
+    preset_id: filters.presetId ?? undefined,
+    status: simpleStatusFilter(filters.status),
+    q: filters.search.trim().slice(0, MEMORY_SEARCH_MAX_LENGTH) || undefined,
+    sort: includes(SIMPLE_SORTS, filters.sort) ? filters.sort : 'create_time',
     order: filters.order,
     page: filters.page,
     page_size: pageSize,
@@ -350,7 +454,7 @@ export function filtersToParagraphSelection(
     chat_key: filters.chatKey || undefined,
     preset_id: filters.presetId ?? undefined,
     person: filters.person.trim() || undefined,
-    status: filters.status,
+    status: fullStatusFilter(filters.status),
     cognitive_type: filters.cognitiveType || undefined,
     knowledge_type: filters.knowledgeType || undefined,
     sensitive: sensitiveParam(filters.sensitive),

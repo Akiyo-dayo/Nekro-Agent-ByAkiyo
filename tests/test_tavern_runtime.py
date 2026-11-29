@@ -16,6 +16,8 @@ from typing import Any
 import pytest
 
 from nekro_agent.core.config import config
+from nekro_agent.models.db_chat_message import DBChatMessage
+from nekro_agent.schemas.chat_message import SELF_SENT_SENDER_ID, TOOL_RESULT_SENDER_ID, TOOL_RESULT_SENDER_NAME
 from nekro_agent.services.memory import prompt_rounds
 from nekro_agent.services.tavern import runtime as tavern_runtime
 from nekro_agent.services.tavern.macros import MacroContext
@@ -110,7 +112,7 @@ class TestGateOff:
             return _slots(enabled=True)
 
         monkeypatch.setattr(tavern_runtime.DBPresetCard, "get_or_none", staticmethod(fake_card))
-        monkeypatch.setattr(tavern_runtime.DBChatMessage, "filter", staticmethod(fake_filter))
+        monkeypatch.setattr(DBChatMessage, "filter", staticmethod(fake_filter))
         monkeypatch.setattr(tavern_runtime, "resolve_slots", fake_slots)
 
         result = await tavern_runtime.resolve_tavern_round(
@@ -155,6 +157,41 @@ class TestPersona:
         assert result.enabled is True
         assert result.card is None
         assert result.persona_content == "你是{{char}}，{{user}} 在跟你说话。"
+        assert result.content_assembled is False
+
+    @pytest.mark.parametrize(("edited", "expected"), [(False, True), (True, False)])
+    async def test_content_assembled_is_judged_on_the_raw_text(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        edited: bool,
+        expected: bool,
+    ) -> None:
+        """摘要按库里的原文算：开着宏展开时也不能拿展开后的正文去比"""
+        from nekro_agent.services.tavern.assemble import content_sha256
+
+        monkeypatch.setattr(config, "TAVERN_COMPAT_ENABLED", True)
+        raw = "你是{{char}}，{{user}} 在跟你说话。"
+        card = _card(card_spec="v2", assembled_sha256=content_sha256(raw), macros_enabled=True)
+
+        async def fake_card(*_args: Any, **_kwargs: Any) -> Any:
+            return card
+
+        async def fake_slots(*_args: Any, **_kwargs: Any) -> AdvancedSlots:
+            return _slots(enabled=False)
+
+        monkeypatch.setattr(tavern_runtime.DBPresetCard, "get_or_none", staticmethod(fake_card))
+        monkeypatch.setattr(tavern_runtime, "resolve_slots", fake_slots)
+
+        result = await tavern_runtime.resolve_tavern_round(
+            CODE,
+            _FakeChannel(),  # type: ignore[arg-type]
+            _FakeConfig(),
+            _preset(content=raw + ("（改过）" if edited else "")),
+            _trigger("阿明"),
+        )
+
+        assert result.persona_content != raw  # 宏确实展开了
+        assert result.content_assembled is expected
 
     async def test_macros_enabled_expands_and_disabled_keeps_raw(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(config, "TAVERN_COMPAT_ENABLED", True)
@@ -222,7 +259,7 @@ class TestUserName:
 
         monkeypatch.setattr(tavern_runtime, "resolve_slots", fake_slots)
         monkeypatch.setattr(tavern_runtime.DBPresetCard, "get_or_none", staticmethod(no_card))
-        monkeypatch.setattr(tavern_runtime.DBChatMessage, "filter", staticmethod(fake_filter))
+        monkeypatch.setattr(DBChatMessage, "filter", staticmethod(fake_filter))
 
         result = await tavern_runtime.resolve_tavern_round(
             CODE,
@@ -263,7 +300,7 @@ class TestUserName:
 
         monkeypatch.setattr(tavern_runtime, "resolve_slots", fake_slots)
         monkeypatch.setattr(tavern_runtime.DBPresetCard, "get_or_none", staticmethod(no_card))
-        monkeypatch.setattr(tavern_runtime.DBChatMessage, "filter", staticmethod(fake_filter))
+        monkeypatch.setattr(DBChatMessage, "filter", staticmethod(fake_filter))
 
         result = await tavern_runtime.resolve_tavern_round(
             CODE,
@@ -274,8 +311,73 @@ class TestUserName:
         )
 
         assert captured["filter"] == {"chat_key": CHAT_KEY}
-        assert captured["exclude"] == {"sender_id": "-1"}
+        assert set(captured["exclude"]["sender_id__in"]) == {"-1", TOOL_RESULT_SENDER_ID, SELF_SENT_SENDER_ID}
         assert result.macro is not None and result.macro.user_name == "最近的人"
+
+    @pytest.mark.parametrize(
+        "trigger",
+        [None, "empty", "push"],
+        ids=["no-trigger", "empty-trigger", "non-human-trigger"],
+    )
+    @pytest.mark.parametrize("latest_sender", [TOOL_RESULT_SENDER_ID, SELF_SENT_SENDER_ID])
+    async def test_push_round_skips_non_human_rows(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        trigger: Any,
+        latest_sender: str,
+    ) -> None:
+        """推送开的回合：最新一行是工具结果行或同账号其他程序的行，`{{user}}` 仍取最近的真人"""
+        from nekro_agent.schemas.chat_message import ChatMessage
+
+        monkeypatch.setattr(config, "TAVERN_COMPAT_ENABLED", True)
+        rows = [
+            SimpleNamespace(id=1, sender_id="7", sender_nickname="阿明"),
+            SimpleNamespace(id=2, sender_id="-1", sender_nickname="薄荷"),
+            SimpleNamespace(id=3, sender_id=latest_sender, sender_nickname=TOOL_RESULT_SENDER_NAME),
+        ]
+
+        class _Rows:
+            """按 filter→exclude(sender_id__in)→order_by('-id')→first 的语义做的内存替身"""
+
+            excluded: tuple[str, ...] = ()
+
+            def exclude(self, **kwargs: Any) -> "_Rows":
+                self.excluded = tuple(kwargs.get("sender_id__in", ()))
+                return self
+
+            def order_by(self, *_args: Any) -> "_Rows":
+                return self
+
+            async def first(self) -> Any:
+                keep = sorted((r for r in rows if r.sender_id not in self.excluded), key=lambda r: -r.id)
+                return keep[0] if keep else None
+
+        async def fake_slots(*_args: Any, **_kwargs: Any) -> AdvancedSlots:
+            return _slots(enabled=False)
+
+        async def no_card(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        monkeypatch.setattr(tavern_runtime, "resolve_slots", fake_slots)
+        monkeypatch.setattr(tavern_runtime.DBPresetCard, "get_or_none", staticmethod(no_card))
+        monkeypatch.setattr(DBChatMessage, "filter", staticmethod(lambda **_kwargs: _Rows()))
+
+        if trigger == "empty":
+            trigger_message: Any = ChatMessage.create_empty(CHAT_KEY)
+        elif trigger == "push":
+            trigger_message = SimpleNamespace(sender_id=TOOL_RESULT_SENDER_ID, sender_nickname=TOOL_RESULT_SENDER_NAME)
+        else:
+            trigger_message = None
+
+        result = await tavern_runtime.resolve_tavern_round(
+            CODE,
+            _FakeChannel(),  # type: ignore[arg-type]
+            _FakeConfig(),
+            _preset(),
+            trigger_message,
+        )
+
+        assert result.macro is not None and result.macro.user_name == "阿明"
 
     async def test_no_messages_uses_the_default_name(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(config, "TAVERN_COMPAT_ENABLED", True)
@@ -298,7 +400,7 @@ class TestUserName:
 
         monkeypatch.setattr(tavern_runtime, "resolve_slots", fake_slots)
         monkeypatch.setattr(tavern_runtime.DBPresetCard, "get_or_none", staticmethod(no_card))
-        monkeypatch.setattr(tavern_runtime.DBChatMessage, "filter", staticmethod(lambda **_kwargs: _Query()))
+        monkeypatch.setattr(DBChatMessage, "filter", staticmethod(lambda **_kwargs: _Query()))
 
         result = await tavern_runtime.resolve_tavern_round(
             CODE,

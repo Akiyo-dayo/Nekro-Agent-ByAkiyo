@@ -62,6 +62,11 @@ await message.send_image(chat_key, "图片路径", _ctx)
 await message.send_file(chat_key, "文件路径", _ctx)
 ```
 
+图片/文件路径可以是沙盒路径（`/app/uploads/...`、`/app/shared/...`）、URL，也可以是**本频道上传目录下的宿主绝对路径**
+（`<数据目录>/uploads/<规整后的 chat_key>/...`，插件自己生成的图片放这里即可）；别的频道的上传目录、
+上传目录之外的宿主路径、带 `..` 或经符号链接指到外面的路径会被拒绝发送。命令返回的
+`CommandOutputSegment(type=IMAGE/FILE, file_path=...)` 也可以直接给本频道上传目录下的宿主绝对路径。
+
 ### 数据存储
 
 ```python

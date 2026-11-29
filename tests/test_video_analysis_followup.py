@@ -328,8 +328,7 @@ class TestRefModeIsNotTravelMode:
 class TestInstanceOverrideDirection:
     def _limits(self, harness: Harness, **overrides: Any) -> main.EffectiveLimits:  # noqa: F811
         plugin_scope.save_instance_config_overrides(plugin.key, INSTANCE, overrides)
-        core = SimpleNamespace(SANDBOX_RUNNING_TIMEOUT=10_000)
-        return main.compute_limits(main.effective_config(INSTANCE), harness.config, core)  # type: ignore[arg-type]
+        return main.compute_limits(main.effective_config(INSTANCE), harness.config)
 
     @pytest.mark.parametrize(
         ("global_value", "override", "expected"),
@@ -363,7 +362,7 @@ class TestInstanceOverrideDirection:
         await _store_shared("vision")
         path = harness.put_upload(CHAT_KEY, "a.mp4", sample_video.read_bytes())
 
-        await main.analyze_video(await _ctx(), path, "q")
+        await main.run_analysis(await _ctx(), path, "q")
 
         assert [len(_image_parts(request)) for request in upstream.chat_requests] == [3]
 
@@ -376,7 +375,7 @@ class TestInstanceOverrideDirection:
         await _store_shared("vision")
         path = harness.put_upload(CHAT_KEY, "a.mp4", sample_video.read_bytes())
 
-        result = await main.analyze_video(await _ctx(), path, "q")
+        result = await main.run_analysis(await _ctx(), path, "q")
 
         assert upstream.transcribe_bodies == []
         assert "插件未启用转写" in result.summary
@@ -388,7 +387,7 @@ class TestInstanceOverrideDirection:
         await _store_shared("vision")
         path = harness.put_upload(CHAT_KEY, "a.mp4", sample_video.read_bytes())
 
-        await main.analyze_video(await _ctx(), path, "q")
+        await main.run_analysis(await _ctx(), path, "q")
 
         assert not any("scene" in " ".join(argv) for argv in harness.spawned), "场景检测要完整解码一遍视频，不该被实例自己打开"
 

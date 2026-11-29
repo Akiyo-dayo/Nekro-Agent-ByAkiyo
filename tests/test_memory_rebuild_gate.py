@@ -31,10 +31,12 @@ from nekro_agent.services.memory.rebuild_state_store import (
     MemoryRebuildJobState,
     RebuildChannelStatus,
     RebuildJobStatus,
+    RebuildSnapshot,
     create_job_state,
     read_job_channels,
     read_job_state,
     write_job_channels,
+    write_job_state,
 )
 
 WS = 9401
@@ -61,6 +63,32 @@ def rebuild_dirs(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
 def make_job(channels: MemoryRebuildChannelsFile) -> MemoryRebuildJobState:
     state = create_job_state(WS, requested_by="test", request_id=None, cutoff=None)
     write_job_channels(state.job_id, channels)
+    return state
+
+
+def make_legacy_job_with_snapshot(channels: MemoryRebuildChannelsFile) -> MemoryRebuildJobState:
+    """造一个升级前就开始的旧任务：快照已经建好、状态文件里没有 include_channels 键。
+
+    闸开时新建的任务不再回放绑定频道，而这里几类用例测的正是「回放频道」那条路径
+    （撤旧域行、重放消息、续跑与实时游标），所以从旧任务的续跑口进。
+    """
+    state = make_job(channels)
+    state.snapshot = RebuildSnapshot(
+        cutoff=None,
+        channel_count=len(channels.channels),
+        message_count_total=sum(channel.message_count_total for channel in channels.channels.values()),
+        semantic_log_count_total=0,
+    )
+    state.checkpoints.snapshot_built = True
+    state.checkpoints.channels_initialized = True
+    state.progress.total_channels = len(channels.channels)
+    write_job_state(state)
+    payload = json.loads(store.get_job_state_path(state.job_id).read_text(encoding="utf-8"))
+    payload.pop("include_channels", None)
+    store.get_job_state_path(state.job_id).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
     return state
 
 
@@ -106,6 +134,15 @@ def fake_consolidation(
 
 
 class TestGateOpen:
+    @pytest.fixture(autouse=True)
+    def precheck_passes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """这里测的是删旧域行与回放的分工；删之前的检查（频道开关、在途实时沉淀、试调模型）另有用例"""
+
+        async def passes(*_args: Any, **_kwargs: Any) -> Tuple[Optional[str], bool]:
+            return None, False
+
+        monkeypatch.setattr(rebuild_module, "_precheck_workspace_domain_channel", passes)
+
     async def test_bound_channels_are_domain_rebuilt(
         self,
         rebuild_dirs: None,
@@ -113,7 +150,9 @@ class TestGateOpen:
     ) -> None:
         monkeypatch.setattr(config, "MEMORY_DOMAIN_SCOPE_ENABLED", True)
         channels = make_channels()
-        state = make_job(channels)
+        # 直接调频道阶段测的是「回放频道」那条路：闸开的新任务根本走不到这里，
+        # 只有快照时闸是关、或是升级前的旧任务才会这样回放。
+        state = make_legacy_job_with_snapshot(channels)
         reset_calls: List[str] = []
         consolidation_calls: List[Tuple[int, str, Optional[int], Optional[int], bool]] = []
 
@@ -145,7 +184,7 @@ class TestGateOpen:
     ) -> None:
         monkeypatch.setattr(config, "MEMORY_DOMAIN_SCOPE_ENABLED", True)
         channels = make_channels()
-        state = make_job(channels)
+        state = make_legacy_job_with_snapshot(channels)
         replayed: List[str] = []
         consolidation_calls: List[Tuple[int, str, Optional[int], Optional[int], bool]] = []
 
@@ -194,7 +233,8 @@ class TestGateOpen:
                 ),
             },
         )
-        state = make_job(channels)
+        state = make_legacy_job_with_snapshot(channels)
+        # 同 `test_bound_channels_are_domain_rebuilt`：直接调频道阶段，按回放频道的口径走。
         reset_calls: List[str] = []
         consolidation_calls: List[Tuple[int, str, Optional[int], Optional[int], bool]] = []
 
@@ -240,7 +280,8 @@ class TestGateOpen:
                 ),
             },
         )
-        state = make_job(channels)
+        state = make_legacy_job_with_snapshot(channels)
+        # 续跑旧任务：按回放频道的口径走（闸开时新建的任务不会走到频道阶段）。
         consolidation_calls: List[Tuple[int, str, Optional[int], Optional[int], bool]] = []
 
         async def refuse_reset(_chat_key: str) -> int:
@@ -279,7 +320,7 @@ class TestGateOpen:
         # 别的频道的域 episode 不算。
         monkeypatch.setattr(config, "MEMORY_DOMAIN_SCOPE_ENABLED", True)
         channels = make_channels()
-        state = make_job(channels)
+        state = make_legacy_job_with_snapshot(channels)
         bound_chat = "onebot_v11-rebuild-a-group_1"
         other_chat = "onebot_v11-rebuild-other-group_9"
 

@@ -26,9 +26,15 @@
 它不落盘的那次启动，这里的改动只活在内存里：本次运行插件照样按默认启用；下次启动重新加载配置后
 再加一次（幂等）。平台方在这期间关掉插件、或保存任何别的配置，都会触发正常落盘，「已经加过」的记录
 随之写进文件。
+
+## 删掉的内置插件
+
+`PLUGIN_ENABLED` 里残留的已删除内置插件键不会报错，只是不再生效。有顶替它的插件、而那个插件又没开时，
+启动时记一行 WARNING 提醒平台方手动打开（见 `REMOVED_BUILTIN_PLUGINS`）。这里**不替平台方打开**：
+顶替者的能力面可能更大（例如信息摄入除了搜索还能读任意网页），要不要开由平台方决定；残留的旧键也不动。
 """
 
-from typing import Any, List, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 from nekro_agent.core.logger import get_sub_logger
 
@@ -39,7 +45,31 @@ DEFAULT_ON_BUILTIN_PLUGINS: Tuple[str, ...] = (
     "Akiyo_dayo.message_recall",
     "Akiyo_dayo.affection_tools",
     "Akiyo_dayo.worldbook_tools",
+    "Akiyo_dayo.preset_switch",
+    "Akiyo_dayo.run_self_check",
+    "Akiyo_dayo.media_fetch",
+    "Akiyo_dayo.feed_watch",
+    "Akiyo_dayo.doc_reader",
 )
+
+# 已经删掉的内置插件键 -> (它原来的名字, 顶替它的插件键, 顶替插件的名字)
+REMOVED_BUILTIN_PLUGINS: Dict[str, Tuple[str, str, str]] = {
+    "KroMiose.google_search": ("Google搜索工具", "Akiyo_dayo.info_intake", "信息摄入"),
+}
+# 本进程里已经说过的提醒
+_notices_logged: Set[str] = set()
+
+
+def removed_builtin_plugin_notices(cfg: Any) -> List[str]:
+    """启用列表里还留着已删除的内置插件、顶替它的插件却没开时，给平台方的提醒（每条一句）"""
+    notices: List[str] = []
+    for old_key, (old_name, new_key, new_name) in REMOVED_BUILTIN_PLUGINS.items():
+        if old_key in cfg.PLUGIN_ENABLED and new_key not in cfg.PLUGIN_ENABLED:
+            notices.append(
+                f"内置插件「{old_name}」（{old_key}）已删除，配置里它的启用记录不再生效；"
+                f"对应功能改由「{new_name}」（{new_key}）提供，它默认关闭，需要的话请到插件管理里手动打开"
+            )
+    return notices
 
 
 def apply_default_on_plugins(cfg: Any, plugin_keys: Tuple[str, ...] = DEFAULT_ON_BUILTIN_PLUGINS) -> List[str]:
@@ -71,6 +101,16 @@ def apply_default_on_plugins_at_startup() -> None:
         newly_enabled = apply_default_on_plugins(config)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"应用插件默认启用失败（已忽略）: {exc}")
-        return
+        newly_enabled = []
     if newly_enabled:
         logger.info(f"新内置插件按默认启用: {', '.join(newly_enabled)}（随启动时的配置落盘写入配置文件）")
+    try:
+        notices = removed_builtin_plugin_notices(config)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"检查已删除的内置插件失败（已忽略）: {exc}")
+        return
+    # 一次启动里这个钩子会被调两遍（启动流程与 init_plugins 各一次）：同一句只说一次
+    for notice in notices:
+        if notice not in _notices_logged:
+            _notices_logged.add(notice)
+            logger.warning(notice)

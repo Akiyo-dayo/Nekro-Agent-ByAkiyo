@@ -314,7 +314,20 @@ export default function AtlasGraph<T extends AtlasGraphNodeData, C>({
           <CircularProgress size={28} />
         </Box>
       ) : !layout.nodes.length ? (
-        <Box sx={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', p: 2, cursor: 'default' }}>
+        // 空态盖满画布再居中：不靠文档流里的宽高（手机上原来会被挤到画布左边外面、截掉一半），
+        // border-box 让内边距算在画布里面
+        <Box
+          sx={{
+            position: 'absolute',
+            inset: 0,
+            boxSizing: 'border-box',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            p: 2,
+            cursor: 'default',
+          }}
+        >
           {empty}
         </Box>
       ) : (
@@ -481,7 +494,9 @@ export default function AtlasGraph<T extends AtlasGraphNodeData, C>({
                     y1={worldY(source.y)}
                     x2={worldX(target.x)}
                     y2={worldY(target.y)}
-                    stroke={`url(#memory-edge-gradient-${edge.id})`}
+                    // 配置给了颜色（例如更淡的派生关系）就用它，否则沿用两端节点光晕的渐变
+                    stroke={style.color ?? `url(#memory-edge-gradient-${edge.id})`}
+                    strokeOpacity={style.opacity}
                     strokeWidth={style.width * detailIntensity}
                     strokeDasharray={style.dash}
                   />

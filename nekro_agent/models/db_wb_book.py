@@ -17,6 +17,9 @@
 
 from tortoise import fields
 from tortoise.models import Model
+from tortoise.signals import pre_save
+
+from nekro_agent.models.nul_guard import strip_nul_before_save
 
 
 class DBWbBook(Model):
@@ -45,7 +48,7 @@ class DBWbBook(Model):
     vector_all = fields.BooleanField(default=False, description="本书全部非常驻条目都参与语义触发")
     vector_query_messages = fields.IntField(default=2, description="语义查询取最近几条非空消息，1 到 10")
     vector_max_entries = fields.IntField(default=5, description="本书每轮最多语义命中几条，1 到 20")
-    vector_threshold = fields.FloatField(default=0.25, description="语义相似度下限，0 到 1")
+    vector_threshold = fields.FloatField(default=0.55, description="语义相似度下限，0 到 1")
     ext = fields.JSONField(default=dict, description="导入时酒馆书级的其余字段，导出时还原")
     created_by = fields.CharField(max_length=64, default="", description="创建者用户名")
     updated_by = fields.CharField(max_length=64, default="", description="最后修改者用户名")
@@ -59,3 +62,7 @@ class DBWbBook(Model):
             ("scope_kind", "preset_id"),
             ("adapter_key", "instance_key", "person_account"),
         ]
+
+
+# PG 的 text / varchar / jsonb 不收 NUL；写入前统一剔除
+pre_save(DBWbBook)(strip_nul_before_save)

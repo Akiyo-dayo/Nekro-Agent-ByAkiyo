@@ -4,7 +4,9 @@
 所以每个限额都有写死的硬上限：`main.compute_limits` 在使用时把取值钳进 `HARD_RANGES`，
 而且实例覆盖只能收紧，取 `min(覆盖, 全局)`。
 两个例外：`FRAMES_PER_BATCH` 取 `max(覆盖, 全局)`（批越小请求越多，花的是平台方的模型费用，所以只许调大）；
-`ENABLE_SCENE_DETECTION` / `ENABLE_TRANSCRIPTION` 全局关着时实例开不了（转写会让音频离开本机，决定权在平台方）。
+`ENABLE_SCENE_DETECTION` / `ENABLE_TRANSCRIPTION` / `ENABLE_NATIVE_VIDEO` / `ENABLE_BILIBILI_SUBTITLES` 全局关着时实例开不了
+（转写与直传会让音频离开本机，直传还贵得多，决定权在平台方）。`OPENAI_NATIVE_VIDEO_MODE` 同理：全局是 `off` 时实例开不了，
+全局开着时实例只能关掉，不能换成另一种写法（写法要在中转站上实测，由平台方定）。
 不用 pydantic 的 `le=`：WebUI 写配置走 `setattr`，不校验，越界值落盘之后下次启动 `load_config` 抛异常，
 插件直接加载失败。钳制没有这个问题，租户把 `MAX_FRAMES` 写成 10000 拿到的也只是 64。
 
@@ -12,7 +14,7 @@
 别的实例还能不能用（与 `PLUGIN_CALL_TIMEOUT_SECONDS` 不标 overridable 同一条理由）。
 """
 
-from typing import Dict, Tuple
+from typing import Dict, Literal, Tuple
 
 from pydantic import Field
 
@@ -32,6 +34,10 @@ HARD_RANGES: Dict[str, Tuple[float, float]] = {
     "MAX_REDIRECTS": (0, 10),
     "SCENE_THRESHOLD": (0.01, 0.99),
     "MAX_TRANSCRIPT_CHARS": (100, 32000),
+    "NATIVE_VIDEO_MAX_DURATION_SECONDS": (1, 3600),
+    "NATIVE_VIDEO_MAX_SIZE_MB": (1, 512),
+    # 中转站的请求体通常有上限，base64 又膨胀约 4/3，所以比 Gemini 原生那条低得多
+    "OPENAI_NATIVE_VIDEO_MAX_SIZE_MB": (1, 20),
 }
 
 plugin = NekroPlugin(
@@ -141,13 +147,17 @@ class VideoAnalysisConfig(ConfigBase):
     TOTAL_TIMEOUT_SECONDS: int = Field(
         default=100,
         title="单次分析总超时 (秒)",
-        description="含下载、抽帧、转写与全部模型请求。实际取值不超过系统的沙盒超时减 10 秒：沙盒方法运行在沙盒容器的一次执行里，容器被杀之后结果无人接收",
+        description="含下载、抽帧、转写与全部模型请求。分析在后台进行，不受沙盒超时限制，硬上限 600 秒。"
+        "开着原视频直传时，直传最多占剩余时间的六成，并给失败后的抽帧至少留 45 秒；常分析几分钟长的视频时建议调大",
         json_schema_extra=ExtraField(
             overridable=True,
             i18n_title=i18n.i18n_text(zh_CN="单次分析总超时 (秒)", en_US="Total Timeout (s)"),
             i18n_description=i18n.i18n_text(
-                zh_CN="含下载、抽帧、转写与全部模型请求。实际取值不超过系统的沙盒超时减 10 秒：沙盒方法运行在沙盒容器的一次执行里，容器被杀之后结果无人接收",
-                en_US="Covers download, frame extraction, transcription and every model request. Capped at the sandbox timeout minus 10 s, because nobody receives the result once the sandbox container is gone",
+                zh_CN="含下载、抽帧、转写与全部模型请求。分析在后台进行，不受沙盒超时限制，硬上限 600 秒。"
+                "开着原视频直传时，直传最多占剩余时间的六成，并给失败后的抽帧至少留 45 秒；常分析几分钟长的视频时建议调大",
+                en_US="Covers download, frame extraction, transcription and every model request. Analysis runs in the background, so it is not limited by the sandbox timeout; hard ceiling 600 s. "
+                "With whole-video analysis on, that attempt gets at most 60% of the remaining time and leaves at least 45 s for the frame fallback; "
+                "raise this if you often analyze videos several minutes long",
             ),
         ).model_dump(),
     )
@@ -252,6 +262,121 @@ class VideoAnalysisConfig(ConfigBase):
             i18n_description=i18n.i18n_text(
                 zh_CN="进入汇总提示词的转写文本最多保留多少字符。硬上限 32000",
                 en_US="Most characters of the transcript kept for the summary prompt. Hard ceiling 32000",
+            ),
+        ).model_dump(),
+    )
+    ENABLE_NATIVE_VIDEO: bool = Field(
+        default=False,
+        title="Gemini 原生模型组直接看原视频",
+        description="视频分析模型组的接口格式是 Gemini 原生、且视频不超过下面两项限额时，把原视频（含音轨）直接交给模型，理解质量比抽帧好，"
+        "但费用高得多（约每秒 300 token，5 分钟约 9 万 token；默认 16 帧抽帧约 4 千）。默认关闭：打开后音轨会随视频发给该组的上游，"
+        "和音轨转写一样要平台方明确打开。直传失败自动改用抽帧。全局关闭时实例不能自行开启",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_title=i18n.i18n_text(
+                zh_CN="Gemini 原生模型组直接看原视频", en_US="Send Whole Video to Gemini-Native Groups"
+            ),
+            i18n_description=i18n.i18n_text(
+                zh_CN="视频分析模型组的接口格式是 Gemini 原生、且视频不超过下面两项限额时，把原视频（含音轨）直接交给模型，理解质量比抽帧好，"
+                "但费用高得多（约每秒 300 token，5 分钟约 9 万 token；默认 16 帧抽帧约 4 千）。默认关闭：打开后音轨会随视频发给该组的上游，"
+                "和音轨转写一样要平台方明确打开。直传失败自动改用抽帧。全局关闭时实例不能自行开启",
+                en_US="When the analysis model group uses the Gemini-native API format and the video is within the two limits below, the whole video "
+                "(audio included) goes to the model. Understanding is much better than with frames but it costs far more (about 300 tokens per second, "
+                "about 90k tokens for 5 minutes versus about 4k for the default 16 frames). Off by default: once on, the audio goes to that group's "
+                "upstream together with the video, so like transcription it has to be turned on explicitly by the platform. "
+                "Falls back to frames if it fails. An instance cannot turn it on while it is off globally",
+            ),
+        ).model_dump(),
+    )
+    NATIVE_VIDEO_MAX_DURATION_SECONDS: int = Field(
+        default=300,
+        title="直传视频时长上限 (秒)",
+        description="更长的视频改用抽帧。主要用来控制费用。硬上限 3600",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_title=i18n.i18n_text(zh_CN="直传视频时长上限 (秒)", en_US="Max Duration for Whole-Video Analysis (s)"),
+            i18n_description=i18n.i18n_text(
+                zh_CN="更长的视频改用抽帧。主要用来控制费用。硬上限 3600",
+                en_US="Longer videos use frames instead. Mainly a cost control. Hard ceiling 3600",
+            ),
+        ).model_dump(),
+    )
+    NATIVE_VIDEO_MAX_SIZE_MB: int = Field(
+        default=64,
+        title="直传视频大小上限 (MB)",
+        description="更大的视频改用抽帧。14 MB 以内随请求内联发送，更大的先传到上游的文件接口。硬上限 512",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_title=i18n.i18n_text(zh_CN="直传视频大小上限 (MB)", en_US="Max Size for Whole-Video Analysis (MB)"),
+            i18n_description=i18n.i18n_text(
+                zh_CN="更大的视频改用抽帧。14 MB 以内随请求内联发送，更大的先传到上游的文件接口。硬上限 512",
+                en_US="Larger videos use frames instead. Up to 14 MB is sent inline with the request; larger files go to the upstream file API first. Hard ceiling 512",
+            ),
+        ).model_dump(),
+    )
+    OPENAI_NATIVE_VIDEO_MODE: Literal["off", "image_url", "video_url"] = Field(
+        default="off",
+        title="OpenAI 兼容模型组直接看原视频",
+        description="视频分析模型组走 OpenAI 兼容格式（例如经中转站接 Gemini）时，把原视频以 data URL 内联进聊天请求。"
+        "off 为关闭；image_url 把视频放进 image_url 片段（有的中转站转 Gemini 时会原样带成视频）；"
+        "video_url 用非标准的 video_url 片段（有的平台认）。new-api 等常见中转站实测只认 video_url，"
+        "image_url 可能返回 400。OpenAI 接口官方不收视频，能不能过取决于中转站，"
+        "请先实测再开；不支持时每次会多一次失败请求，然后自动改用抽帧。时长上限与上面的直传时长共用。"
+        "全局关闭时实例不能自行开启，全局开启时实例只能关闭",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_title=i18n.i18n_text(
+                zh_CN="OpenAI 兼容模型组直接看原视频", en_US="Send Whole Video to OpenAI-Compatible Groups"
+            ),
+            i18n_description=i18n.i18n_text(
+                zh_CN="视频分析模型组走 OpenAI 兼容格式（例如经中转站接 Gemini）时，把原视频以 data URL 内联进聊天请求。"
+                "off 为关闭；image_url 把视频放进 image_url 片段（有的中转站转 Gemini 时会原样带成视频）；"
+                "video_url 用非标准的 video_url 片段（有的平台认）。new-api 等常见中转站实测只认 video_url，"
+                "image_url 可能返回 400。OpenAI 接口官方不收视频，能不能过取决于中转站，"
+                "请先实测再开；不支持时每次会多一次失败请求，然后自动改用抽帧。时长上限与上面的直传时长共用。"
+                "全局关闭时实例不能自行开启，全局开启时实例只能关闭",
+                en_US="When the analysis model group uses the OpenAI-compatible format (for example Gemini behind a relay), the whole "
+                "video is inlined into the chat request as a data URL. off disables it; image_url puts the video in an image_url "
+                "part (some relays pass it on to Gemini as video); video_url uses the non-standard video_url part (some platforms "
+                "accept it). In testing, common relays such as new-api only accept video_url; image_url may return 400. "
+                "The OpenAI API has no official video input, so whether it works depends on the relay: test before "
+                "enabling. If it is not supported, each analysis costs one extra failed request and then falls back to frames. "
+                "Shares the duration limit above. An instance cannot turn it on while it is off globally, and can only turn it off "
+                "while it is on",
+            ),
+        ).model_dump(),
+    )
+    OPENAI_NATIVE_VIDEO_MAX_SIZE_MB: int = Field(
+        default=14,
+        title="OpenAI 兼容直传大小上限 (MB)",
+        description="更大的视频改用抽帧。没有文件接口，只能内联；中转站的请求体通常有上限，base64 还会膨胀约 4/3。硬上限 20",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_title=i18n.i18n_text(
+                zh_CN="OpenAI 兼容直传大小上限 (MB)", en_US="Max Size for OpenAI-Compatible Whole-Video Analysis (MB)"
+            ),
+            i18n_description=i18n.i18n_text(
+                zh_CN="更大的视频改用抽帧。没有文件接口，只能内联；中转站的请求体通常有上限，base64 还会膨胀约 4/3。硬上限 20",
+                en_US="Larger videos use frames instead. There is no file API on this path, so the video is always inlined; relays "
+                "usually cap the request body and base64 adds about a third. Hard ceiling 20",
+            ),
+        ).model_dump(),
+    )
+    ENABLE_BILIBILI_SUBTITLES: bool = Field(
+        default=True,
+        title="B 站视频优先用字幕",
+        description="B 站视频链接先用公开接口取官方字幕或 AI 字幕（不登录），拿到就代替音轨转写；拿不到时音轨照转写开关处理，转写关着就只看画面。"
+        "实测不登录时 B 站多半不给字幕，要听视频里说了什么，请开音轨转写或用原视频直传。全局关闭时实例不能自行开启",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_title=i18n.i18n_text(zh_CN="B 站视频优先用字幕", en_US="Prefer Bilibili Subtitles"),
+            i18n_description=i18n.i18n_text(
+                zh_CN="B 站视频链接先用公开接口取官方字幕或 AI 字幕（不登录），拿到就代替音轨转写；拿不到时音轨照转写开关处理，转写关着就只看画面。"
+                "实测不登录时 B 站多半不给字幕，要听视频里说了什么，请开音轨转写或用原视频直传。全局关闭时实例不能自行开启",
+                en_US="For Bilibili video links, official or AI subtitles are fetched from the public API (no login) and used instead of audio "
+                "transcription; if none are returned, the audio follows the transcription switch, and with transcription off only the frames are "
+                "analyzed. In practice Bilibili rarely returns subtitles without a login, so to hear what is said, turn on transcription or use "
+                "whole-video analysis. An instance cannot turn it on while it is off globally",
             ),
         ).model_dump(),
     )

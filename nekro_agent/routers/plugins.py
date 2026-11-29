@@ -513,6 +513,13 @@ async def set_plugin_scope(
     if not scope_key:
         raise ValidationError(reason="作用域标识不能为空")
 
+    if scope == OverrideScope.SESSION:
+        # 后台对本频道这个插件表了态（开、关、清掉都算）：从管理类工具「聊天里关掉的」记录里删掉它，
+        # 之后这一格归后台管，聊天里开不了后台定的「关」。先删记录再写覆盖，见 `forget_chat_disabled`
+        from nekro_agent.services.admin_tools.plugin_toggle import forget_chat_disabled
+
+        await forget_chat_disabled(chat_key, plugin_key)
+
     success, error = await set_plugin_scope_override(scope, scope_key, plugin_key, body.enabled)
     if not success:
         raise ValidationError(reason=error or "插件作用域覆盖设置失败")
@@ -549,7 +556,7 @@ async def _plugin_instance_config_view(user: DBUser, plugin_key: str, instance_k
         raise PluginNotFoundError(plugin_id=plugin_key)
     if get_tenant_scope(user) is not None:
         # 这里解析出来的是「全局值 + 本实例覆盖」，**未被覆盖的凭据字段回落的正是平台方
-        # 全局配好的真实 Key**（`google_search` 的 API_KEY/CX、`github` 的 TOKEN 都是
+        # 全局配好的真实 Key**（`info_intake` 的 TAVILY_API_KEY、`github` 的 TOKEN 都是
         # `is_secret=True` 的字段）。作用域守卫只挡得住「读别人的实例」，挡不住
         # 「从自己的实例里读平台方的 Key」，所以读侧必须再脱敏一层。
         configs = _mask_config_items(configs)

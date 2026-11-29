@@ -395,10 +395,13 @@
       "rpWhere": {
         "system": "系统提示词",
         "tail": "聊天记录后",
+        "messageUser": "聊天记录后，单独一条 user 消息",
+        "messageAssistant": "聊天记录后，单独一条 assistant 消息",
         "depth": "深度 {{depth}}"
       },
       "rpEmpty": "这份预设没有产出任何段落",
-      "rpPrefill": "预填：这一版不发送",
+      "rpPrefill": "预填：作为一条 assistant 消息发出，后面补一句让模型另起一条回复（不续写）",
+      "rpPrefillNotSent": "预填：这一次没有发送",
       "rpInactive": {
         "slots_off": "这个频道没有打开『启用高级提示词槽位』，预设不会生效",
         "tavern_off": "这个频道的人设没有走酒馆兼容运行时，预设不会生效",
@@ -420,6 +423,7 @@
       "sourceSystem": "系统提示词",
       "sourceExample": "示例对话 #{{n}}",
       "sourceHistory": "聊天记录",
+      "sourcePreset": "角色扮演预设（聊天记录后）",
       "messageRole": "角色：{{role}}",
       "messageChars": "{{count}} 字",
       "expand": "展开",

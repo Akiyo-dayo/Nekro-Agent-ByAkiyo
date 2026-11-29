@@ -1,19 +1,18 @@
 import { Box, ButtonBase, Chip, Stack, Typography } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
-import { useState, type ReactNode } from 'react'
+import { type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router-dom'
 import AutoAwesomeRoundedIcon from '@mui/icons-material/AutoAwesomeRounded'
 import MoneyOffRoundedIcon from '@mui/icons-material/MoneyOffRounded'
 import OpenInNewIcon from '@mui/icons-material/OpenInNew'
-import PersonOutlineIcon from '@mui/icons-material/PersonOutline'
 import PushPinRoundedIcon from '@mui/icons-material/PushPinRounded'
 import VerifiedUserRoundedIcon from '@mui/icons-material/VerifiedUserRounded'
 import WarningAmberRoundedIcon from '@mui/icons-material/WarningAmberRounded'
 import ActionButton from '../common/ActionButton'
 import StatusChip from '../common/StatusChip'
 import { ThemedTooltip } from '../common/ThemedTooltip'
-import PersonCardDrawer from '../person/PersonCardDrawer'
+import PersonCardButton from '../person/PersonCardButton'
 import { worldbookBookPath } from '../../router/routes'
 import type {
   WorldbookGraphNode,
@@ -89,13 +88,10 @@ export default function WorldbookGraphPanel({
 }: WorldbookGraphPanelProps) {
   const theme = useTheme()
   const { t } = useTranslation('worldbook')
-  const { t: tPerson } = useTranslation('person')
   const navigate = useNavigate()
-  const [cardAccount, setCardAccount] = useState<string | null>(null)
 
   const adapterKey = scope.adapter_key ?? ''
   const instanceKey = scope.instance_key ?? ''
-  const canOpenCard = Boolean(adapterKey && instanceKey)
 
   const kindLabel = t(`graph.kind.${node.memory_type}`, { defaultValue: node.memory_type })
   const scopeKind = metaText(node, 'scope_kind')
@@ -158,6 +154,25 @@ export default function WorldbookGraphPanel({
         ))}
       </Stack>
     )
+
+  /**
+   * 和这一条有「语义相近」边的条目，按相似度降序：边上的 `weight` 就是相似度
+   */
+  const semanticNeighbours = () => {
+    const edges = graph?.edges ?? []
+    const rows: { node: WorldbookGraphNode; score: number }[] = []
+    for (const edge of edges) {
+      if (edge.edge_type !== 'semantic_neighbor') continue
+      let otherId: string | null = null
+      if (edge.source === node.id) otherId = edge.target
+      else if (edge.target === node.id) otherId = edge.source
+      if (!otherId) continue
+      const other = nodeById.get(otherId)
+      if (!other || other.memory_type !== 'entry') continue
+      rows.push({ node: other, score: edge.weight })
+    }
+    return rows.sort((left, right) => right.score - left.score)
+  }
 
   const renderBook = () => (
     <Stack spacing={1.25}>
@@ -223,6 +238,7 @@ export default function WorldbookGraphPanel({
 
   const renderEntry = () => {
     const bookId = metaNumber(node, 'book_id')
+    const similarRows = semanticNeighbours()
     const keys = Array.isArray(node.metadata.keys) ? node.metadata.keys : []
     const flags = [
       { key: 'constant', label: t('graph.flags.constant'), icon: <PushPinRoundedIcon fontSize="small" />, on: metaBool(node, 'constant') },
@@ -339,6 +355,37 @@ export default function WorldbookGraphPanel({
           {neighbourList(referenceNeighbours('incoming'))}
         </Box>
 
+        {similarRows.length > 0 && (
+          <Box>
+            <SectionTitle>{t('graph.panel.semanticNeighbours')}</SectionTitle>
+            <Stack spacing={0.25}>
+              {similarRows.map(row => (
+                <ButtonBase
+                  key={row.node.id}
+                  onClick={() => onSelect(row.node.id)}
+                  sx={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 1,
+                    px: 0.5,
+                    py: 0.35,
+                    borderRadius: 1,
+                    textAlign: 'left',
+                    '&:hover': { bgcolor: 'action.hover' },
+                  }}
+                >
+                  <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0 }}>
+                    {row.node.label}
+                  </Typography>
+                  <Typography variant="caption" sx={{ color: 'text.secondary', fontVariantNumeric: 'tabular-nums' }}>
+                    {row.score.toFixed(2)}
+                  </Typography>
+                </ButtonBase>
+              ))}
+            </Stack>
+          </Box>
+        )}
+
         <ActionButton
           tone="secondary"
           size="small"
@@ -379,16 +426,14 @@ export default function WorldbookGraphPanel({
             </Stack>
           )}
         </Box>
-        {node.memory_type === 'person' && canOpenCard && (
-          <ActionButton
-            tone="ghost"
-            size="small"
-            startIcon={<PersonOutlineIcon fontSize="small" />}
-            onClick={() => setCardAccount(personAccount)}
-            disabled={!personAccount}
-          >
-            {tPerson('open')}
-          </ActionButton>
+        {node.memory_type === 'person' && personAccount && (
+          <PersonCardButton
+            account={personAccount}
+            scopeAdapterKey={adapterKey}
+            scopeInstanceKey={instanceKey}
+            instances={node.metadata.instances}
+            variant="button"
+          />
         )}
       </Stack>
     )
@@ -414,15 +459,6 @@ export default function WorldbookGraphPanel({
             ? renderEntry()
             : renderBinding()}
       </Stack>
-      {canOpenCard && (
-        <PersonCardDrawer
-          open={cardAccount !== null}
-          onClose={() => setCardAccount(null)}
-          adapterKey={adapterKey}
-          instanceKey={instanceKey}
-          account={cardAccount ?? ''}
-        />
-      )}
     </>
   )
 }

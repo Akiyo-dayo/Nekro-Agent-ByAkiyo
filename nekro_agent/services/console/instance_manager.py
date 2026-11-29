@@ -42,6 +42,7 @@ from tortoise.functions import Count, Max
 from tortoise.timezone import now as db_now
 from tortoise.transactions import in_transaction
 
+from nekro_agent.adapters.onebot_v11.core.channel import ADAPTER_KEY as ONEBOT_ADAPTER_KEY
 from nekro_agent.adapters.onebot_v11.core.channel import is_valid_instance_key
 from nekro_agent.adapters.onebot_v11.core.instance import clear_instance_cache
 from nekro_agent.core.logger import get_sub_logger
@@ -706,6 +707,8 @@ async def claim_instance(instance: DBAdapterInstance, display_name: str) -> DBAd
     from nekro_agent.adapters.onebot_v11.core.access_token import schedule_live_connection_revalidation
 
     schedule_live_connection_revalidation()
+    # 令牌相同、握手却不是凭「已认领的这个实例」的连接，超级用户命令要重连一次才生效：主动断开让它重连
+    request_protocol_reconnect(claimed)
     return claimed
 
 
@@ -725,6 +728,8 @@ class InstanceAdoptOutcome(NamedTuple):
     migration: Optional[InstanceMigrationOutcome]
     account_moved: bool
     source_archived: bool
+    reconnect_requested: int = 0
+    """为让绑定生效而断开、等协议端重连的在线连接条数（见 `request_protocol_reconnect`）"""
 
 
 async def assert_account_can_move_to(source: DBAdapterInstance, target: DBAdapterInstance) -> None:
@@ -884,6 +889,7 @@ async def adopt_unclaimed_instance(
         )
 
     account_moved = False
+    reconnect_requested = 0
     if account and target.provider_account_id.strip() != account:
         async with in_transaction():
             source.provider_account_id = ""
@@ -896,10 +902,11 @@ async def adopt_unclaimed_instance(
         clear_instance_cache()
         _warn_if_adoption_changes_the_expected_token(source, target, account)
         # 出示的令牌与目标实例要求的不同 → 旧连接已被上面的复核断开（要按新绑定重连）；
-        # 相同则不断开，但超级用户命令仍要重连一次才在该实例上生效（#98 的规则，不变）
-        logger.warning(
-            f"账号 {account} 已并入 {target.instance_key}：握手出示的令牌与目标实例要求的不同时旧连接会被断开、"
-            "要按新绑定重连；相同则连接保留，但超级用户命令仍要重连一次才在该实例上生效",
+        # 相同则之前连接保留、超级用户命令要等协议端哪天自己重连才生效，界面上还不说。
+        # 现在主动断开让它重连（判据与超级用户判定同一份，凭目标实例握手的连接不动）
+        reconnect_requested = request_protocol_reconnect(target)
+        logger.info(
+            f"账号 {account} 已并入 {target.instance_key}，断开 {reconnect_requested} 条握手不是凭该实例的在线连接让协议端重连",
         )
 
     if target.enabled:
@@ -921,7 +928,30 @@ async def adopt_unclaimed_instance(
         migration=migration,
         account_moved=account_moved,
         source_archived=True,
+        reconnect_requested=reconnect_requested,
     )
+
+
+def request_protocol_reconnect(instance: DBAdapterInstance) -> int:
+    """账号刚落到这个实例上（认领 / 并入 / 扫码回写）：让握手不是凭它的在线连接断开重连，返回断开条数
+
+    超级用户的来源判定看握手记录，握手时账号还没绑到这个实例的连接在绑定之后照样判不可信，要重连一次才生效。
+    判据与执行在 `adapters/onebot_v11/core/access_token.py:request_reconnect_for_binding`。
+
+    只对平台方名下的 OneBot 实例做：租户实例上的超级用户来源恒不可信，断了也改变不了什么。
+    **出任何岔子都只记日志**：它是认领 / 回写的附带动作，不能让主操作失败。
+    """
+    account = instance.provider_account_id.strip()
+    if instance.adapter_key != ONEBOT_ADAPTER_KEY or not account or instance.tenant_id is not None:
+        return 0
+    try:
+        from nekro_agent.adapters.onebot_v11.core.access_token import request_reconnect_for_binding
+        from nekro_agent.services.console.container_manager import resolve_access_token
+
+        return request_reconnect_for_binding(account, instance.instance_key, resolve_access_token(instance))
+    except Exception as e:  # noqa: BLE001 - 见 docstring
+        logger.warning(f"让账号 {account} 的协议端重连失败（不影响绑定本身，协议端下次重连后生效）: {type(e).__name__}: {e}")
+        return 0
 
 
 async def claim_unclaimed_as_new_instance(
@@ -1316,6 +1346,11 @@ async def purge_instance(instance: DBAdapterInstance) -> Dict[str, int]:
     await _disconnect_instance_mailboxes(instance, email_runtime)
     attachment_cleanup = await email_account_service.plan_attachment_cleanup(email_rows)
 
+    # 内置 NapCat 要在删行**之前**停下：之前是先提交删除、提交之后才回收容器，NapCat 恰好在这一秒里
+    # 重连，账号查不到任何实例，又被自动登记成一行新的待认领实例（实测出现过）
+    if had_builtin_container:
+        await _stop_builtin_container_before_purge(instance)
+
     async with in_transaction():
         ssh_credential_rows = await DBWsSshCredential.filter(
             adapter_key=instance.adapter_key,
@@ -1674,6 +1709,29 @@ def revoke_platform_share_for_instance(adapter_key: str, instance_key: str) -> i
     from nekro_agent.services.email_accounts import rewrite_platform_share_instances
 
     return rewrite_platform_share_instances(f"{adapter_key}:{instance_key}", None)
+
+
+PURGE_STOP_TIMEOUT_SECONDS = 30.0
+"""彻底删除前停 NapCat 容器的总时限：停不下来就照常删（再由提交后的回收兜底），不能让删除卡住"""
+
+
+async def _stop_builtin_container_before_purge(instance: DBAdapterInstance) -> None:
+    """彻底删除内置 NapCat 实例之前先把它的容器停下来，免得删行与回收之间那一下重连再登记出一行待认领
+
+    停下来的容器提交之后照常由 `_reclaim_purged_instance_container` 删掉。容器本来就不存在（从没建过、
+    已经删了）是正常路径；停不下来只记 WARNING、照常删除——竞态窗口仍在，但不该因此让删除失败。
+    删除后面的步骤如果失败、实例没删掉，容器就停在那里，在实例页点「启动」即可。
+    """
+    from nekro_agent.services.console.container_manager import stop_container
+
+    try:
+        await asyncio.wait_for(stop_container(instance, timeout=10), timeout=PURGE_STOP_TIMEOUT_SECONDS)
+    except NotFoundError:
+        return
+    except Exception as e:  # noqa: BLE001 - 见 docstring
+        logger.warning(f"彻底删除实例 {instance.instance_key} 前停止 NapCat 容器失败，照常删除: {type(e).__name__}: {e}")
+        return
+    logger.info(f"彻底删除实例 {instance.instance_key} 前已停止它的 NapCat 容器")
 
 
 async def _reclaim_purged_instance_container(instance_key: str, *, had_builtin_container: bool) -> None:

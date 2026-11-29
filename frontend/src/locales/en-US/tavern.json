@@ -395,10 +395,13 @@
       "rpWhere": {
         "system": "System prompt",
         "tail": "After chat history",
+        "messageUser": "After chat history, as a separate user message",
+        "messageAssistant": "After chat history, as a separate assistant message",
         "depth": "Depth {{depth}}"
       },
       "rpEmpty": "This preset produced no segments",
-      "rpPrefill": "Prefill: not sent in this version",
+      "rpPrefill": "Prefill: sent as an assistant message, followed by a line asking the model to start a new reply (not continued)",
+      "rpPrefillNotSent": "Prefill: not sent this time",
       "rpInactive": {
         "slots_off": "This channel has not enabled \"Advanced prompt slots\", so the preset will not take effect",
         "tavern_off": "This channel's persona does not use the Tavern-compatible runtime, so the preset will not take effect",
@@ -420,6 +423,7 @@
       "sourceSystem": "System prompt",
       "sourceExample": "Example #{{n}}",
       "sourceHistory": "Chat history",
+      "sourcePreset": "Roleplay preset (after chat history)",
       "messageRole": "Role: {{role}}",
       "messageChars": "{{count}} chars",
       "expand": "Expand",

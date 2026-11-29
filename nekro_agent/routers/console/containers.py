@@ -11,7 +11,7 @@
 | 档 | 端点 | 要求 |
 |---|---|---|
 | 宿主资源分配 | `create` / `start` / `stop` / `delete` / `network-config` 读写 | `Role.Super` |
-| 协议端自助运维 | `container` 读 / `restart` / `qrcode` / `quick-login` | `Role.Admin` + 归属校验 |
+| 协议端自助运维 | `container` 读 / `restart` / `qrcode`（含 `qrcode/refresh`）/ `quick-login` | `Role.Admin` + 归属校验 |
 
 第二档的边界：租户**最多能「重启自己的 NapCat」**，
 且必须由后端校验该容器确实属于该租户。此前整族 11 个端点全是 `Role.Super`，于是
@@ -219,6 +219,21 @@ async def get_login_qrcode(
     """
     instance = await _resolve_accessible_instance(_current_user, instance_key)
     return await container_manager.get_login_qrcode(instance)
+
+
+@router.post("/{instance_key}/container/qrcode/refresh", summary="让 NapCat 重新出码")
+@require_role(Role.Admin)
+async def refresh_login_qrcode(
+    instance_key: str,
+    _current_user: DBUser = Depends(get_current_active_user),
+) -> ActionOkResponse:
+    """NapCat 换了几次码没人扫就会停下来：先请 WebUI 重新出码，不行就重启容器重走登录流程
+
+    与扫码、重启同档（`Role.Admin` + 归属校验）：它能做到的最多就是「重启自己的 NapCat」。
+    """
+    instance = await _resolve_accessible_instance(_current_user, instance_key)
+    message = await container_manager.refresh_login_qrcode(instance)
+    return ActionOkResponse(message=message)
 
 
 @router.post("/{instance_key}/container/quick-login", summary="快速登录")

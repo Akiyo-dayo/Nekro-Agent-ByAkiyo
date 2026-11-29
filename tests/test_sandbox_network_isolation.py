@@ -20,8 +20,9 @@
 真实 iptables 交互不在这里覆盖（单测不调真命令），由 Linux 环境实测负责。
 """
 
+import ipaddress
 import shlex
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import pytest
 
@@ -29,6 +30,8 @@ from nekro_agent.services.sandbox.network_guard import (
     BLOCKED_IPV4_CIDRS,
     BLOCKED_IPV6_CIDRS,
     INPUT_CHAIN,
+    METADATA_IPV4_CIDRS,
+    METADATA_IPV6_CIDRS,
     AddressFamily,
     IptablesRule,
     MarkedRuleSummary,
@@ -86,6 +89,58 @@ def _is_accept_on_port(rule: IptablesRule, protocol: str, port: str) -> bool:
     return rule.args[-1] == "ACCEPT" and _option(rule, "-p") == protocol and _option(rule, "--dport") == port
 
 
+def _is_internal_drop(rule: IptablesRule) -> bool:
+    """内网 DROP（不含刻意排在所有 RPC 例外之前的元数据封锁）"""
+    metadata = (*METADATA_IPV4_CIDRS, *METADATA_IPV6_CIDRS)
+    return rule.args[-1] == "DROP" and _option(rule, "-d") not in metadata
+
+
+def _forward_verdict(
+    rules: Sequence[IptablesRule],
+    *,
+    dst: str,
+    dport: int,
+    proto: str = "tcp",
+    src: str = "172.28.0.5",
+    dnat_from: Optional[Tuple[str, int]] = None,
+) -> str:
+    """按安装顺序 first-match 走一遍转发链，判一个沙盒新建连接的结局；都不命中时为 RETURN
+
+    只认本模块用到的匹配项（-i / -s / -d / -p / --dport / --ctstate / --ctorigdst / --ctorigdstport）。
+    `dnat_from` 给出时表示这条连接在 nat PREROUTING 被 DNAT 过：(原始目的地址, 原始目的端口)，
+    `dst` / `dport` 是改写后的目的地；没给时原始目的就是实际目的。
+    """
+    orig_dst, orig_dport = dnat_from if dnat_from else (dst, dport)
+    states = {"NEW", "DNAT"} if dnat_from else {"NEW"}
+    for rule in rules:
+        args = rule.args
+        if _option(rule, "-i") not in ("", "nekro-sbx0"):
+            continue
+        source = _option(rule, "-s")
+        if source and ipaddress.ip_address(src) not in ipaddress.ip_network(source):
+            continue
+        destination = _option(rule, "-d")
+        if destination and ipaddress.ip_address(dst) not in ipaddress.ip_network(destination, strict=False):
+            continue
+        protocol = _option(rule, "-p")
+        if protocol and protocol != proto:
+            continue
+        port = _option(rule, "--dport")
+        if port and int(port) != dport:
+            continue
+        ctstate = _option(rule, "--ctstate")
+        if ctstate and not states & set(ctstate.split(",")):
+            continue
+        ctorigdst = _option(rule, "--ctorigdst")
+        if ctorigdst and ipaddress.ip_address(orig_dst) not in ipaddress.ip_network(ctorigdst, strict=False):
+            continue
+        original_port = _option(rule, "--ctorigdstport")
+        if original_port and int(original_port) != orig_dport:
+            continue
+        return args[-1]
+    return "RETURN"
+
+
 class TestForwardChainRules:
     """转发方向：黑名单切断内网，公网保持可达"""
 
@@ -103,9 +158,10 @@ class TestForwardChainRules:
         rules = _chain_rules(build_isolation_rules(SPEC, "ipv4", FORWARD_CHAIN), FORWARD_CHAIN)
         assert any(_is_drop_to(rule, "169.254.0.0/16") for rule in rules)
 
-    def test_rpc_accept_precedes_every_drop(self) -> None:
+    def test_rpc_accept_precedes_every_internal_drop(self) -> None:
+        """RPC 例外要排在内网 DROP 之前；只有元数据封锁刻意排在它前面"""
         rules = _chain_rules(build_isolation_rules(SPEC, "ipv4", FORWARD_CHAIN), FORWARD_CHAIN)
-        first_drop = _index_of(rules, lambda rule: rule.args[-1] == "DROP")
+        first_drop = _index_of(rules, _is_internal_drop)
         for address, port in SPEC.rpc_endpoints:
             accept_index = _index_of(
                 rules,
@@ -121,16 +177,45 @@ class TestForwardChainRules:
         的包，只按目的地址放行会把它丢掉，整个沙盒功能瘫痪（已在 Linux 上实测复现）。
         因此必须按 conntrack 记录的原始目的端口放行。"""
         rules = _chain_rules(build_isolation_rules(SPEC, "ipv4", FORWARD_CHAIN), FORWARD_CHAIN)
-        first_drop = _index_of(rules, lambda rule: rule.args[-1] == "DROP")
+        first_drop = _index_of(rules, _is_internal_drop)
         index = _index_of(
             rules,
             lambda rule: _option(rule, "--ctorigdstport") == "8021" and rule.args[-1] == "ACCEPT",
         )
         assert index < first_drop
 
-    def test_dnat_exception_is_emitted_once_per_port(self) -> None:
+    def test_dnat_exception_is_emitted_once_per_endpoint(self) -> None:
         rules = _chain_rules(build_isolation_rules(SPEC, "ipv4", FORWARD_CHAIN), FORWARD_CHAIN)
-        assert len([rule for rule in rules if _option(rule, "--ctorigdstport") == "8021"]) == 1
+        dnat = [rule for rule in rules if _option(rule, "--ctorigdstport") == "8021"]
+        assert sorted(_option(rule, "--ctorigdst") for rule in dnat) == sorted(a for a, _ in SPEC.rpc_endpoints)
+
+    @pytest.mark.parametrize("family", ["ipv4", "ipv6"])
+    def test_dnat_exception_requires_the_dnat_state(self, family: AddressFamily) -> None:
+        """没经过 DNAT 的连接，原始目的端口就是实际目的端口：不要求 DNAT 状态等于按端口放行任意内网主机"""
+        rules = _chain_rules(build_isolation_rules(SPEC, family, FORWARD_CHAIN), FORWARD_CHAIN)
+        dnat = [rule for rule in rules if _option(rule, "--ctorigdstport")]
+        assert dnat
+        for rule in dnat:
+            assert _option(rule, "--ctstate") == "DNAT", rule.args
+
+    @pytest.mark.parametrize("family", ["ipv4", "ipv6"])
+    def test_metadata_is_dropped_before_every_rpc_exception(self, family: AddressFamily) -> None:
+        rules = _chain_rules(build_isolation_rules(SPEC, family, FORWARD_CHAIN), FORWARD_CHAIN)
+        metadata = METADATA_IPV4_CIDRS if family == "ipv4" else METADATA_IPV6_CIDRS
+        rpc_indexes = [
+            index
+            for index, rule in enumerate(rules)
+            if rule.args[-1] == "ACCEPT" and (_option(rule, "--ctorigdstport") or _option(rule, "--dport") == "8021")
+        ]
+        assert rpc_indexes
+        for cidr in metadata:
+            drop_index = _index_of(rules, lambda rule, cidr=cidr: _is_drop_to(rule, cidr))
+            assert drop_index < min(rpc_indexes), f"{cidr} 的 DROP 排在 RPC 例外之后"
+
+    def test_dns_still_reaches_a_resolver_on_the_metadata_address(self) -> None:
+        """GCP 的解析器就是 169.254.169.254:53：DNS 例外要排在元数据封锁之前"""
+        rules = _chain_rules(build_isolation_rules(SPEC, "ipv4", FORWARD_CHAIN), FORWARD_CHAIN)
+        assert _forward_verdict(rules, dst="169.254.169.254", dport=53, proto="udp") == "ACCEPT"
 
     def test_dns_accept_precedes_every_drop(self) -> None:
         rules = _chain_rules(build_isolation_rules(SPEC, "ipv4", FORWARD_CHAIN), FORWARD_CHAIN)
@@ -167,6 +252,78 @@ class TestForwardChainRules:
         for rule in build_isolation_rules(spec, "ipv4", FORWARD_CHAIN):
             assert "-s" not in rule.args
             assert rule.args[:2] == ("-i", "nekro-sbx0")
+
+
+def _rules_for_port(rpc_port: int) -> List[IptablesRule]:
+    spec = SandboxNetworkSpec(
+        bridge_interface="nekro-sbx0",
+        ipv4_subnet="172.28.0.0/16",
+        rpc_endpoints=(("172.28.0.1", rpc_port), ("172.17.0.1", rpc_port)),
+        marker=MARKER,
+    )
+    return _chain_rules(build_isolation_rules(spec, "ipv4", FORWARD_CHAIN), FORWARD_CHAIN)
+
+
+class TestForwardChainVerdicts:
+    """按安装顺序 first-match 判沙盒新建连接的结局
+
+    RPC 端口例外只该放行「发往回调端点地址、被 DNAT 到 NA 容器」的回调；没经过 DNAT 的连接，
+    原始目的端口就是实际目的端口，只按端口放行会把任意内网主机的同号端口放出去，
+    回调端口配成 80/443 时还包括元数据服务。
+    """
+
+    def test_other_ports_on_the_lan_are_dropped(self) -> None:
+        rules = _rules_for_port(8021)
+        assert _forward_verdict(rules, dst="10.0.0.5", dport=22) == "DROP"
+        assert _forward_verdict(rules, dst="192.168.1.10", dport=8022) == "DROP"
+        assert _forward_verdict(rules, dst="169.254.169.254", dport=80) == "DROP"
+
+    @pytest.mark.parametrize(
+        ("rpc_port", "dst"),
+        [
+            pytest.param(8021, "10.0.0.5", id="default-port-lan-host"),
+            pytest.param(8021, "192.168.1.10", id="default-port-home-lan"),
+            pytest.param(8021, "172.20.0.3", id="default-port-other-docker-network"),
+            pytest.param(80, "169.254.169.254", id="port-80-cloud-metadata"),
+            pytest.param(443, "10.0.0.8", id="port-443-intranet-https"),
+        ],
+    )
+    def test_rpc_port_does_not_open_internal_destinations(self, rpc_port: int, dst: str) -> None:
+        assert _forward_verdict(_rules_for_port(rpc_port), dst=dst, dport=rpc_port) == "DROP"
+
+    @pytest.mark.parametrize("gateway", ["172.28.0.1", "172.17.0.1"])
+    def test_callback_dnat_to_the_na_container_is_accepted(self, gateway: str) -> None:
+        """标准 compose 部署：沙盒连「宿主网关:8021」，被 DNAT 到 NA 容器的 172.x 地址"""
+        rules = _rules_for_port(8021)
+        verdict = _forward_verdict(rules, dst="172.18.0.3", dport=8021, dnat_from=(gateway, 8021))
+        assert verdict == "ACCEPT"
+
+    def test_callback_on_port_80_still_works_while_metadata_stays_cut(self) -> None:
+        rules = _rules_for_port(80)
+        assert _forward_verdict(rules, dst="172.18.0.3", dport=80, dnat_from=("172.28.0.1", 80)) == "ACCEPT"
+        assert _forward_verdict(rules, dst="169.254.169.254", dport=80) == "DROP"
+
+    def test_dnat_from_a_non_endpoint_address_is_not_accepted(self) -> None:
+        """别的来源的 DNAT（原始目的地不是回调端点）不能借这条例外进内网"""
+        rules = _rules_for_port(8021)
+        assert _forward_verdict(rules, dst="10.0.0.9", dport=8021, dnat_from=("10.0.0.5", 8021)) == "DROP"
+
+    def test_dnat_into_the_metadata_range_is_dropped(self) -> None:
+        """即使原始目的地是回调端点，被改写到元数据地址的连接也越不过元数据封锁"""
+        rules = _rules_for_port(80)
+        assert _forward_verdict(rules, dst="169.254.169.254", dport=80, dnat_from=("172.28.0.1", 80)) == "DROP"
+
+    def test_direct_callback_to_a_lan_reverse_proxy_is_accepted(self) -> None:
+        """回调地址直接指向内网反向代理时不经过 DNAT，靠按目的地址放行的那条"""
+        spec = SandboxNetworkSpec(
+            bridge_interface="nekro-sbx0",
+            ipv4_subnet="172.28.0.0/16",
+            rpc_endpoints=(("10.0.0.7", 443), ("172.28.0.1", 443)),
+            marker=MARKER,
+        )
+        rules = _chain_rules(build_isolation_rules(spec, "ipv4", FORWARD_CHAIN), FORWARD_CHAIN)
+        assert _forward_verdict(rules, dst="10.0.0.7", dport=443) == "ACCEPT"
+        assert _forward_verdict(rules, dst="10.0.0.8", dport=443) == "DROP"
 
 
 class TestHostInputRules:

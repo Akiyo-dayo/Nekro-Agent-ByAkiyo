@@ -141,6 +141,10 @@ export interface StatePersonItem {
   domain_group_id: number
   version: number
   update_time: string | null
+  /** 只在 `with_data=true` 时出现：这一份档案的值 */
+  data?: Record<string, unknown>
+  /** 只在 `with_data=true` 时出现：人设名；`preset_id` 为 0 或人设已删时是空串 */
+  preset_name?: string
 }
 
 export interface StatePersonDetail {
@@ -161,12 +165,8 @@ export interface StatePersonQuery {
   uid?: string
   page?: number
   size?: number
-}
-
-export interface StatePersonLookupQuery {
-  preset_id: number
-  uid: string
-  domain_group_id: number
+  /** 让每一行带上档案值与值人设名；列表页不需要，人物卡要 */
+  with_data?: boolean
 }
 
 /** 改动类接口只回编号与新的版本号 */
@@ -250,8 +250,10 @@ export interface StateSetupStatus {
   person_count: number
   /** 单独指定的更新模型组；空串表示没指定 */
   update_model_group: string
-  /** 实际生效的模型组：没单独指定时回落到主对话模型组 */
+  /** 实际生效的模型组：没单独指定时回落到这个实例生效配置里的主对话模型组 */
   update_model_group_effective: string
+  /** 这个组对这个实例能不能用（租户可见、出站允许、存在且是对话模型）；旧后端不返回 */
+  update_model_group_usable?: boolean
   /** 为真表示正在用主对话模型组 */
   update_uses_fallback: boolean
   /** 私聊里是否顺手更新 */
@@ -410,14 +412,6 @@ export const stateTableApi = {
 
   listPeople: async (scope: StateScope, params: StatePersonQuery = {}) => {
     const response = await axios.get<StatePage<StatePersonItem>>(`${STATE_TABLE_BASE}/people`, {
-      baseURL: '',
-      params: { ...params, ...scopeParams(scope) },
-    })
-    return response.data
-  },
-
-  lookupPerson: async (scope: StateScope, params: StatePersonLookupQuery) => {
-    const response = await axios.get<{ id: number }>(`${STATE_TABLE_BASE}/people/lookup`, {
       baseURL: '',
       params: { ...params, ...scopeParams(scope) },
     })

@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Box } from '@mui/material'
+import { Box, Typography } from '@mui/material'
+import { alpha, useTheme } from '@mui/material/styles'
 import { useTranslation } from 'react-i18next'
 import SegmentedControl from '../common/SegmentedControl'
 import PromptRoundsPanel from './PromptRoundsPanel'
 import SummariesPanel from './SummariesPanel'
+import type { MemoryConsolidationInfo } from '../../services/api/chat-channel'
 import type { MemoryScopeParams } from '../../services/api/memory'
+import { formatDateTime } from './format'
 
 /**
  * 频道详情里的「记忆」标签
@@ -23,6 +26,8 @@ interface ChannelMemoryPanelProps {
   instanceKey: string
   /** 从记忆页旧地址跳过来时先展开哪一块：`summaries` 或 `rounds` */
   view?: 'summaries' | 'rounds'
+  /** 频道 data 里的沉淀跳过 / 失败计数；父组件从频道详情接口一起拿下来，不另发请求 */
+  memoryConsolidation?: MemoryConsolidationInfo | null
 }
 
 type MemoryView = 'promptRounds' | 'summaries'
@@ -36,7 +41,9 @@ export default function ChannelMemoryPanel({
   adapterKey,
   instanceKey,
   view: initialView,
+  memoryConsolidation,
 }: ChannelMemoryPanelProps) {
+  const theme = useTheme()
   const { t } = useTranslation('memory')
   const [view, setView] = useState<MemoryView>(() => toMemoryView(initialView))
 
@@ -54,6 +61,15 @@ export default function ChannelMemoryPanel({
     [instanceKey, adapterKey]
   )
 
+  // 原因代码翻成人话；认不出的代码原样显示（后端以后多一种原因时这里不必跟着改）
+  const reasonLabel = (code: string | null | undefined) =>
+    code ? t(`channelMemory.reasons.${code}`, { defaultValue: code }) : ''
+
+  const skippedBatches = memoryConsolidation?.skipped_batches ?? 0
+  const failures = memoryConsolidation?.consecutive_failures ?? 0
+  const hasAnything =
+    Boolean(memoryConsolidation?.last_consolidated_at) || skippedBatches > 0 || failures > 0
+
   return (
     <Box
       sx={{
@@ -64,6 +80,54 @@ export default function ChannelMemoryPanel({
         p: { xs: 1.5, sm: 2 },
       }}
     >
+      {memoryConsolidation && hasAnything && (
+        <Box
+          sx={{
+            flexShrink: 0,
+            px: 1.5,
+            py: 1,
+            borderRadius: 2,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 0.25,
+            backgroundColor: alpha(
+              failures > 0 ? theme.palette.warning.main : theme.palette.text.primary,
+              failures > 0 ? 0.08 : 0.04
+            ),
+          }}
+        >
+          {memoryConsolidation.last_consolidated_at && (
+            <Typography variant="body2" color="text.secondary">
+              {t('channelMemory.lastConsolidated', {
+                time: formatDateTime(memoryConsolidation.last_consolidated_at),
+              })}
+            </Typography>
+          )}
+          {skippedBatches > 0 && (
+            <Typography variant="body2" color="text.secondary">
+              {t('channelMemory.skipped', {
+                batches: skippedBatches,
+                messages: memoryConsolidation.skipped_messages,
+                reason: reasonLabel(memoryConsolidation.last_skip_reason),
+              })}
+            </Typography>
+          )}
+          {failures > 0 && (
+            <Typography variant="body2" color="warning.main">
+              {memoryConsolidation.retry_after
+                ? t('channelMemory.failuresWithRetry', {
+                    count: failures,
+                    reason: reasonLabel(memoryConsolidation.last_failure_reason),
+                    time: formatDateTime(memoryConsolidation.retry_after),
+                  })
+                : t('channelMemory.failures', {
+                    count: failures,
+                    reason: reasonLabel(memoryConsolidation.last_failure_reason),
+                  })}
+            </Typography>
+          )}
+        </Box>
+      )}
       <Box sx={{ flexShrink: 0 }}>
         <SegmentedControl
           value={view}

@@ -271,7 +271,7 @@ NEKRO_EXPOSE_PORT=8022
 | 每条消息的沙盒都恰好卡到 `SANDBOX_RUNNING_TIMEOUT` | `iptables-save \| grep nekro-sandbox` 有几个不同的标记？本部署的那组还在不在？日志里有没有「沙盒隔离规则已被外部改写」 |
 | 启动时本部署的沙盒容器被别人清掉 | `docker inspect <容器> \| grep nekro.sandbox.instance`，比对两套部署启动日志里的作用域 |
 | `docker network create` 失败 | 地址池耗尽，见 §3 |
-| 内置 NapCat 一直连不上 NA | 容器里的 `NEKRO_SELF_HOSTNAME` 是不是等于 NA 的容器名：`docker exec <NA 容器> printenv NEKRO_SELF_HOSTNAME`，与 `docker ps` 里的容器名逐字比对；见 §2.1 |
+| 内置 NapCat 一直连不上 NA | NA 日志里搜「[网络探测]」：接的是哪张网络、反连用的是哪个主机名（配置的主机名在那张网络上解析不到时会改用 NA 的容器名并记 WARNING）；重启一次 NapCat 容器让新地址生效。建容器就报「选不出唯一一张网络」时按提示设 `NEKRO_NAPCAT_NETWORK`。见 [`operations.md` §3.6](./operations.md) |
 | 两套部署的记忆互相串 | `NEKRO_QDRANT_URL` 是不是指向了同一个 Qdrant（集合名是固定常量） |
 
 查作用域最快的办法：

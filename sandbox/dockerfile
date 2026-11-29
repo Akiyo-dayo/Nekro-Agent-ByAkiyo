@@ -5,10 +5,15 @@ FROM python:3.11-slim-bookworm
 # PIP_CACHE_DIR 必须显式指定：容器以 nobody 运行，而 nobody 的 HOME 是 /nonexistent，
 # pip 默认的 $HOME/.cache/pip 落在一个建不出来的路径上，缓存被整体关掉——宿主机挂进来的
 # /app/.pip_cache 因此从来没被读写过。指到挂载点上，动态装依赖才能真正命中缓存。
+# XDG_CACHE_HOME 同理：fontconfig 找不到可写的用户缓存目录时，浏览器每起一次就往输出里刷十几行
+# 「Fontconfig error: No writable cache directories」，这些行会进模型上下文。指到 /tmp 下（nobody 可写），
+# 系统字体缓存另由下面的 fc-cache 在构建时预先生成，运行时一般不用再写。
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     LANG=C.UTF-8 \
-    PIP_CACHE_DIR=/app/.pip_cache
+    PIP_CACHE_DIR=/app/.pip_cache \
+    XDG_CACHE_HOME=/tmp/.cache \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
 
 # 设置时区
 RUN ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
@@ -48,6 +53,11 @@ RUN apt update && apt install -y \
     # OCR相关
     tesseract-ocr \
     tesseract-ocr-chi-sim \
+    # 中日韩字体与彩色 emoji：不装的话，中文网页截图全是方块
+    fonts-noto-cjk \
+    fonts-noto-color-emoji \
+    # fc-cache 在这个包里：构建时生成系统字体缓存要用（见下面 playwright 之后那步）
+    fontconfig \
     && apt clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -73,5 +83,21 @@ COPY . /app
 
 # 使用 UV 安装项目依赖到系统 Python（保持与应用版本解耦）
 RUN uv pip install --system -r pyproject.toml
+
+# 无头浏览器：只装 headless-shell（比完整 Chromium 小、省内存），系统依赖由 --with-deps 补齐。
+# 浏览器装在 /opt/playwright-browsers，容器以 nobody 运行，所以放开读和执行权限。
+RUN playwright install --with-deps --only-shell chromium && \
+    chmod -R a+rX /opt/playwright-browsers && \
+    apt clean && rm -rf /var/lib/apt/lists/*
+# 构建期自检：真的起一次浏览器、截一张本地页面、合成一张 GIF、走一遍本地表单的填写与提交；失败就让构建失败。
+# 耗时判据只在原生 x86_64 上卡；QEMU 模拟的 arm64 等只查功能、时限放宽（见 selfcheck.py 文件头）
+RUN NEKRO_BROWSER_SELFCHECK=1 python -m nekro_browser.selfcheck
+# 字体缓存放在最后一步，并且要在自检之后：自检以 root 起浏览器，也可能改写缓存。
+# 同一步删掉 /tmp/.cache。XDG_CACHE_HOME 在前面的 ENV 里就设好了，构建时 root 跑 uv 等步骤会先把它建成
+# root 755，nobody 在里面建不了 fontconfig 目录，浏览器每起一次就往输出里刷约 20 行
+# 「No writable cache directories」。删掉以后，运行时由 nobody 自己去建。
+# 已知：构建时生成的 41 个系统缓存，到运行时仍有约 20 个被判过期，原因没查明（把目录 mtime 抹成整秒试过，没用）。
+# 影响只是 nobody 每个新沙盒第一次用字体时，往 /tmp/.cache 写一份缓存，约 0.15 s。
+RUN fc-cache -f && rm -rf /tmp/.cache
 
 CMD ["bash"]

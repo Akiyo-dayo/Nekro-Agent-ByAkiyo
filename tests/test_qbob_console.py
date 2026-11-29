@@ -1,7 +1,8 @@
 """附带 qbob（QQ 官方机器人 → OneBot v11）的托管：服务账号、接入、运维、权限与部署文件
 
 设计见 `docs/qbob-integration.md`。qbob 管理 API 用一个**按源码核实过的假实现**代替
-（`httpx.MockTransport`，路径、字段、会话 cookie、401 / 409 语义与 qbob 0.1.5 一致），不需要 Docker。
+（`httpx.MockTransport`，路径、字段、会话 cookie、401 / 409 语义与 qbob 0.1.5 一致；0.2.5 这几处没变，
+复核见 `docs/qbob-integration.md` §5.1 末尾），不需要 Docker。
 
 | 契约 | 把它改回去 | 该红的用例 |
 |---|---|---|
@@ -16,7 +17,9 @@
 | AppSecret / 令牌 / 口令不出现在响应与日志里 | 把凭据带进模型或日志 | `TestCredentialsNeverLeak` |
 | 扫码任务只能被发起它的实例轮询 | 不校验任务归属 | `test_a_task_cannot_be_polled_from_another_instance` |
 | 接入归平台方，运维给租户管理员 + 归属校验 | 降权 / 去掉归属校验 | `TestPermissionTiers` |
+| 刷新群状态只给平台方、刷新整个 bot、未配置 / 不可达 / qbob 报错都说清原因 | 降权 / 带 group_openid / 吞掉错误 | `TestRefreshGroupState` |
 | 部署文件：管理面只绑回环、数据目录同路径挂载、环境变量接线 | 改坏 compose / 入口脚本 | `TestDeploymentFiles` |
+| 升级后 qbob 跟随本版默认提交：模板不写生效的 QBOB_REF，install.sh 注释掉旧模板值 | 模板写回生效行 / 不处理旧值 | `TestQbobUpgradeKeepsFollowingTheDefault`、`test_old_template_ref_is_commented_out_so_the_new_default_applies` |
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ import datetime
 import importlib.util
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -104,6 +108,10 @@ class FakeQbob:
         self.on_wire = None
         self.always_401: set = set()
         self.unreachable = False
+        # 每个 bot 的群（`GET /api/bots/{appid}/groups`）；刷新按群来，请求体要带 openid
+        self.groups: Dict[str, List[Dict[str, Any]]] = {}
+        # 设了就覆盖刷新接口的返回（状态码, 返回体）；None 时按真实 qbob 的形状回
+        self.refresh_group_state_reply: Optional[Tuple[int, Dict[str, Any]]] = None
 
     @staticmethod
     def self_id_of(appid: str) -> int:
@@ -226,6 +234,21 @@ class FakeQbob:
                 return httpx.Response(200, json={"ok": True})
             if method == "POST" and parts[-1] == "reload":
                 return httpx.Response(200, json={"ok": True})
+            if method == "GET" and parts[-1] == "groups":
+                return httpx.Response(200, json=self.groups.get(appid, []))
+            if method == "POST" and parts[-1] == "refresh_group_state":
+                if self.refresh_group_state_reply is not None:
+                    status, payload = self.refresh_group_state_reply
+                    return httpx.Response(status, json=payload)
+                # 真实 qbob 0.2.5：按群刷新，请求体必须带 openid（或 group_id），空请求体会 500
+                openid = body.get("openid") if isinstance(body, dict) else None
+                if not openid:
+                    return httpx.Response(500, text="Internal Server Error")
+                known = {g["openid"]: g for g in self.groups.get(appid, [])}
+                if openid not in known:
+                    return httpx.Response(200, json={"ok": True, "gone": True, "state": {}})
+                state = dict(known[openid])
+                return httpx.Response(200, json={"ok": True, "gone": False, "state": state})
         if path == "/api/qrconnect/start":
             task_id = f"task{len(self.qr_results) + 1}"
             self.qr_results[task_id] = {"status": "pending"}
@@ -906,6 +929,59 @@ class TestOwnershipMarker:
         fixed = await qbob_manager.rewire(await reload(instance))
         assert fixed.endpoint_ok and fixed.onebot_connected
 
+    async def test_endpoint_uses_the_probed_hostname(
+        self, fake: FakeQbob, db, monkeypatch: pytest.MonkeyPatch  # noqa: ARG002
+    ) -> None:
+        """配置的主机名在 NA 所在网络上解析不到时，和内置 NapCat 一样改用探测出的容器名反连"""
+        from nekro_agent.services.console import container_manager
+
+        probed = container_manager.NekroNetworkTarget(network="custom_net", host="na-container")
+        probes: list[int] = []
+
+        async def fake_probe() -> container_manager.NekroNetworkTarget:
+            probes.append(1)
+            monkeypatch.setattr(container_manager, "_resolved_network_target", probed)
+            return probed
+
+        monkeypatch.setattr(container_manager, "_resolved_network_target", None)
+        monkeypatch.setattr(container_manager, "_probe_network_target_quietly", fake_probe)
+        instance = await make_qbob_instance("qb1")
+
+        await qbob_manager.attach_with_credentials(instance, APPID, SECRET)
+
+        assert probes, "写端点前要先探测一次网络"
+        assert fake.bots[APPID]["onebot_endpoints"][0]["url"] == "ws://na-container:8021/onebot/v11/ws"
+        info = await qbob_manager.get_bot_info(await reload(instance))
+        assert info.endpoint_ok and info.onebot_connected
+
+    async def test_status_accepts_both_hostname_spellings(
+        self, fake: FakeQbob, db, monkeypatch: pytest.MonkeyPatch  # noqa: ARG002
+    ) -> None:
+        """NA 重启后、还没探测之前退回配置的主机名；之前按配置写的端点，探测之后也都不报「被改过」"""
+        from nekro_agent.services.console import container_manager
+
+        monkeypatch.setattr(container_manager, "_resolved_network_target", None)
+        instance = await make_qbob_instance("qb1")
+        await qbob_manager.attach_with_credentials(instance, APPID, SECRET)
+        assert fake.bots[APPID]["onebot_endpoints"][0]["url"] == "ws://na-test-host:8021/onebot/v11/ws"
+
+        probed = container_manager.NekroNetworkTarget(network="custom_net", host="na-container")
+        monkeypatch.setattr(container_manager, "_resolved_network_target", probed)
+        info = await qbob_manager.get_bot_info(await reload(instance))
+        assert info.endpoint_ok and info.onebot_connected and info.message == ""
+
+        # NA 重启：缓存清空，按探测出的容器名写的端点暂时对不上，状态页要先探测一次再下结论
+        fake.bots[APPID]["onebot_endpoints"] = [qbob_manager.expected_endpoint(await reload(instance), "na-container")]
+        monkeypatch.setattr(container_manager, "_resolved_network_target", None)
+
+        async def fake_probe() -> container_manager.NekroNetworkTarget:
+            monkeypatch.setattr(container_manager, "_resolved_network_target", probed)
+            return probed
+
+        monkeypatch.setattr(container_manager, "_probe_network_target_quietly", fake_probe)
+        info = await qbob_manager.get_bot_info(await reload(instance))
+        assert info.endpoint_ok and info.onebot_connected
+
     async def test_options_only_send_the_given_fields(self, fake: FakeQbob, db) -> None:  # noqa: ARG002
         instance = await make_qbob_instance("qb1")
         await qbob_manager.attach_with_credentials(instance, APPID, SECRET)
@@ -915,6 +991,127 @@ class TestOwnershipMarker:
 
         assert fake.calls_to("PUT", f"/api/bots/{APPID}")[0][2] == {"markdown_enabled": False}
         assert not info.markdown_enabled and info.enabled
+
+
+class TestRefreshGroupState:
+    """群主改了主动发言 / 接收全部消息、qbob 没跟上时，平台方用服务账号让 qbob 重新读取群权限"""
+
+    REFRESH_PATH = f"/api/bots/{APPID}/refresh_group_state"
+
+    async def _attached(self, fake: FakeQbob) -> DBAdapterInstance:
+        instance = await make_qbob_instance("acme1", tenant_id=ACME_TENANT_ID)
+        await qbob_manager.attach_with_credentials(instance, APPID, SECRET)
+        fake.calls.clear()
+        return instance
+
+    async def test_platform_owner_refreshes_each_group_with_the_service_account(
+        self, fake: FakeQbob, db  # noqa: ARG002
+    ) -> None:
+        await self._attached(fake)
+        fake.groups[APPID] = [
+            {"openid": "G_A", "allow_proactive": True, "compliant": True},
+            {"openid": "G_B", "allow_proactive": False, "compliant": False},
+        ]
+
+        result = await qbob_router.refresh_group_state(instance_key="acme1", _current_user=platform_owner())
+
+        # 先拿群列表，再按群刷新，每次请求体带那个群的 openid
+        assert fake.calls_to("GET", f"/api/bots/{APPID}/groups")
+        assert fake.calls_to("POST", self.REFRESH_PATH) == [
+            ("POST", self.REFRESH_PATH, {"openid": "G_A"}),
+            ("POST", self.REFRESH_PATH, {"openid": "G_B"}),
+        ]
+        assert result.ok
+        assert "2/2" in result.message and "1 个已满足" in result.message
+
+    async def test_a_bot_without_groups_says_so(self, fake: FakeQbob, db) -> None:  # noqa: ARG002
+        await self._attached(fake)
+
+        result = await qbob_router.refresh_group_state(instance_key="acme1", _current_user=platform_owner())
+
+        assert "没有记录到任何群" in result.message
+        assert fake.calls_to("POST", self.REFRESH_PATH) == []
+
+    async def test_a_wrapped_group_list_is_understood(self) -> None:
+        assert qbob_manager._group_openids({"groups": [{"group_openid": "X"}, {"openid": "Y"}, {"openid": "X"}]}) == [
+            "X",
+            "Y",
+        ]
+        assert qbob_manager._group_openids({"unexpected": 1}) == []
+
+    async def test_a_qbob_error_is_reported_with_status_and_reason(self, fake: FakeQbob, db) -> None:  # noqa: ARG002
+        await self._attached(fake)
+        fake.groups[APPID] = [{"openid": "G_A"}]
+        fake.refresh_group_state_reply = (500, {"detail": "群状态拉取失败"})
+
+        with pytest.raises(QbobOperationError) as exc:
+            await qbob_router.refresh_group_state(instance_key="acme1", _current_user=platform_owner())
+
+        assert "刷新 qbob 群状态" in str(exc.value)
+        assert "500" in str(exc.value) and "群状态拉取失败" in str(exc.value)
+
+    async def test_one_failing_group_does_not_hide_the_others(
+        self, fake: FakeQbob, db, monkeypatch: pytest.MonkeyPatch  # noqa: ARG002
+    ) -> None:
+        await self._attached(fake)
+        fake.groups[APPID] = [{"openid": "G_A", "compliant": True}, {"openid": "G_B"}]
+        real_request = qbob_manager.QbobClient.request
+
+        async def flaky(self: Any, method: str, path: str, **kwargs: Any) -> Any:
+            if method == "POST" and (kwargs.get("json_body") or {}).get("openid") == "G_B":
+                raise qbob_manager.QbobApiError(500, "群 G_B 拉取失败")
+            return await real_request(self, method, path, **kwargs)
+
+        monkeypatch.setattr(qbob_manager.QbobClient, "request", flaky)
+
+        result = await qbob_router.refresh_group_state(instance_key="acme1", _current_user=platform_owner())
+
+        assert "1/2" in result.message and "1 个失败" in result.message and "500" in result.message
+
+    async def test_a_qbob_without_the_endpoint_says_to_upgrade(self, fake: FakeQbob, db) -> None:  # noqa: ARG002
+        await self._attached(fake)
+        fake.groups[APPID] = [{"openid": "G_A"}]
+        fake.refresh_group_state_reply = (404, {"detail": "Not Found"})
+
+        with pytest.raises(QbobOperationError, match="升级 qbob"):
+            await qbob_router.refresh_group_state(instance_key="acme1", _current_user=platform_owner())
+
+    async def test_unreachable_qbob_gives_a_clear_reason(self, fake: FakeQbob, db) -> None:  # noqa: ARG002
+        await self._attached(fake)
+        fake.unreachable = True
+
+        with pytest.raises(QbobOperationError, match="连不上 qbob 管理面"):
+            await qbob_router.refresh_group_state(instance_key="acme1", _current_user=platform_owner())
+
+    async def test_without_qbob_the_reason_is_the_missing_deployment(
+        self, data_dir: Path, db, monkeypatch: pytest.MonkeyPatch  # noqa: ARG002
+    ) -> None:
+        """未接入的实例也先报「本部署没有附带 qbob」，而不是「尚未接入」"""
+        monkeypatch.setattr(OsEnv, "QBOB_ADMIN_URL", "")
+        await make_qbob_instance("acme1", tenant_id=ACME_TENANT_ID)
+
+        with pytest.raises(DeploymentCapabilityError) as exc:
+            await qbob_router.refresh_group_state(instance_key="acme1", _current_user=platform_owner())
+
+        assert "NEKRO_QBOB_ADMIN_URL" in str(exc.value)
+
+    async def test_only_the_platform_may_refresh(self, fake: FakeQbob, db) -> None:  # noqa: ARG002
+        await self._attached(fake)
+
+        for user in (acme_admin(), acme_member()):
+            with pytest.raises(HTTPException) as exc:
+                await qbob_router.refresh_group_state(instance_key="acme1", _current_user=user)
+            assert exc.value.status_code == 403
+        assert fake.calls == []
+
+    async def test_a_bot_not_marked_for_this_instance_is_left_alone(self, fake: FakeQbob, db) -> None:  # noqa: ARG002
+        await self._attached(fake)
+        fake.bots[APPID]["notes"] = "taken over by ops"
+
+        with pytest.raises(ConflictError):
+            await qbob_router.refresh_group_state(instance_key="acme1", _current_user=platform_owner())
+
+        assert fake.calls_to("POST", self.REFRESH_PATH) == []
 
 
 class TestCredentialsNeverLeak:
@@ -1240,11 +1437,26 @@ class TestDeploymentFiles:
         example = (DOCKER_DIR / ".env.example").read_text(encoding="utf-8")
         default_ref = dockerfile.split("ARG QBOB_REF=", 1)[1].split()[0]
         assert len(default_ref) == 40
-        # 三处默认提交一致
+        # 三处默认提交一致；.env.example 里只是注释行，版本跟随 compose 默认
         assert f"QBOB_REF:-{default_ref}" in compose
-        assert f"QBOB_REF={default_ref}" in example
+        assert f"# QBOB_REF={default_ref}" in example
         assert "rm -rf .git" in dockerfile
         assert "--require-hashes" in dockerfile
+
+    def test_runtime_stage_installs_text_image_fonts_not_a_browser(self) -> None:
+        """qbob 0.2.5 起长文本转图用 Pillow 画：要中文字体与 fontconfig（找其他文字的字体），不再要 chromium"""
+        dockerfile = (QBOB_DIR / "Dockerfile").read_text(encoding="utf-8")
+        compose = (QBOB_DIR / "docker-compose.qbob.yml").read_text(encoding="utf-8")
+        example = (DOCKER_DIR / ".env.example").read_text(encoding="utf-8")
+        _build, _, runtime_stage = dockerfile.partition("\nFROM python:3.12-slim\n")
+        assert "ARG WITH_TEXTIMG_FONTS=true" in runtime_stage
+        for package in ("fontconfig", "fonts-noto-cjk", "fonts-noto-color-emoji", "libfribidi0"):
+            assert package in runtime_stage, package
+        assert "fc-cache -f" in runtime_stage
+        assert "chromium" not in dockerfile.lower()
+        assert "WITH_TEXTIMG_FONTS: ${QBOB_WITH_TEXTIMG_FONTS:-true}" in compose
+        assert "QBOB_WITH_TEXTIMG_FONTS=true" in example
+        assert "CHROMIUM" not in compose
 
     def test_dockerfile_can_compile_sdist_only_dependencies(self) -> None:
         """锁文件里的 pilk 在 PyPI 上没有 Linux 轮子，必须现场编译；slim 镜像不带编译器"""
@@ -1275,14 +1487,59 @@ def _install_function(name: str) -> str:
     return source[start : source.index("\n}\n", start) + 3]
 
 
+def _install_line(prefix: str) -> str:
+    source = (DOCKER_DIR / "install.sh").read_text(encoding="utf-8")
+    start = source.index(f"\n{prefix}") + 1
+    return source[start : source.index("\n", start) + 1]
+
+
+def _compose_env(text: str) -> Dict[str, str]:
+    """按 Compose 读 .env 的规则取值：跳过注释与空行，同名键后出现的覆盖先出现的"""
+    values: Dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        values[key.strip()] = value.strip().strip("\"'")
+    return values
+
+
+def _interpolate(value: str, env: Dict[str, str]) -> str:
+    """Compose 的 `${VAR:-default}`：变量没设或为空时取默认"""
+    return re.sub(r"\$\{(\w+)(?::-([^}]*))?\}", lambda m: env.get(m.group(1)) or (m.group(2) or ""), value)
+
+
+class TestQbobUpgradeKeepsFollowingTheDefault:
+    """老部署 .env 里旧模板写入的 QBOB_REF 会压过新默认：升级后镜像名不变、`up` 不重建，qbob 停在旧版"""
+
+    def test_fresh_env_follows_the_compose_default(self) -> None:
+        compose = (QBOB_DIR / "docker-compose.qbob.yml").read_text(encoding="utf-8")
+        example = (DOCKER_DIR / ".env.example").read_text(encoding="utf-8")
+        default_ref = re.search(r"QBOB_REF:-([0-9a-f]{40})", compose).group(1)  # type: ignore[union-attr]
+        assert not re.search(r"^QBOB_REF=", example, re.M), ".env.example 里的 QBOB_REF 必须是注释行"
+        image = re.search(r"^\s*image:\s*(\S+)$", compose, re.M).group(1)  # type: ignore[union-attr]
+        assert _interpolate(image, _compose_env(example)) == f"nekro-qbob:{default_ref}"
+
+    def test_every_stale_default_is_an_older_template_value(self) -> None:
+        """登记的旧默认值不能包含本版默认：否则重跑 install.sh 会注释掉运维有意钉住的当前提交"""
+        compose = (QBOB_DIR / "docker-compose.qbob.yml").read_text(encoding="utf-8")
+        default_ref = re.search(r"QBOB_REF:-([0-9a-f]{40})", compose).group(1)  # type: ignore[union-attr]
+        stale = _install_line("QBOB_STALE_DEFAULT_REFS=(")
+        refs = re.findall(r"[0-9a-f]{40}", stale)
+        assert refs and default_ref not in refs
+
+
 class TestInstallScript:
     def _run(self, tmp_path: Path, body: str) -> subprocess.CompletedProcess:
         prelude = (
             "QBOB_FILES=(Dockerfile qbob_entry.py docker-compose.qbob.yml)\n"
             "QBOB_COMPOSE_FILE=qbob/docker-compose.qbob.yml\n"
+            + _install_line("QBOB_STALE_DEFAULT_REFS=(")
             + _install_function("obtain_qbob_files")
             + _install_function("env_has_qbob")
             + _install_function("append_qbob_compose_file")
+            + _install_function("retire_stale_qbob_ref")
         )
         script = tmp_path / "run.sh"
         script.write_text(prelude + body, encoding="utf-8", newline="\n")
@@ -1388,3 +1645,77 @@ class TestInstallScript:
         assert "YES" in self._run(tmp_path, "env_has_qbob && echo YES\n").stdout
         (tmp_path / ".env").write_text("INSTANCE_NAME=\n", encoding="utf-8")
         assert "NO" in self._run(tmp_path, "env_has_qbob || echo NO\n").stdout
+
+    OLD_TEMPLATE_REF = "9c36d577bae36f205c0ad04b88afe11588fe56aa"
+
+    def _with_compose(self, tmp_path: Path) -> Tuple[str, str]:
+        (tmp_path / "qbob").mkdir(exist_ok=True)
+        shutil.copy(QBOB_DIR / "docker-compose.qbob.yml", tmp_path / "qbob" / "docker-compose.qbob.yml")
+        compose = (QBOB_DIR / "docker-compose.qbob.yml").read_text(encoding="utf-8")
+        default_ref = re.search(r"QBOB_REF:-([0-9a-f]{40})", compose).group(1)  # type: ignore[union-attr]
+        image = re.search(r"^\s*image:\s*(\S+)$", compose, re.M).group(1)  # type: ignore[union-attr]
+        return default_ref, image
+
+    def test_old_template_ref_is_commented_out_so_the_new_default_applies(self, tmp_path: Path) -> None:
+        """0.4.7 的模板把 QBOB_REF=<0.1.5> 写成生效行：重跑 install.sh 后镜像名要换成本版默认提交"""
+        default_ref, image = self._with_compose(tmp_path)
+        env = tmp_path / ".env"
+        old_env = f"INSTANCE_NAME=\nQBOB_REF={self.OLD_TEMPLATE_REF}\nQBOB_WITH_CHROMIUM=false\nQBOB_PIP_INDEX_URL=\n"
+        env.write_text(old_env, encoding="utf-8", newline="\n")
+        assert _interpolate(image, _compose_env(old_env)) == f"nekro-qbob:{self.OLD_TEMPLATE_REF}"
+
+        result = self._run(tmp_path, "retire_stale_qbob_ref && echo DONE\n")
+
+        assert "DONE" in result.stdout, result.stderr
+        text = env.read_text(encoding="utf-8")
+        assert f"# QBOB_REF={self.OLD_TEMPLATE_REF}" in text
+        assert not re.search(r"^QBOB_REF=", text, re.M)
+        assert _interpolate(image, _compose_env(text)) == f"nekro-qbob:{default_ref}"
+        assert "QBOB_WITH_CHROMIUM" in result.stdout, "旧的 QBOB_WITH_CHROMIUM 不再生效，要提示可以删"
+        # 其他行原样保留
+        assert "INSTANCE_NAME=\n" in text and "QBOB_WITH_CHROMIUM=false\n" in text
+
+        second = self._run(tmp_path, "retire_stale_qbob_ref && echo DONE\n")
+        assert env.read_text(encoding="utf-8") == text, "重跑不该再改 .env"
+        assert second.stdout.strip() == "DONE"
+
+    def test_quoted_and_crlf_old_template_ref_is_also_retired(self, tmp_path: Path) -> None:
+        default_ref, image = self._with_compose(tmp_path)
+        env = tmp_path / ".env"
+        env.write_bytes(f'QBOB_REF="{self.OLD_TEMPLATE_REF}"\r\nINSTANCE_NAME=\r\n'.encode("utf-8"))
+
+        self._run(tmp_path, "retire_stale_qbob_ref\n")
+
+        text = env.read_text(encoding="utf-8")
+        assert not re.search(r"^QBOB_REF=", text, re.M)
+        assert _interpolate(image, _compose_env(text)) == f"nekro-qbob:{default_ref}"
+
+    def test_operator_pinned_ref_is_kept_and_reported(self, tmp_path: Path) -> None:
+        """运维自己钉的提交不动，只提示它和本版默认不同"""
+        default_ref, _ = self._with_compose(tmp_path)
+        pinned = "1" * 40
+        env = tmp_path / ".env"
+        env.write_text(f"QBOB_REF={pinned}\n", encoding="utf-8", newline="\n")
+
+        result = self._run(tmp_path, "retire_stale_qbob_ref && echo DONE\n")
+
+        assert "DONE" in result.stdout, result.stderr
+        assert env.read_text(encoding="utf-8") == f"QBOB_REF={pinned}\n"
+        assert pinned in result.stdout and default_ref in result.stdout
+
+    def test_env_without_qbob_ref_is_left_alone(self, tmp_path: Path) -> None:
+        self._with_compose(tmp_path)
+        example = (DOCKER_DIR / ".env.example").read_text(encoding="utf-8")
+        env = tmp_path / ".env"
+        env.write_text(example, encoding="utf-8", newline="\n")
+
+        result = self._run(tmp_path, "retire_stale_qbob_ref && echo DONE\n")
+
+        assert result.stdout.strip() == "DONE", result.stdout
+        assert env.read_text(encoding="utf-8") == example
+
+    def test_install_retires_the_stale_ref_before_pulling_and_starting(self) -> None:
+        source = (DOCKER_DIR / "install.sh").read_text(encoding="utf-8")
+        call = source.index("\n    retire_stale_qbob_ref\n")
+        assert source.index('if [ "$WITH_QBOB" ]; then\n    if ! obtain_qbob_files') < call
+        assert call < source.index("pull $PULL_EXTRA_ARGS") < source.index('$COMPOSE_FILE_ARGS up -d"')

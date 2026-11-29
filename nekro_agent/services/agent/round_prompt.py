@@ -33,10 +33,11 @@ from nekro_agent.models.db_preset import DBPreset
 from nekro_agent.models.db_rp_preset import DBRpPreset
 from nekro_agent.schemas.agent_ctx import AgentCtx
 from nekro_agent.schemas.chat_message import ChatMessage, ChatType
+from nekro_agent.services import persona_stage
 from nekro_agent.services.affection.evaluator import schedule_affection_evaluation
 from nekro_agent.services.affection.prompt import render_affection_prompt
 from nekro_agent.services.affection.suppression import is_narrative_suppressed
-from nekro_agent.services.memory import prompt_rounds
+from nekro_agent.services.memory import prompt_rounds, recall_prefetch
 from nekro_agent.services.model_group_service import enforce_channel_model_group_scope
 from nekro_agent.services.ops_agent.provider import render_prompt_section as render_ops_prompt_section
 from nekro_agent.services.plugin.call_priority import build_plugin_call_priority_rules
@@ -44,13 +45,14 @@ from nekro_agent.services.plugin.prompt_activation import build_plugin_activatio
 from nekro_agent.services.plugin.scope import resolve_active_plugins
 from nekro_agent.services.tavern import greeting as tavern_greeting
 from nekro_agent.services.tavern import runtime as tavern_runtime
-from nekro_agent.services.tavern.rp_layout import RpLayout, build_layout
+from nekro_agent.services.tavern.rp_layout import CONTINUE_NUDGE, RpLayout, build_layout, wrap_post_history
 from nekro_agent.services.tavern.rp_preset import segments_from_stored
 from nekro_agent.services.worldbook import render as wb_render
 from nekro_agent.services.worldbook import runtime as wb_runtime
 from nekro_agent.services.worldbook import variables as wb_variables
 from nekro_agent.services.worldbook.selection import Hit
 
+from . import stage_clock
 from .creator import OpenAIChatMessage
 from .model_capability import is_capability_marked
 from .prefill import PREFILL_CAPABILITY, PrefillSpec, prefill_message
@@ -154,6 +156,7 @@ async def build_round_prompt(
     mask_platform_slots: bool = False,
     rp_preset_override: Optional[DBRpPreset] = None,
     lean_history: int = 0,
+    speaker: Optional[persona_stage.StageSpeaker] = None,
 ) -> RoundPrompt:
     """组装这一轮发给模型的提示词
 
@@ -176,6 +179,10 @@ async def build_round_prompt(
         lean_history: 首次请求被上游按内容拦下后少带内容重发时传最近消息条数（>0）：
             不排好感评估、不发开场白、世界书只留常驻条目且不做语义检索、历史只带最后
             这么多条，返回的 `prefill` 置 None。0 表示正常一轮。
+        speaker: 本轮说话人（`persona_stage.begin_round` 的结果，只有正式一轮传）。不复用
+            `preset_override`：那是预览「换个人设看看」。说话人是客串时，人设卡、酒馆槽位、人设书、
+            好感块、记忆召回都换成她的，频道摘要仍是主演那份（K8），不排主演的好感评估，并加一段
+            舞台说明；是主演时只在需要时加主演的舞台说明。不传（闸关、没配客串）时与改造前逐字相同。
 
     Returns:
         组装结果；`dry_run` 时 `meta` 已填好。
@@ -186,8 +193,22 @@ async def build_round_prompt(
     if mask_platform_slots and not dry_run:
         # 这是接口层与组装层之间最后一道闸：真实一轮即使调用方传错了，也不能把占位发出去。
         raise ValueError("mask_platform_slots 只允许用于提示词预览")
+    # 预览不计时：它不在用户等回复的路径上
+    clock = None if dry_run else stage_clock.start()
+    # 记忆召回预取的兜底开跑点：防抖时没开、消息对不上或已经失败时，就在这里立刻开跑，与
+    # 下面的配置、人设、插件、世界书并行；防抖时开的那个还能用，就由新任务接着等它的结果。
+    # 预览与少带内容重发不预取：前者不跑召回，后者第一次渲染已经取过。
+    # 客串那一轮从她自己的分区召回，按主演分区预取没有意义：不开，防抖时开的那个也当场取消
+    # （它还在跑的规划、检索、筛选都是白花的）；历史渲染不再取预取，直接按客串分区算。
+    if speaker is not None and speaker.is_cameo and not dry_run:
+        recall_prefetch.cancel(chat_key)
+    prefetch = (
+        None
+        if dry_run or lean_history > 0 or (speaker is not None and speaker.is_cameo)
+        else recall_prefetch.start(chat_key, origin=recall_prefetch.ORIGIN_ROUND, channel=db_chat_channel)
+    )
     try:
-        return await _build_round_prompt(
+        result = await _build_round_prompt(
             chat_key=chat_key,
             db_chat_channel=db_chat_channel,
             ctx=ctx,
@@ -201,8 +222,18 @@ async def build_round_prompt(
             mask_platform_slots=mask_platform_slots,
             rp_preset_override=rp_preset_override,
             lean_history=lean_history,
+            speaker=speaker,
         )
+        if clock is not None:
+            # 首个 LLM 请求前的空等主要在这里：一行写清各段耗时，线上看 INFO 日志就能定位
+            lean_note = "（少带内容重发）" if lean_history > 0 else ""
+            logger.info(f"[round_prompt] {chat_key} | 组装提示词{lean_note}{clock.summary()}")
+        return result
     finally:
+        # 历史渲染没取走（组装中途出错、这一轮没走到记忆那一步）就在这里取消，不留到下一轮。
+        recall_prefetch.discard(chat_key, prefetch)
+        if clock is not None:
+            stage_clock.stop()
         if dry_run:
             # 预览不提交任何世界书定时状态：按 `cancelled` 丢掉本轮暂存锚点并弹缓存。
             wb_runtime.finish_round(one_time_code, "cancelled")
@@ -224,8 +255,10 @@ async def _build_round_prompt(
     mask_platform_slots: bool,
     rp_preset_override: Optional[DBRpPreset],
     lean_history: int,
+    speaker: Optional[persona_stage.StageSpeaker] = None,
 ) -> RoundPrompt:
     """实际组装；异常照原样抛给调用方，预览的缓存清理在 :func:`build_round_prompt` 里"""
+    cameo = speaker if speaker is not None and speaker.is_cameo else None
     config = await db_chat_channel.get_effective_config()
     # 模型组归属的运行时兜底。接口层（`routers/config.py:_assert_tenant_may_write`）只管住
     # "从今往后"，而**存量覆盖文件里可能已经写着**越权的组名——补接口层挡不住已落盘的，
@@ -241,8 +274,12 @@ async def _build_round_prompt(
     preset: DBPreset | DefaultPreset
     if preset_override is not None:
         preset = preset_override
+    elif cameo is not None:
+        # 客串那一轮：人设正文、酒馆卡、宏 `{{char}}`、三个槽位、深度注入、预填都按她取
+        preset = cameo.preset
     else:
         preset = await db_chat_channel.get_preset()
+    stage_clock.mark("配置与人设")
 
     # 酒馆运行时：人设正文、深度注入与三个槽位。闸关时它一次查询都不做，人设正文原样，
     # 所以下面所有步骤在闸关时与改造前逐字相同。
@@ -287,8 +324,8 @@ async def _build_round_prompt(
             config=config,
             tavern=tavern,
         )
-    elif tavern.enabled and lean_history <= 0:
-        # 少带内容重发时开场白已经由第一次渲染记过，不再重复。
+    elif tavern.enabled and lean_history <= 0 and cameo is None:
+        # 少带内容重发时开场白已经由第一次渲染记过，不再重复。客串进场不发开场白。
         await tavern_greeting.maybe_greet(
             channel=db_chat_channel,
             preset=preset,
@@ -298,6 +335,7 @@ async def _build_round_prompt(
             tavern=tavern,
             one_time_code=one_time_code,
         )
+    stage_clock.mark("酒馆与开场白")
 
     # 宏展开函数与三个槽位的「打开后会发什么」要在遮罩之前取：遮罩会把本轮渲染的槽位文字
     # 换成占位，之后再也算不出真实字数。预览的 `slots_preview` 正需要那份真实文字与字数。
@@ -316,6 +354,7 @@ async def _build_round_prompt(
         self_info, bot_offline = await _dry_run_self_info(ctx, db_chat_channel)
     else:
         self_info = await ctx.adapter.get_self_info(chat_key)
+    stage_clock.mark("适配器信息")
     logger.debug(f"[round_prompt] {chat_key} | 适配器信息就绪，开始渲染插件 prompt")
 
     # 获取当前使用的模型组。试发允许指定一个组：只影响这一份提示词的视觉判定与返回值，
@@ -342,19 +381,24 @@ async def _build_round_prompt(
         prompt for prompt in (adapter_runtime_prompt, rendered_plugins.runtime_prompt) if prompt.strip()
     ]
     runtime_prompt = "\n\n".join(runtime_prompts)
+    stage_clock.mark("插件")
     logger.debug(f"[round_prompt] {chat_key} | 插件 prompt 渲染完成，开始构建 system prompt")
 
     # 好感度：读路径 fail-open（失败返回空串），写路径只登记后台任务后立刻返回。
     # 两者都不会让主对话因为好感度而变慢或失败，详见 services/affection/。
+    # 客串那一轮注入她自己那份好感（K9：不附带主演和此人的亲疏）；人设 ID 只来自舞台状态。
     affection_prompt = await render_affection_prompt(
         db_chat_channel=db_chat_channel,
         one_time_code=one_time_code,
         config=config,
+        **({"preset_id": cameo.preset_id} if cameo is not None else {}),
     )
     # 预览不排评估：那会在后台真的写好感，而预览的承诺是「不留痕」。
-    # 少带内容重发同样不排：第一次渲染已经排过一次。
-    if not dry_run and lean_history <= 0:
+    # 少带内容重发同样不排：第一次渲染已经排过一次。客串轮不排主演的评估：下一次主演轮照常排，
+    # 窗口里自然包括客串那一段；客串自己的评估在她退场时单独登记（K11）。
+    if not dry_run and lean_history <= 0 and cameo is None:
         schedule_affection_evaluation(db_chat_channel, config)
+    stage_clock.mark("好感")
 
     # 世界书：闸关时不查任何世界书表、也不查消息（`resolve_round` 的早退分支），
     # 因此提示词与改造前逐字相同。读路径 fail-open：求值失败只会让这一轮不注入。
@@ -362,6 +406,10 @@ async def _build_round_prompt(
     # 频道摘要与好感块跟着人设的记忆分区走，预览不切换分区，页面上写明。
     # 世界书模板读变量的来源（由插件登记，例如角色状态）：没有登记时是空提供者，与没有变量时
     # 逐字相同；世界书关着时模板根本不求值，不问。取不到、出错、超时都回落成空提供者。
+    # 人设书：预览按所选人设，客串那一轮只取客串的（K7）；域书、频道书、个人书不变。
+    worldbook_preset_id: Optional[int] = (
+        preset_override.id if preset_override is not None else (cameo.preset_id if cameo is not None else None)
+    )
     template_variables = None
     if bool(getattr(config, "WORLDBOOK_ENABLED", False)):
         template_variables = await wb_variables.provider_for_round(
@@ -369,7 +417,7 @@ async def _build_round_prompt(
                 one_time_code=one_time_code,
                 channel=db_chat_channel,
                 chat_key=chat_key,
-                preset_id=preset_override.id if preset_override is not None else None,
+                preset_id=worldbook_preset_id,
                 is_private=getattr(db_chat_channel, "chat_type", None) == ChatType.PRIVATE,
                 trigger_person_uid=_trigger_person_uid(trigger_message),
                 config=config,
@@ -380,10 +428,11 @@ async def _build_round_prompt(
         one_time_code,
         db_chat_channel,
         config,
-        preset_id_override=preset_override.id if preset_override is not None else None,
+        preset_id_override=worldbook_preset_id,
         variables=template_variables,
         constant_only=lean_history > 0,
     )
+    stage_clock.mark("世界书")
     prompt_rounds.note_worldbook(
         one_time_code,
         state=worldbook_round.state,
@@ -436,11 +485,22 @@ async def _build_round_prompt(
                 "segments": len(rp_layout.used),
                 "system_chars": len(rp_layout.system_block),
                 "tail_chars": len(rp_layout.tail_text),
+                "tail_messages": len(rp_layout.tail_messages),
             },
         )
 
     # 运维工具说明：没有授权时是空串，模板里的 `{%- if %}` 不成立，渲染结果与改造前逐字一致
     ops_prompt = render_ops_prompt_section(ctx)
+
+    # 舞台说明（K18）：宿主写的事实，放在人设节之后。没有说话人（闸关、没配客串）时是空串，
+    # 模板不输出它；`stay_on_stage` 只在客串插件这一轮生效时才提。
+    stage_prompt = persona_stage.render_stage_note(
+        speaker,
+        one_time_code,
+        bot_id=str(getattr(self_info, "user_id", "") or ""),
+        stay_tool=any(getattr(plugin, "module_name", "") == "persona_cameo" for plugin in active_plugins),
+    )
+    stage_kwargs: dict[str, Any] = {"stage_prompt": stage_prompt} if stage_prompt else {}
 
     prompt_compiler = PromptCompiler(
         affection_prompt=affection_prompt,
@@ -467,6 +527,7 @@ async def _build_round_prompt(
         rp_block=rp_layout.system_block if rp_layout is not None else "",
         rp_tail=rp_layout.tail_text if rp_layout is not None else None,
         rp_depth_blocks=list(rp_layout.depth_blocks) if rp_layout is not None else None,
+        **stage_kwargs,
     )
 
     messages = [prompt_compiler.render_system_message()]
@@ -488,6 +549,28 @@ async def _build_round_prompt(
             max_messages=lean_history if lean_history > 0 else None,
         ),
     )
+    stage_clock.mark("历史其余部分")
+    # 角色扮演预设里排在聊天记录之后、又不能并进那条 user 消息的段：各自成一条消息。
+    # user 段照后置指令的包法包标签，assistant 段原样（那是「模型自己说过的话」）。排布以
+    # assistant 结尾（酒馆的预填）时补一条 user，让模型另起一条按 NA 的格式回复，而不是
+    # 续写那段文字；这样末尾永远是 user，对不支持末尾 assistant 的接口也成立。
+    if rp_layout is not None and rp_layout.tail_messages:
+        for role, text in rp_layout.tail_messages:
+            body = text if role == "assistant" else wrap_post_history(one_time_code, text)
+            messages.append(OpenAIChatMessage.from_text(role, body))
+            message_sources.append("preset")
+        if rp_layout.tail_messages[-1][0] == "assistant":
+            messages.append(OpenAIChatMessage.from_text("user", wrap_post_history(one_time_code, CONTINUE_NUDGE)))
+            message_sources.append("preset")
+    # 选用预设时，后置指令槽位发没发出以排布的结论为准：槽位文字可能并进聊天记录那条消息的
+    # 末尾，也可能落进上面单独的一条 user 消息；反过来，聊天记录末尾有预设自己的 user 段，
+    # 不等于槽位文字发出去了。历史渲染那边按「末尾有没有拼文字」记过一次，这里在它之后覆盖。
+    # 没发出时只可能是槽位为空（或展开后为空），记成 `empty`。
+    if rp_layout is not None:
+        prompt_rounds.note_tavern(
+            one_time_code,
+            post_history_state="sent" if rp_layout.post_history_sent else "empty",
+        )
     # 辅助提示词非空就一定进了系统提示词（模板只在空时跳过）；这里把明细从 pending 改成 sent。
     # 预览没有 begin 过令牌，`note_tavern` 是空操作。
     if tavern.auxiliary:
@@ -519,7 +602,11 @@ async def _build_round_prompt(
                 "name": tavern.rp_preset.name,
                 "used": [dict(item) for item in rp_layout.used],
                 "prefill_text": rp_layout.prefill_text,
-                "prefill_sent": False,
+                # 预填作为一条 assistant 消息发出（后面补一句让模型接着回复），不是续写。
+                "prefill_sent": bool(rp_layout.prefill_text),
+                "tail_messages": [{"role": role, "chars": len(text)} for role, text in rp_layout.tail_messages],
+                # 人设类占位段这一轮填的是卡片来源字段，还是人设正文（没卡、原生人设、正文手改过）。
+                "persona_source": "card_fields" if _rp_card_fields_from_card(tavern) else "persona_content",
             }
         if rp_preset_inactive_reason:
             meta["rp_preset_inactive_reason"] = rp_preset_inactive_reason
@@ -543,21 +630,39 @@ def _configured_rp_preset_id(config: Any) -> int:
         return 0
 
 
-def _rp_card_fields(tavern: tavern_runtime.TavernRound) -> dict[str, str]:
-    """预设排布要用的人设卡字段；没有卡时 `description` 用人设正文，其余为空
+def _rp_card_fields_from_card(tavern: tavern_runtime.TavernRound) -> bool:
+    """预设排布这一轮用不用卡片的来源字段（否则用人设正文）
 
-    `source_fields` 是 JSON 列，历史数据或手工改库可能不是 dict；任何一种形状不对都按
-    空串处理，与运行时读卡片的其它地方同一方向。
+    看的是卡片数据本身，不是「有没有扩展行」：NA 原生人设在扩展页存过一次就会有一行
+    `card_spec` 为空、`source_fields` 为空的扩展行。判据与导出同一个
+    （`assemble.content_is_assembled`）：卡片版本非空、来源字段至少有一个非空，并且正文
+    就是导入时拼出来的那份（没在人设页手改过）。
+    """
+    card = tavern.card
+    if card is None or not getattr(card, "card_spec", ""):
+        return False
+    source = getattr(card, "source_fields", None)
+    if not isinstance(source, dict) or not any(isinstance(value, str) and value for value in source.values()):
+        return False
+    return bool(tavern.content_assembled)
+
+
+def _rp_card_fields(tavern: tavern_runtime.TavernRound) -> dict[str, str]:
+    """预设排布要用的人设卡字段
+
+    用卡片来源字段的条件见 :func:`_rp_card_fields_from_card`；不用时 `description` 是
+    人设正文、其余为空——正文已经包含另外几段，再填一遍会重复注入（与导出时「正文手改过」
+    的写法一致）。`source_fields` 是 JSON 列，历史数据或手工改库可能形状不对，按空串处理。
     """
     fields = {"system": "", "description": "", "personality": "", "scenario": "", "mes_example": ""}
-    card = tavern.card
-    source = getattr(card, "source_fields", None) if card is not None else None
+    if not _rp_card_fields_from_card(tavern):
+        fields["description"] = tavern.persona_content
+        return fields
+    source = getattr(tavern.card, "source_fields", None)
     if isinstance(source, dict):
         for key in fields:
             value = source.get(key)
             fields[key] = value if isinstance(value, str) else ""
-    elif card is None:
-        fields["description"] = tavern.persona_content
     return fields
 
 

@@ -10,6 +10,7 @@ import {
   getAlphaColor,
   getDarkerColor,
   getExtendedPalette,
+  getLighterColor,
   getMuiPaletteOptions,
 } from './palette'
 import { BORDER_RADIUS } from './variants'
@@ -97,6 +98,17 @@ export const ATLAS_COLORS: Record<AtlasColorRole, string> = {
   get context() {
     return getCurrentTextColors().secondary
   },
+}
+
+/**
+ * 派生关系（推导出来的连线）的颜色：同一族颜色往背景方向退一档，看起来更淡
+ *
+ * 亮色主题往白退、暗色主题往黑退，两种模式下都是「淡一档」，也不用在这里写死色值。
+ * 世界书图里关键词引用用文字次要色，语义相近用同一个色再淡一档：两者都是「推导」出来的
+ * 关系，与结构边分开，又保持同一族颜色。
+ */
+export function getAtlasMutedEdgeColor(color: string): string {
+  return getCurrentThemeMode() === 'dark' ? getDarkerColor(color, 0.25) : getLighterColor(color, 0.25)
 }
 
 /**

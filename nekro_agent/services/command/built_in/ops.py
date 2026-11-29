@@ -621,9 +621,17 @@ class MemoryRebuildCommand(BaseCommand):
         lines = [
             "工作区记忆库重建完成！",
             f"已处理消息: {status.total_messages_processed} 条",
-            f"成功频道: {status.completed_channels} / {status.total_channels} 个",
-            f"失败频道: {len(failed_channels)} 个",
         ]
+        if status.include_channels:
+            lines.extend(
+                [
+                    f"成功频道: {status.completed_channels} / {status.total_channels} 个",
+                    f"失败频道: {len(failed_channels)} 个",
+                ],
+            )
+        else:
+            # 快照时记忆域分区是开的：聊天记忆在域分区里，这次只重建了工作区自己的记忆。
+            lines.append("绑定频道的聊天记忆这次没有重建，请在「记忆」页按频道或实例重建。")
         for channel in failed_channels:
             lines.append(f" - {channel.chat_key}: {channel.last_error or '未知原因'}")
         yield CmdCtl.success("\n".join(lines))
@@ -662,6 +670,7 @@ class MemoryRebuildChannelCommand(BaseCommand):
 
         from nekro_agent.services.memory.feature_flags import is_domain_scope_enabled
         from nekro_agent.services.memory.rebuild import (
+            describe_skip_reason,
             estimate_domain_channel_rebuild,
             rebuild_domain_channel,
         )
@@ -683,6 +692,19 @@ class MemoryRebuildChannelCommand(BaseCommand):
             f"约需沉淀模型调用: {estimate.estimated_calls} 次",
             f"回看截止时间: {cutoff_text}",
         ]
+        if not estimate.chat_memory_enabled:
+            # 关着时沉淀器每一批都跳过，重建只删不写；估算阶段就说清，不让人加了 -y 才被拒
+            yield CmdCtl.failed(
+                "\n".join(
+                    [
+                        *estimate_lines,
+                        "",
+                        "这个频道的聊天记忆没有开启（或找不到这个频道）：重建只会删掉旧记忆、一条也写不回来，"
+                        "所以不会执行。要重建请先打开这个频道的聊天记忆",
+                    ],
+                ),
+            )
+            return
         if "-y" not in args_str:
             yield CmdCtl.success(
                 "\n".join([*estimate_lines, "", "以上是估算，没有改动任何数据；确认执行请加 -y"]),
@@ -709,5 +731,13 @@ class MemoryRebuildChannelCommand(BaseCommand):
                 lines.append(f" - {failed_chat_key}: {result.last_error or '未知原因'}")
             yield CmdCtl.failed("\n".join(lines))
             return
-        lines.append("结果: 完成")
+        if result.skipped_batches > 0:
+            # 部分批次被沉淀跳过仍算完成，但这几批的消息没有写出记忆，要让人看得到
+            lines.append(
+                f"警告: 有 {result.skipped_batches} 批被沉淀跳过（{describe_skip_reason(result.last_skip_reason)}），"
+                "这几批的消息没有写出记忆",
+            )
+            lines.append("结果: 完成（部分批次被跳过）")
+        else:
+            lines.append("结果: 完成")
         yield CmdCtl.success("\n".join(lines))

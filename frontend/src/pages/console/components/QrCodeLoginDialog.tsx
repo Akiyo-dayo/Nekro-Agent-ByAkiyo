@@ -39,7 +39,8 @@ export default function QrCodeLoginDialog({
   const [pollingStopped, setPollingStopped] = useState(false)
   /** 后端在本轮把哪个账号回写给了本实例；空串表示没有回写发生 */
   const [boundAccountId, setBoundAccountId] = useState('')
-  const sawQrCodeRef = useRef(false)
+  /** 容器报告的登录账号（可能绑在别的实例上，所以与 boundAccountId 分开） */
+  const [loggedInAccountId, setLoggedInAccountId] = useState('')
   const pollStartedAtRef = useRef(Date.now())
   /**
    * `onLoggedIn` 本轮是否已经通知过。
@@ -63,12 +64,12 @@ export default function QrCodeLoginDialog({
   })
 
   const resetPolling = useCallback(() => {
-    sawQrCodeRef.current = false
     notifiedRef.current = false
     pollStartedAtRef.current = Date.now()
     setLoggedIn(false)
     setPollingStopped(false)
     setBoundAccountId('')
+    setLoggedInAccountId('')
   }, [])
 
   /** 登录成功只通知一次外部，见 `notifiedRef` */
@@ -85,26 +86,19 @@ export default function QrCodeLoginDialog({
   useEffect(() => {
     if (!open || !data) return
 
-    // 后端回写成功即为「登录成功」的权威判据：它是直接问容器要到的账号号码，
-    // 比「二维码消失了」这条间接推断可靠得多（二维码也可能只是过期）
-    if (data.bound_account_id) {
+    // 「登录成功」只认容器自己答出来的账号（回写成功的、或容器报告的当前登录账号）。
+    // 之前还有一条「二维码出现过、随后消失 ⇒ 扫码完成」的推断：容器刚重启还没出码、二维码过期、
+    // NapCat 停止出码时二维码同样会消失，于是误报「已登录」
+    const account = data.bound_account_id || data.logged_in_account_id || ''
+    if (account) {
       setBoundAccountId(data.bound_account_id)
+      setLoggedInAccountId(account)
       setLoggedIn(true)
       notifyLoggedIn()
       return
     }
 
-    if (data.available) {
-      sawQrCodeRef.current = true
-      return
-    }
-
-    // 曾经拿到过二维码，随后二维码消失 —— 判定为扫码完成
-    if (sawQrCodeRef.current) {
-      setLoggedIn(true)
-      notifyLoggedIn()
-      return
-    }
+    if (data.available) return
 
     if (Date.now() - pollStartedAtRef.current > MAX_POLL_MS) {
       setPollingStopped(true)
@@ -120,14 +114,26 @@ export default function QrCodeLoginDialog({
     onError: (error: Error) => notification.error(error.message),
   })
 
+  /**
+   * 「刷新二维码」真的让 NapCat 重新出码：NapCat 连续换几次码没人扫就会停下，之前这里只是再轮询一次，
+   * 拉不出新码。后端先请 WebUI 重新出码，不行就重启容器，结果说明原样提示给用户。
+   */
+  const refreshMutation = useMutation({
+    mutationFn: () => consoleContainerApi.refreshQrCode(instanceKey),
+    onSuccess: result => {
+      notification.info(result.message || t('login.refreshRequested'))
+      resetPolling()
+      void refetch()
+    },
+    onError: (error: Error) => notification.error(error.message),
+  })
+
   const qrImage = useMemo(() => toQrCodeDataUri(data?.qrcode_base64 ?? ''), [data?.qrcode_base64])
   const qrUrl = data?.qrcode_url ?? ''
   const hasQr = Boolean(data?.available) && (Boolean(qrImage) || Boolean(qrUrl))
+  const qrExpired = Boolean(data?.qrcode_expired)
 
-  const handleManualRefresh = () => {
-    resetPolling()
-    void refetch()
-  }
+  const handleManualRefresh = () => refreshMutation.mutate()
 
   return (
     <NekroDialog
@@ -146,7 +152,12 @@ export default function QrCodeLoginDialog({
           >
             {t('login.quickLogin')}
           </ActionButton>
-          <ActionButton tone="secondary" startIcon={<RefreshIcon />} onClick={handleManualRefresh}>
+          <ActionButton
+            tone="secondary"
+            startIcon={<RefreshIcon />}
+            disabled={refreshMutation.isPending || loggedIn}
+            onClick={handleManualRefresh}
+          >
             {t('login.refresh')}
           </ActionButton>
           <ActionButton tone="primary" onClick={onClose}>
@@ -163,7 +174,9 @@ export default function QrCodeLoginDialog({
             <Typography variant="body2" color="text.secondary" textAlign="center">
               {boundAccountId
                 ? t('login.boundHint', { account: boundAccountId })
-                : t('login.successHint')}
+                : loggedInAccountId
+                  ? t('login.loggedInHint', { account: loggedInAccountId })
+                  : t('login.successHint')}
             </Typography>
           </Stack>
         ) : (
@@ -216,6 +229,12 @@ export default function QrCodeLoginDialog({
             {pollingStopped ? (
               <Alert severity="info" sx={{ width: '100%' }}>
                 {t('login.pollingStopped')}
+              </Alert>
+            ) : null}
+
+            {qrExpired && !pollingStopped ? (
+              <Alert severity="info" sx={{ width: '100%' }}>
+                {t('login.expiredHint')}
               </Alert>
             ) : null}
 

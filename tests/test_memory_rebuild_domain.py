@@ -50,9 +50,11 @@ from nekro_agent.services.memory.rebuild_state_store import (
     MemoryRebuildChannelState,
     RebuildChannelStatus,
     RebuildJobStatus,
+    RebuildSnapshot,
     create_job_state,
     read_job_state,
     write_job_channels,
+    write_job_state,
 )
 from nekro_agent.services.memory.scheduler import (
     ChannelActivityStats,
@@ -152,6 +154,15 @@ def _response() -> str:
         },
         ensure_ascii=False,
     )
+
+
+def _stub_probe_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    """沉淀被整个换掉的用例里，删旧记忆之前的试调也当作模型可用（否则会去调真模型）"""
+
+    async def probe_ok(*_args: Any, **_kwargs: Any) -> rebuild_module.RebuildProbeOutcome:
+        return rebuild_module.RebuildProbeOutcome(ok=True)
+
+    monkeypatch.setattr(rebuild_module, "probe_rebuild_model", probe_ok)
 
 
 def _install_llm(monkeypatch: pytest.MonkeyPatch) -> List[str]:
@@ -313,7 +324,7 @@ class TestWorkspaceRebuildDomainPhase:
     ) -> None:
         workspace = await DBWorkspace.create(name="domain-rebuild-workspace")
         await _create_channel(CHAT_A, workspace_id=workspace.id)
-        await _create_messages(CHAT_A, 2)
+        messages = await _create_messages(CHAT_A, 2)
         old_ids = await _seed_old_domain_rows(memory_env, CHAT_A)
         old_workspace_paragraph = await DBMemParagraph.create(
             workspace_id=workspace.id,
@@ -341,8 +352,36 @@ class TestWorkspaceRebuildDomainPhase:
         )
         prompts = _install_llm(monkeypatch)
 
+        # 闸开时新建的任务不会回放绑定频道；这条用例测的是「回放频道」那条路，
+        # 所以造一个升级前就开始的旧任务：状态文件里没有 include_channels 键，
+        # 读成 True；快照已经建好、频道清单也在，续跑照旧回放频道并重置域行。
         state = create_job_state(workspace.id, requested_by="test", request_id=None, cutoff=None)
-        write_job_channels(state.job_id, MemoryRebuildChannelsFile())
+        channels = MemoryRebuildChannelsFile(
+            channels={
+                CHAT_A: MemoryRebuildChannelState(
+                    status=RebuildChannelStatus.PENDING,
+                    message_count_total=len(messages),
+                    cursor_upper_bound_db_id=messages[-1].id,
+                ),
+            },
+        )
+        write_job_channels(state.job_id, channels)
+        state.snapshot = RebuildSnapshot(
+            cutoff=None,
+            channel_count=1,
+            message_count_total=len(messages),
+            semantic_log_count_total=1,
+        )
+        state.checkpoints.snapshot_built = True
+        state.checkpoints.channels_initialized = True
+        state.progress.total_channels = 1
+        write_job_state(state)
+        payload = json.loads(store.get_job_state_path(state.job_id).read_text(encoding="utf-8"))
+        payload.pop("include_channels", None)
+        store.get_job_state_path(state.job_id).write_text(
+            json.dumps(payload, ensure_ascii=False),
+            encoding="utf-8",
+        )
         result = await rebuild_workspace_memories(state.job_id)
 
         final = read_job_state(state.job_id)
@@ -423,6 +462,7 @@ class TestWorkspaceRebuildDomainPhase:
             assert max_message_db_id == messages[-1].id
             return SimpleNamespace(
                 failed_reason=None,
+                skipped_reason=None,
                 errors=None,
                 messages_processed=2,
                 paragraphs_created=1,
@@ -431,6 +471,7 @@ class TestWorkspaceRebuildDomainPhase:
 
         monkeypatch.setattr(rebuild_module, "reset_domain_channel_memory", refuse_reset)
         monkeypatch.setattr(rebuild_module, "consolidate_workspace", fake_consolidate)
+        _stub_probe_ok(monkeypatch)
 
         channels = MemoryRebuildChannelsFile(
             channels={
@@ -480,6 +521,35 @@ class TestDomainChannelRebuild:
         channel = await DBChatChannel.get(chat_key=CHAT_B)
         assert channel.workspace_id is None
 
+    async def test_cancel_before_the_delete_keeps_the_old_rows(
+        self,
+        memory_env: AsyncQdrantClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """取消恰好在删除前的查库期间到达：旧域行不能被删，也不能开始回放"""
+        await _create_channel(CHAT_B, workspace_id=None, chat_type="private")
+        await _create_messages(CHAT_B, 3, chat_type="private")
+        old_ids = await _seed_old_domain_rows(memory_env, CHAT_B)
+        _install_llm(monkeypatch)
+        cancel_requested = False
+        real_count = rebuild_module._count_channel_messages  # noqa: SLF001
+
+        async def count_then_cancel(*args: Any, **kwargs: Any) -> int:
+            nonlocal cancel_requested
+            total = await real_count(*args, **kwargs)
+            cancel_requested = True
+            return total
+
+        monkeypatch.setattr(rebuild_module, "_count_channel_messages", count_then_cancel)
+
+        result = await rebuild_domain_channel(CHAT_B, is_cancelled=lambda: cancel_requested)
+
+        assert result.cancelled is True
+        assert result.paragraphs_deleted == 0
+        assert result.messages_processed == 0
+        assert await DBMemParagraph.filter(id=old_ids["paragraph"]).exists()
+        assert not rebuild_module.is_domain_channel_rebuild_running(CHAT_B)
+
     async def test_estimate_counts_messages_and_calls(
         self,
         memory_env: AsyncQdrantClient,
@@ -492,7 +562,9 @@ class TestDomainChannelRebuild:
         estimate = await estimate_domain_channel_rebuild(CHAT_B)
 
         assert estimate.message_count == 5
-        assert estimate.estimated_calls == 3
+        # 5 条按每批 2 条回放是 3 批，另有删旧记忆之前的一次试调
+        assert estimate.estimated_calls == 4
+        assert estimate.chat_memory_enabled is True
         assert estimate.cutoff is not None
 
     async def test_gate_off_rejects_single_channel_rebuild(
@@ -536,6 +608,7 @@ class TestSchedulerPausesDuringDomainRebuild:
             del workspace_id_for_rows, chat_key, max_message_db_id, start_after_db_id, persist_progress
             return SimpleNamespace(
                 failed_reason=None,
+                skipped_reason=None,
                 errors=None,
                 messages_processed=2,
                 paragraphs_created=1,
@@ -544,6 +617,7 @@ class TestSchedulerPausesDuringDomainRebuild:
 
         monkeypatch.setattr(rebuild_module, "reset_domain_channel_memory", slow_reset)
         monkeypatch.setattr(rebuild_module, "consolidate_workspace", fake_consolidate)
+        _stub_probe_ok(monkeypatch)
 
         rebuild_task = asyncio.create_task(rebuild_domain_channel(CHAT_B))
         await started.wait()

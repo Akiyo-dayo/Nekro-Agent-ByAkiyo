@@ -36,14 +36,14 @@
   "unsavedHint": "These changes are not saved yet",
   "unsavedLeaveConfirm": "There are unsaved settings in the drawer. Leave anyway?",
   "statePlugin": {
-    "hint": "More character state plugin settings",
+    "loadFailed": "Failed to read the character state plugin settings (the plugin may not be loaded). You can check them on the plugin management page.",
     "action": "Open plugin management"
   },
   "system": {
     "moved": "These settings have moved to the {{page}} page",
     "go": "Go"
   },
-  "advancedGroups": {
+  "advanced": {
     "other": "Other",
     "memory": {
       "retention": "Retention & cleanup",
@@ -63,8 +63,12 @@
       "maintenance": "Maintenance"
     },
     "state": {
+      "update": "Update calls",
       "block": "State block",
-      "image": "State image"
+      "image": "State image",
+      "command": "Commands",
+      "data": "Snapshots & templates",
+      "slots": "Advanced slots"
     },
     "promptLab": {
       "slots": "Slot content"

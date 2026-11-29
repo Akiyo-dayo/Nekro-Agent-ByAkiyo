@@ -98,6 +98,9 @@ class TimerService:
         restored = 0
         dropped = 0
         triggered = 0
+        skipped = 0
+        # 宽限期内要补发的条目：先落盘把它们从文件里去掉，再逐条补发（见下方说明）
+        misfires: List[TimerTask] = []
 
         for item in items:
             if not isinstance(item, dict):
@@ -125,19 +128,7 @@ class TimerService:
             if trigger_time <= now:
                 lag = now - trigger_time
                 if 0 <= lag <= self._MISFIRE_GRACE_SECONDS and event_desc:
-                    try:
-                        await message_service.push_untrusted_message(
-                            chat_key=chat_key,
-                            result=build_reminder_result(
-                                description=event_desc,
-                                task_id=task_id,
-                                is_misfire=True,
-                            ),
-                            trigger_agent=True,
-                        )
-                        triggered += 1
-                    except Exception:
-                        logger.exception(f"补发持久化定时器失败: chat_key={chat_key}")
+                    misfires.append(TimerTask(chat_key, trigger_time, event_desc, task_id=task_id))
                 else:
                     dropped += 1
                 continue
@@ -148,11 +139,25 @@ class TimerService:
             self.tasks.setdefault(chat_key, []).append(task)
             restored += 1
 
-        if dropped:
+        # 过期条目（要补发的、丢弃的）都不进内存队列：先按内存队列重写文件把它们去掉，再补发。
+        # 以前只在有丢弃时才重写，补发过的条目还留在文件里，宽限期内再重启一次会再补发一次；
+        # 先落盘再补发，补发中途进程退出也不会在下次启动时重复补发。
+        if dropped or misfires:
             await self._persist_tasks()
 
+        for task in misfires:
+            # 与到点触发走同一个出口：timer 插件在这个频道已不生效时同样跳过，不推送、不开一轮
+            try:
+                if await self._execute_task(task, is_misfire=True):
+                    triggered += 1
+                else:
+                    skipped += 1
+            except Exception:
+                logger.exception(f"补发持久化定时器失败: chat_key={task.chat_key} task_id={task.task_id}")
+
         logger.info(
-            f"持久化定时器恢复完成: restored={restored}, triggered={triggered}, dropped={dropped}",
+            "持久化定时器恢复完成: "
+            f"restored={restored}, triggered={triggered}, skipped={skipped}, dropped={dropped}",
         )
 
     async def _persist_tasks(self) -> None:
@@ -362,19 +367,27 @@ class TimerService:
         await self.delete_timer_by_id(task_id)
         return True
 
-    async def _execute_task(self, task: TimerTask) -> None:
+    async def _execute_task(self, task: TimerTask, *, is_misfire: bool = False) -> bool:
+        """执行一个到点的定时任务；`is_misfire` 为真表示重启后在宽限期内补发
+
+        Returns:
+            是否真的执行了（推送 / 调度 / 回调）；timer 插件在该频道不生效而跳过时返回 False。
+        """
         if task.callback:
             # 带回调的是系统定时器（例如节日祝福自己的），它没有普通定时任务的频道语义，
             # 由回调自己判全局开关与按频道生效，核心不替它判 timer 插件。
             await task.callback()
-            return
+            return True
 
         # 普通提醒 / 自唤醒都是 `timer` 插件经 `nekro_agent/api/timer.py` 排的：
         # 该插件在这个频道已不生效时跳过这一次。任务照常从队列与磁盘移除，
-        # 下一次循环不会重试，也不调度 Agent。
+        # 下一次循环不会重试，也不调度 Agent。重启补发同样走这里。
         if not await plugin_effective_in_chat(TIMER_PLUGIN_KEY, task.chat_key):
-            logger.info(f"timer 插件在该频道未生效，跳过本次定时任务: chat_key={task.chat_key} task_id={task.task_id}")
-            return
+            logger.info(
+                "timer 插件在该频道未生效，跳过本次定时任务: "
+                f"chat_key={task.chat_key} task_id={task.task_id} misfire={is_misfire}",
+            )
+            return False
 
         if task.event_desc:
             # `event_desc` 是设置提醒时写下的字符串，可能被注入过：走不可信通道，
@@ -384,12 +397,13 @@ class TimerService:
                 result=build_reminder_result(
                     description=task.event_desc,
                     task_id=task.task_id,
-                    is_misfire=False,
+                    is_misfire=is_misfire,
                 ),
                 trigger_agent=True,
             )
         else:
             await message_service.schedule_agent_task(task.chat_key, trigger=RoundTrigger(kind=TRIGGER_KIND_TIMER))
+        return True
 
     async def _timer_loop(self):
         """定时器循环"""

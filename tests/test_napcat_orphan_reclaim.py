@@ -387,6 +387,45 @@ async def test_purge_reclaims_builtin_container_and_data(db, host, no_vectors):
     assert not (data_root / "napcat_data" / LIVE_KEY).exists()
 
 
+async def test_purge_stops_the_container_before_deleting_the_row(db, host, no_vectors, monkeypatch):
+    """先停容器、再删行：之前删行提交早于容器回收，NapCat 在这一秒里重连，又被登记成新的待认领实例"""
+    data_root, infos, _deleted = host
+    _make_data_dir(data_root, LIVE_KEY)
+    infos.append(_container_info(LIVE_KEY, data_root))
+    instance = await DBAdapterInstance.get(instance_key=LIVE_KEY)
+    row_present_when_stopped: List[bool] = []
+    real_stop = container_manager.stop_container
+
+    async def watching_stop(target: DBAdapterInstance, timeout: int = 15) -> None:
+        row_present_when_stopped.append(await DBAdapterInstance.filter(instance_key=LIVE_KEY).exists())
+        await real_stop(target, timeout=timeout)
+
+    monkeypatch.setattr(container_manager, "stop_container", watching_stop)
+
+    await instance_manager.purge_instance(instance)
+
+    assert row_present_when_stopped == [True]
+    name = f"nekro_napcat_{LIVE_KEY}"
+    assert ACTIONS.index(f"stop:{name}") < ACTIONS.index(f"delete:{name}")
+
+
+async def test_purge_goes_on_when_the_container_cannot_be_stopped(db, host, no_vectors, monkeypatch):
+    data_root, infos, deleted = host
+    _make_data_dir(data_root, LIVE_KEY)
+    infos.append(_container_info(LIVE_KEY, data_root))
+    instance = await DBAdapterInstance.get(instance_key=LIVE_KEY)
+
+    async def stuck(_target: DBAdapterInstance, timeout: int = 15) -> None:  # noqa: ARG001
+        raise RuntimeError("daemon hiccup")
+
+    monkeypatch.setattr(container_manager, "stop_container", stuck)
+
+    await instance_manager.purge_instance(instance)
+
+    assert await DBAdapterInstance.filter(instance_key=LIVE_KEY).count() == 0
+    assert deleted == [f"nekro_napcat_{LIVE_KEY}"]
+
+
 async def test_purge_leaves_non_builtin_instances_alone(db, host, no_vectors):
     """实例不是内置形态 → 「删实例」不替人决定宿主上那个同名容器的死活
 

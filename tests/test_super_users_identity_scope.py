@@ -1722,3 +1722,51 @@ class TestClaimAndReconnect:
         await DBAdapterInstance.filter(instance_key="anon").update(status="online")
 
         assert await is_super(ONEBOT, "anon", handshake=old_connection) is False
+
+
+class TestSuperUserByInstance:
+    """离开入站链路时只判名单与实例这一侧：不读握手，也不能用来放行权限"""
+
+    async def test_not_listed_returns_false_without_checking_the_instance(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from nekro_agent.core.config import config
+        from nekro_agent.services.user import super_users as super_users_mod
+
+        monkeypatch.setattr(config, "SUPER_USERS", [SUPER_QQ])
+        calls: List[tuple] = []
+
+        async def record(*args: Any) -> bool:
+            calls.append(args)
+            return True
+
+        monkeypatch.setattr(super_users_mod, "is_super_user_source_trusted_for_display", record)
+
+        assert await super_users_mod.is_super_user_by_instance(ONEBOT, "napcat_platform", "20002") is False
+        assert calls == [], "不在名单里就不该去查实例"
+
+    async def test_listed_and_instance_trusted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from nekro_agent.core.config import config
+        from nekro_agent.services.user import super_users as super_users_mod
+
+        monkeypatch.setattr(config, "SUPER_USERS", [SUPER_QQ])
+
+        async def trusted(*_args: Any) -> bool:
+            return True
+
+        monkeypatch.setattr(super_users_mod, "is_super_user_source_trusted_for_display", trusted)
+
+        assert await super_users_mod.is_super_user_by_instance(ONEBOT, "napcat_platform", SUPER_QQ) is True
+
+    async def test_listed_but_instance_untrusted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from nekro_agent.core.config import config
+        from nekro_agent.services.user import super_users as super_users_mod
+
+        monkeypatch.setattr(config, "SUPER_USERS", [SUPER_QQ])
+
+        async def untrusted(*_args: Any) -> bool:
+            return False
+
+        monkeypatch.setattr(super_users_mod, "is_super_user_source_trusted_for_display", untrusted)
+
+        assert await super_users_mod.is_super_user_by_instance(ONEBOT, "remote_tenant", SUPER_QQ) is False

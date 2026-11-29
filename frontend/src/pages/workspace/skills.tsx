@@ -1062,8 +1062,6 @@ export default function SkillsLibraryPage() {
           sx: {
             width: { xs: '100%', sm: 720, md: 820 },
             maxWidth: '100vw',
-            mt: { xs: '56px', sm: '64px' },
-            height: { xs: 'calc(100% - 56px)', sm: 'calc(100% - 64px)' },
           },
         }}
       >

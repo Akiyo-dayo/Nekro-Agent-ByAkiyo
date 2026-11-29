@@ -1,9 +1,12 @@
 import inspect
 import time
+import traceback
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional, Set
 
 from nekro_agent.core.logger import get_sub_logger
-from nekro_agent.models.db_adapter_instance import DBAdapterInstance
+from nekro_agent.models.db_adapter_instance import DBAdapterInstance  # noqa: F401 - 测试按模块属性打桩
 from nekro_agent.models.db_chat_channel import DBChatChannel
 from nekro_agent.models.db_user import DBUser
 from nekro_agent.schemas.chat_message import SELF_SENT_SENDER_ID, ChatMessage
@@ -317,6 +320,35 @@ async def _try_handle_command(
 
     权限只在真的要执行时才查（`_resolve_user_command_flags`）：普通聊天消息不该为此多问一次协议端。
     """
+    # 插件的包装函数拿到的「原实现」就是本函数对象，所以「框架实现已经开始处理这条消息」只能在
+    # 函数体里记下：`_dispatch_try_handle_command` 据此判断包装出错时能不能再交给框架实现处理一遍。
+    state = _framework_hook_state.get()
+    if state is not None:
+        state.entered = True
+        state.finished = False
+    result = await _run_framework_command_hook(
+        adapter,
+        chat_key,
+        platform_channel,
+        platform_user,
+        platform_message,
+        content_text,
+    )
+    if state is not None:
+        state.finished = True
+        state.result = result
+    return result
+
+
+async def _run_framework_command_hook(
+    adapter: "BaseAdapter",
+    chat_key: str,
+    platform_channel: "PlatformChannel",
+    platform_user: "PlatformUser",
+    platform_message: "PlatformMessage",
+    content_text: str,
+) -> bool:
+    """`_try_handle_command` 的函数体：命令检测与执行、wait 交互路由"""
     # 1. 命令前缀检测
     cmd_result = adapter.detect_command(content_text)
     if cmd_result:
@@ -398,11 +430,27 @@ async def _resolve_user_command_flags(
     查询抛错（包括授权文件读不出来）按普通用户处理：这里位于消息入口，不能把异常抛给它。
     """
     from nekro_agent.core.config import config
-    from nekro_agent.services.command.manager import command_manager
     from nekro_agent.services.user.super_users import is_super_user
 
     if await is_super_user(adapter.key, platform_channel.instance_key, platform_user.user_id):
         return True, bool(config.ENABLE_ADVANCED_COMMAND)
+
+    return False, await _is_channel_admin(adapter, platform_channel, platform_user, platform_message, chat_key)
+
+
+async def _is_channel_admin(
+    adapter: "BaseAdapter",
+    platform_channel: "PlatformChannel",
+    platform_user: "PlatformUser",
+    platform_message: "PlatformMessage",
+    chat_key: Optional[str],
+) -> bool:
+    """用户级权限那一层：这个人是不是这个频道的管理员（`ADVANCED`），不含超级用户
+
+    三个来源与抛错时的处理见 `_resolve_user_command_flags`。这一层不读入站连接的握手记录，
+    所以离开入站事件也能判（`is_channel_admin`）。
+    """
+    from nekro_agent.services.command.manager import command_manager
 
     try:
         resolved_chat_key = chat_key if chat_key is not None else platform_channel.build_chat_key(adapter)
@@ -411,7 +459,7 @@ async def _resolve_user_command_flags(
             command_manager.get_channel_user_permission(resolved_chat_key, adapter.key, platform_user.user_id)
             == CommandPermission.ADVANCED
         ):
-            return False, True
+            return True
 
         user_permission = await adapter.get_user_command_permission(
             platform_user,
@@ -423,15 +471,47 @@ async def _resolve_user_command_flags(
             f"获取用户命令权限失败，回退普通权限: adapter={adapter.key}, user_id={platform_user.user_id}",
             exc_info=True,
         )
-        return False, False
+        return False
 
     if user_permission == CommandPermission.SUPER_USER:
         logger.info(
             f"适配器给出的超级用户权限按频道管理员处理（超级用户只认 SUPER_USERS）: "
             f"adapter={adapter.key}, user_id={platform_user.user_id}",
         )
-        return False, True
-    return False, user_permission == CommandPermission.ADVANCED
+        return True
+    return user_permission == CommandPermission.ADVANCED
+
+
+async def is_channel_admin(db_chat_channel: DBChatChannel, platform_userid: str) -> bool:
+    """某个账号是不是某个频道的管理员（聊天命令的 `ADVANCED` 那一档），给回合里的工具用
+
+    与命令入口同一套判法（本频道授权、平台方的全局授权、适配器实时识别的群主 / 管理员），
+    只是不从一条入站消息出发，而是从频道行与账号出发。
+
+    **不含超级用户**：超级用户要看入站连接的来源，只能在消息到达时判；回合里要认超级用户
+    用 `services/agent/round_trigger_accounts.current_round_speaker_is_super_user`。
+    取不到适配器、账号为空或查询抛错，一律按不是处理。
+    """
+    from nekro_agent.adapters.interface.schemas.platform import PlatformChannel, PlatformMessage, PlatformUser
+
+    user_id = str(platform_userid or "").strip()
+    chat_key = str(db_chat_channel.chat_key or "")
+    if not user_id or not chat_key:
+        return False
+    try:
+        adapter = db_chat_channel.adapter
+        platform_channel = PlatformChannel(
+            channel_id=str(db_chat_channel.channel_id or ""),
+            channel_name=str(db_chat_channel.channel_name or ""),
+            channel_type=db_chat_channel.chat_type,
+            instance_key=str(db_chat_channel.instance_key or ""),
+        )
+        platform_user = PlatformUser(platform_name=adapter.key, user_id=user_id, user_name="")
+        platform_message = PlatformMessage(message_id="", sender_id=user_id, sender_name="")
+    except Exception:
+        logger.warning(f"判断频道管理员失败，按不是处理: chat_key={chat_key}, user_id={user_id}", exc_info=True)
+        return False
+    return await _is_channel_admin(adapter, platform_channel, platform_user, platform_message, chat_key)
 
 
 # 框架自带的命令钩子实现。插件可以替换模块属性 `_try_handle_command`，但这一份引用不会变，
@@ -445,8 +525,8 @@ _warned_command_hooks: Set[str] = set()
 def _resolve_command_hook(args: tuple) -> Callable[..., Awaitable[bool]]:
     """取当前生效的命令钩子；被替换且签名接不住这组参数时退回框架实现
 
-    用 `inspect.signature().bind()` 在调用**之前**判断，而不是捕获调用时的 `TypeError`：
-    插件函数体内自己抛出的 `TypeError` 属于插件的正常报错，不能被误判成签名不符而吞掉。
+    用 `inspect.signature().bind()` 在调用**之前**判断：签名明显不符的包装函数根本不调用，
+    免得它跑到一半才炸。预检只看得到最外层，调用时的报错由 `_dispatch_try_handle_command` 兜底。
     """
     hook: Any = globals()["_try_handle_command"]
     if hook is _FRAMEWORK_TRY_HANDLE_COMMAND:
@@ -474,9 +554,82 @@ def _resolve_command_hook(args: tuple) -> Callable[..., Awaitable[bool]]:
     return hook
 
 
+@dataclass
+class _FrameworkHookState:
+    """一次分发里框架实现 `_try_handle_command` 的进度，由框架实现自己在函数体里填写"""
+
+    entered: bool = False
+    finished: bool = False
+    result: bool = False
+
+
+# 只在 `_dispatch_try_handle_command` 调用被替换的钩子期间有值；框架实现在别处被直接调用时为 None
+_framework_hook_state: ContextVar[Optional[_FrameworkHookState]] = ContextVar(
+    "_framework_hook_state",
+    default=None,
+)
+
+
+def _describe_raise_site(exc: BaseException) -> str:
+    """异常最终抛出的位置（调用栈最后一帧），写进告警，免得排查时只能猜原因"""
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return "<未知位置>"
+    last = frames[-1]
+    return f"{last.filename}:{last.lineno} ({last.name})"
+
+
 async def _dispatch_try_handle_command(*args: Any) -> bool:
     """调用当前生效的命令钩子
 
-    插件替换钩子时写错签名，最多让它自己的附加功能失效，不能拖垮整个消息入口。
+    插件替换钩子时写错签名或自己出错，最多让它自己的附加功能失效，不能拖垮整个消息入口。
+
+    调用前的签名预检只看得到最外层：两个插件先后替换钩子时，外层包装签名对、里层包装签名错，
+    预检放行后在里层抛 `TypeError`。所以替换过的钩子在调用时抛出的异常也在这里接住，
+    但只在**框架实现还没开始处理这条消息**时才改由框架实现处理：
+
+    - 框架实现没被调到（包装在调用原实现之前就出错，典型是里层签名不符）：交给框架实现处理，
+      同一个替换者只告警一次（带异常类型、抛出位置与调用栈）；
+    - 框架实现在包装里出错（例如命令已经执行、发输出时失败）：原样抛出，不再执行第二遍——
+      命令可能有副作用，挂起的 wait 也已被消费，再跑一遍会把命令执行两次、把回答当成聊天；
+    - 框架实现已经处理完、包装的后续代码出错：沿用框架实现的结果，同样不再执行第二遍。
+
+    框架自己的实现出错照旧冒出。
     """
-    return await _resolve_command_hook(args)(*args)
+    hook = _resolve_command_hook(args)
+    if hook is _FRAMEWORK_TRY_HANDLE_COMMAND:
+        return await hook(*args)
+    state = _FrameworkHookState()
+    token = _framework_hook_state.set(state)
+    try:
+        return await hook(*args)
+    except Exception as e:  # noqa: BLE001 - 插件钩子的任何报错都不该让消息丢掉
+        if state.entered and not state.finished:
+            # 框架实现自己出错，异常只是穿过了插件的包装：与没被替换时一样冒出
+            raise
+        owner = f"{getattr(hook, '__module__', '?')}.{getattr(hook, '__qualname__', type(hook).__name__)}"
+        site = _describe_raise_site(e)
+        if state.entered:
+            warn_key = f"{owner}:raised_after_framework"
+            if warn_key not in _warned_command_hooks:
+                _warned_command_hooks.add(warn_key)
+                logger.warning(
+                    f"命令钩子 _try_handle_command 被 {owner} 替换，框架实现已处理完这条消息后，"
+                    f"包装函数抛出 {type(e).__name__}: {e}（位置 {site}）；沿用框架实现的结果，不再重复处理。"
+                    f"该插件依赖这个钩子的附加功能可能没有生效，请检查该插件。",
+                    exc_info=True,
+                )
+            return state.result
+        warn_key = f"{owner}:raised"
+        if warn_key not in _warned_command_hooks:
+            _warned_command_hooks.add(warn_key)
+            logger.warning(
+                f"命令钩子 _try_handle_command 被 {owner} 替换，调用框架实现之前抛出 {type(e).__name__}: {e}"
+                f"（位置 {site}），本条及之后出错的消息改用框架自带实现；该插件依赖这个钩子的附加功能不会生效。"
+                f"若是 TypeError，多半是多个插件先后替换这个钩子、里层包装的签名与框架不符；"
+                f"其他异常请按上面的位置检查该插件。",
+                exc_info=True,
+            )
+        return await _FRAMEWORK_TRY_HANDLE_COMMAND(*args)
+    finally:
+        _framework_hook_state.reset(token)

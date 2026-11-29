@@ -3,6 +3,7 @@ import {
   Alert,
   Autocomplete,
   Box,
+  Chip,
   CircularProgress,
   Divider,
   List,
@@ -40,7 +41,9 @@ import {
   type MemoryType,
 } from '../../services/api/memory'
 import { withDeepLinkInstance } from '../../hooks/useDeepLinkInstance'
+import { useIdentity } from '../../hooks/useIdentity'
 import { useNotification } from '../../hooks/useNotification'
+import { CHIP_VARIANTS } from '../../theme/variants'
 import DeleteConfirmDialog from './DeleteConfirmDialog'
 import MemoryNotFoundState from './MemoryNotFoundState'
 import {
@@ -49,6 +52,7 @@ import {
   MemoryStatusChip,
 } from './MemoryStatusChips'
 import { memoryErrorMessage } from './errorMessage'
+import { isWorkspaceAuthorizedScope } from './filters'
 import { formatDateTime, formatUnixSeconds } from './format'
 
 /**
@@ -61,6 +65,13 @@ import { formatDateTime, formatUnixSeconds } from './format'
  *
  * 状态是 `deleted` / `pruned` 时只读，操作区只剩「彻底删除」：这两种状态下编辑或
  * 冻结都不会改变它是否被注入，摆出来只会让人以为还能救回来。
+ *
+ * 实体与关系也用这一个对话框，但只读：没有可编辑的正文，动作只有删除（关系另有强化 / 降权），
+ * 与后端的动作白名单一致。
+ *
+ * 详情带 `limited` 的行（当前身份只是因为它所在的工作区归自己才看得到）后端只接受强化、降权、
+ * 冻结、保护、改正文与摘要、软删：隔离 / 放回、彻底删除、「涉及的人」与事件的编辑入口在这里收起，
+ * 免得摆出来点了才报错。
  */
 
 interface MemoryItemDialogProps {
@@ -106,8 +117,14 @@ export default function MemoryItemDialog({
   const { t } = useTranslation('memory')
   const { t: tCommon } = useTranslation('common')
   const navigate = useNavigate()
+  const { isTenantScoped } = useIdentity()
 
   const isEpisode = memoryType === 'episode'
+  const isParagraph = memoryType === 'paragraph'
+  const isRelation = memoryType === 'relation'
+  const isEntity = memoryType === 'entity'
+  // 实体与关系：只读展示，没有保存
+  const isSimple = isRelation || isEntity
 
   const [content, setContent] = useState('')
   const [summary, setSummary] = useState('')
@@ -150,10 +167,17 @@ export default function MemoryItemDialog({
       if (itemId === null) throw new Error('memory item id is missing')
       return memoryApi.traceParagraph(itemId)
     },
-    enabled: traceOpen && !isEpisode && itemId !== null,
+    enabled: traceOpen && isParagraph && itemId !== null,
     retry: false,
     refetchOnWindowFocus: false,
   })
+
+  // 按集合比：后端存的是一组账号，只是顺序不同不算改过
+  const basePersons = (detail?.persons ?? []).map(person => person.account)
+  const basePersonSet = new Set(basePersons)
+  const personsDirty =
+    new Set(personAccounts).size !== basePersonSet.size ||
+    personAccounts.some(account => !basePersonSet.has(account))
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -164,11 +188,16 @@ export default function MemoryItemDialog({
           narrative_summary: narrativeSummary,
         })
       }
-      return memoryApi.updateItem(memoryType, itemId, {
-        content,
-        summary,
-        person_accounts: personAccounts,
-      })
+      // 「涉及的人」只在真改了时才带：只靠工作区放行的行改不了它（带上这一项后端会整个拒绝）；
+      // 人没改时带上原样的名单，来源频道被永久删除或聊天记录被清空之后过不了校验，连只改
+      // 错字也保存不了
+      return memoryApi.updateItem(
+        memoryType,
+        itemId,
+        !detail?.limited && personsDirty
+          ? { content, summary, person_accounts: personAccounts }
+          : { content, summary }
+      )
     },
     onSuccess: () => {
       notification.success(t('actions.saveSuccess'))
@@ -203,8 +232,13 @@ export default function MemoryItemDialog({
       ),
   })
 
-  const basePersons = (detail?.persons ?? []).map(person => person.account)
   const isMilestone = detail?.origin_kind === 'affection'
+  // 反查好感记录要带实例：页面范围里有就用范围的，没有（比如嵌在工作区详情里）就用这一行
+  // 自己的。行只靠工作区放行（`limited`，实例不在自己名下）时不给这个入口；两边都没有实例
+  // 只会出现在平台方的全量视图里，那时不带实例去查，与原来一样。
+  // 接口只收 `instance_key`，行上的 `adapter_key` 没处带
+  const milestoneInstanceKey = scope.instance_key || detail?.instance_key || ''
+  const canOpenAffection = isMilestone && !detail?.limited
 
   /**
    * 从记忆条目跳回它所属的好感详情
@@ -219,7 +253,7 @@ export default function MemoryItemDialog({
   const openRecordMutation = useMutation({
     mutationFn: async () => {
       if (itemId === null) throw new Error('memory item id is missing')
-      return affectionApi.recordOfMilestone(itemId, scope.instance_key)
+      return affectionApi.recordOfMilestone(itemId, milestoneInstanceKey)
     },
     onSuccess: data => {
       onClose()
@@ -236,14 +270,24 @@ export default function MemoryItemDialog({
       ),
   })
 
-  const personsDirty =
-    personAccounts.length !== basePersons.length ||
-    personAccounts.some((account, index) => account !== basePersons[index])
-  const isDirty = detail
-    ? isEpisode
-      ? title !== (detail.title ?? '') || narrativeSummary !== (detail.narrative_summary ?? '')
-      : content !== (detail.content ?? '') || summary !== (detail.summary ?? '') || personsDirty
-    : false
+  const isLimited = Boolean(detail?.limited)
+  // 彻底删除前的连带预览走批量接口，而租户按工作区授权时那个接口只接受删除、冻结、解冻。
+  // 能在这里点到彻底删除的行，实例一定在自己名下（不是的话是 `limited`，按钮已经收起），
+  // 所以这种范围下换成这一行自己的实例去预览
+  const deleteScope: MemoryScopeParams =
+    isTenantScoped && isWorkspaceAuthorizedScope(scope) && detail?.instance_key
+      ? { instance_key: detail.instance_key, adapter_key: detail.adapter_key || undefined }
+      : scope
+  // 只靠工作区放行的事件没有能改的东西（标题与叙事都改不了）
+  const canEdit = !isSimple && !(isEpisode && isLimited)
+  const isDirty =
+    detail && canEdit
+      ? isEpisode
+        ? title !== (detail.title ?? '') || narrativeSummary !== (detail.narrative_summary ?? '')
+        : content !== (detail.content ?? '') ||
+          summary !== (detail.summary ?? '') ||
+          (!isLimited && personsDirty)
+      : false
 
   const isReadOnly = detail ? READ_ONLY_STATUSES.includes(detail.status) : false
   const isActive = detail?.status === 'active'
@@ -341,27 +385,29 @@ export default function MemoryItemDialog({
             size="small"
             disabled={isReadOnly}
           />
-          <Autocomplete
-            multiple
-            freeSolo
-            size="small"
-            options={basePersons}
-            value={personAccounts}
-            disabled={isReadOnly}
-            onChange={(_event, next) => setPersonAccounts(next)}
-            getOptionLabel={option => {
-              const person = detail.persons?.find(item => item.account === option)
-              return person?.display_name || option
-            }}
-            renderInput={params => (
-              <TextField
-                {...params}
-                label={t('detail.persons')}
-                helperText={t('detail.personsHelper')}
-                size="small"
-              />
-            )}
-          />
+          {!isLimited && (
+            <Autocomplete
+              multiple
+              freeSolo
+              size="small"
+              options={basePersons}
+              value={personAccounts}
+              disabled={isReadOnly}
+              onChange={(_event, next) => setPersonAccounts(next)}
+              getOptionLabel={option => {
+                const person = detail.persons?.find(item => item.account === option)
+                return person?.display_name || option
+              }}
+              renderInput={params => (
+                <TextField
+                  {...params}
+                  label={t('detail.persons')}
+                  helperText={t('detail.personsHelper')}
+                  size="small"
+                />
+              )}
+            />
+          )}
         </Box>
         <Divider />
         <Box
@@ -403,11 +449,11 @@ export default function MemoryItemDialog({
         </Box>
         {/* 里程碑软删之后这条记忆是只读的，但「跳回好感页」仍要给 ——
             找回关系里程碑的入口就在这里，藏在只读判断后面等于找不回来。 */}
-        {(isMilestone || !isReadOnly) && (
+        {(canOpenAffection || !isReadOnly) && (
           <>
             <Divider />
             <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
-              {isMilestone && (
+              {canOpenAffection && (
                 <ActionButton
                   tone="ghost"
                   startIcon={<FavoriteRoundedIcon />}
@@ -436,6 +482,11 @@ export default function MemoryItemDialog({
 
   const renderEpisodeBody = () => {
     if (!detail) return null
+    // 参与实体与成员段落都只读，后端只列当前身份看得见的；成员段落已按事件时间排好
+    const participants = Array.isArray(detail.participant_entities)
+      ? detail.participant_entities
+      : []
+    const members = Array.isArray(detail.paragraphs) ? detail.paragraphs : []
     return (
       <>
         <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
@@ -445,7 +496,7 @@ export default function MemoryItemDialog({
             onChange={event => setTitle(event.target.value)}
             fullWidth
             size="small"
-            disabled={isReadOnly}
+            disabled={isReadOnly || isLimited}
           />
           <TextField
             label={t('detail.narrativeSummary')}
@@ -455,8 +506,46 @@ export default function MemoryItemDialog({
             minRows={4}
             fullWidth
             size="small"
-            disabled={isReadOnly}
+            disabled={isReadOnly || isLimited}
           />
+          {participants.length > 0 && (
+            <Box>
+              <Typography variant="caption" color="text.secondary">
+                {t('detail.participants')}
+              </Typography>
+              <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap sx={{ mt: 0.5 }}>
+                {participants.map(participant => (
+                  <Chip
+                    key={participant.id}
+                    size="small"
+                    label={participant.name || `#${participant.id}`}
+                    sx={CHIP_VARIANTS.base(true)}
+                  />
+                ))}
+              </Stack>
+            </Box>
+          )}
+          {members.length > 0 && (
+            <Box>
+              <Typography variant="caption" color="text.secondary">
+                {t('detail.timeline')}
+              </Typography>
+              <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75, mt: 0.5 }}>
+                {members.map(member => (
+                  <Box key={member.id} sx={{ minWidth: 0 }}>
+                    {member.event_time && (
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        {formatDateTime(member.event_time)}
+                      </Typography>
+                    )}
+                    <Typography variant="body2" noWrap title={member.summary}>
+                      {member.summary || `#${member.id}`}
+                    </Typography>
+                  </Box>
+                ))}
+              </Box>
+            </Box>
+          )}
         </Box>
         <Divider />
         <Box
@@ -488,21 +577,151 @@ export default function MemoryItemDialog({
     )
   }
 
+  const formatWeight = (value: number | undefined) =>
+    value === undefined ? '—' : value.toFixed(2)
+
+  /** 关系的主语 / 宾语：名字为空（实体不在或看不见）时只剩编号 */
+  const renderEntityRef = (name: string | undefined, entityId: number | undefined) => (
+    <>
+      {name || '—'}
+      {entityId !== undefined && (
+        <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: 0.75 }}>
+          #{entityId}
+        </Typography>
+      )}
+    </>
+  )
+
+  const infoGridSx = {
+    display: 'grid',
+    gridTemplateColumns: { xs: '1fr', sm: '160px 1fr' },
+    columnGap: 2,
+    rowGap: 0.75,
+    alignItems: 'baseline',
+  }
+
+  const renderRelationBody = () => {
+    if (!detail) return null
+    return (
+      <Box sx={infoGridSx}>
+        <InfoRow label={t('detail.subject')}>
+          {renderEntityRef(detail.subject_name, detail.subject_entity_id)}
+        </InfoRow>
+        <InfoRow label={t('detail.predicate')}>{detail.predicate || '—'}</InfoRow>
+        <InfoRow label={t('detail.object')}>
+          {renderEntityRef(detail.object_name, detail.object_entity_id)}
+        </InfoRow>
+        <InfoRow label={t('detail.effectiveWeight')}>
+          {formatWeight(detail.effective_weight)}
+        </InfoRow>
+        <InfoRow label={t('detail.baseWeight')}>{formatWeight(detail.base_weight)}</InfoRow>
+        <InfoRow label={t('detail.cognitive')}>{cognitiveLabel}</InfoRow>
+        <InfoRow label={t('detail.sourceParagraph')}>
+          {detail.paragraph_id ? `#${detail.paragraph_id}` : '—'}
+        </InfoRow>
+        <InfoRow label={t('detail.partition')}>{partitionLabel}</InfoRow>
+        <InfoRow label={t('detail.instance')}>{instanceLabel}</InfoRow>
+      </Box>
+    )
+  }
+
+  const renderEntityBody = () => {
+    if (!detail) return null
+    const aliases = Array.isArray(detail.aliases)
+      ? detail.aliases.filter(alias => typeof alias === 'string' && alias.trim() !== '')
+      : []
+    return (
+      <Box sx={infoGridSx}>
+        <InfoRow label={t('detail.entityName')}>{detail.name || '—'}</InfoRow>
+        <InfoRow label={t('detail.canonicalName')}>{detail.canonical_name || '—'}</InfoRow>
+        <InfoRow label={t('detail.entityType')}>
+          {detail.entity_type
+            ? t(`graph.entityType.${detail.entity_type}`, { defaultValue: detail.entity_type })
+            : '—'}
+        </InfoRow>
+        <InfoRow label={t('detail.aliases')}>
+          {aliases.length > 0 ? aliases.join(' · ') : '—'}
+        </InfoRow>
+        <InfoRow label={t('detail.appearances')}>
+          {detail.appearance_count === undefined
+            ? '—'
+            : detail.appearance_count.toLocaleString()}
+        </InfoRow>
+        <InfoRow label={t('detail.partition')}>{partitionLabel}</InfoRow>
+        <InfoRow label={t('detail.instance')}>{instanceLabel}</InfoRow>
+      </Box>
+    )
+  }
+
+  const weightButtons = (
+    <>
+      <SimpleTooltip title={t('actions.reinforce')}>
+        <IconActionButton
+          size="small"
+          disabled={actionMutation.isPending}
+          onClick={() => actionMutation.mutate('reinforce')}
+          aria-label={t('actions.reinforce')}
+        >
+          <TrendingUpIcon fontSize="small" />
+        </IconActionButton>
+      </SimpleTooltip>
+      <SimpleTooltip title={t('actions.demote')}>
+        <IconActionButton
+          size="small"
+          disabled={actionMutation.isPending}
+          onClick={() => actionMutation.mutate('demote')}
+          aria-label={t('actions.demote')}
+        >
+          <TrendingDownIcon fontSize="small" />
+        </IconActionButton>
+      </SimpleTooltip>
+    </>
+  )
+
   const renderActions = () => {
     if (!detail) return undefined
+
+    // 实体与关系：没有保存，也不给彻底删除；失活之后只能看
+    if (isSimple) {
+      return (
+        <Box
+          sx={{ display: 'flex', width: '100%', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}
+        >
+          {isActive && (
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexWrap: 'wrap' }}>
+              {isRelation && weightButtons}
+              <ActionButton
+                tone="ghost"
+                size="small"
+                startIcon={<DeleteOutlineIcon />}
+                onClick={() => setConfirmMode('soft')}
+              >
+                {t('actions.delete')}
+              </ActionButton>
+            </Box>
+          )}
+          <Box sx={{ flex: 1 }} />
+          <ActionButton tone="ghost" onClick={onClose}>
+            {tCommon('actions.close')}
+          </ActionButton>
+        </Box>
+      )
+    }
 
     if (isReadOnly) {
       return (
         <Box
           sx={{ display: 'flex', width: '100%', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}
         >
-          <ActionButton
-            tone="danger"
-            startIcon={<DeleteForeverIcon />}
-            onClick={() => setConfirmMode('hard')}
-          >
-            {t('actions.hardDelete')}
-          </ActionButton>
+          {!isLimited && (
+            <ActionButton
+              tone="danger"
+              startIcon={<DeleteForeverIcon />}
+              onClick={() => setConfirmMode('hard')}
+            >
+              {t('actions.hardDelete')}
+            </ActionButton>
+          )}
           <Box sx={{ flex: 1 }} />
           <ActionButton tone="ghost" onClick={onClose}>
             {tCommon('actions.close')}
@@ -540,29 +759,10 @@ export default function MemoryItemDialog({
                   )}
                 </IconActionButton>
               </SimpleTooltip>
-              <SimpleTooltip title={t('actions.reinforce')}>
-                <IconActionButton
-                  size="small"
-                  disabled={actionMutation.isPending}
-                  onClick={() => actionMutation.mutate('reinforce')}
-                  aria-label={t('actions.reinforce')}
-                >
-                  <TrendingUpIcon fontSize="small" />
-                </IconActionButton>
-              </SimpleTooltip>
-              <SimpleTooltip title={t('actions.demote')}>
-                <IconActionButton
-                  size="small"
-                  disabled={actionMutation.isPending}
-                  onClick={() => actionMutation.mutate('demote')}
-                  aria-label={t('actions.demote')}
-                >
-                  <TrendingDownIcon fontSize="small" />
-                </IconActionButton>
-              </SimpleTooltip>
+              {weightButtons}
             </>
           )}
-          {isActive && (
+          {isActive && !isLimited && (
             <ActionButton
               tone="ghost"
               size="small"
@@ -573,7 +773,7 @@ export default function MemoryItemDialog({
               {t('actions.quarantine')}
             </ActionButton>
           )}
-          {isQuarantined && (
+          {isQuarantined && !isLimited && (
             <ActionButton
               tone="ghost"
               size="small"
@@ -594,27 +794,37 @@ export default function MemoryItemDialog({
               {t('actions.delete')}
             </ActionButton>
           )}
-          <ActionButton
-            tone="ghost"
-            size="small"
-            startIcon={<DeleteForeverIcon />}
-            onClick={() => setConfirmMode('hard')}
-          >
-            {t('actions.hardDelete')}
-          </ActionButton>
+          {!isLimited && (
+            <ActionButton
+              tone="ghost"
+              size="small"
+              startIcon={<DeleteForeverIcon />}
+              onClick={() => setConfirmMode('hard')}
+            >
+              {t('actions.hardDelete')}
+            </ActionButton>
+          )}
         </Box>
 
         <Box sx={{ flex: 1 }} />
-        <ActionButton tone="ghost" onClick={onClose} disabled={saveMutation.isPending}>
-          {tCommon('actions.cancel')}
-        </ActionButton>
-        <ActionButton
-          tone="primary"
-          disabled={!isDirty || saveMutation.isPending}
-          onClick={() => saveMutation.mutate()}
-        >
-          {t('actions.save')}
-        </ActionButton>
+        {canEdit ? (
+          <>
+            <ActionButton tone="ghost" onClick={onClose} disabled={saveMutation.isPending}>
+              {tCommon('actions.cancel')}
+            </ActionButton>
+            <ActionButton
+              tone="primary"
+              disabled={!isDirty || saveMutation.isPending}
+              onClick={() => saveMutation.mutate()}
+            >
+              {t('actions.save')}
+            </ActionButton>
+          </>
+        ) : (
+          <ActionButton tone="ghost" onClick={onClose}>
+            {tCommon('actions.close')}
+          </ActionButton>
+        )}
       </Box>
     )
   }
@@ -644,21 +854,43 @@ export default function MemoryItemDialog({
 
     return (
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 1 }}>
+        {isLimited && (
+          <Typography variant="caption" color="text.secondary">
+            {t('detail.limitedNote')}
+          </Typography>
+        )}
         <Stack direction="row" spacing={1} alignItems="center" sx={{ flexWrap: 'wrap' }}>
-          <MemoryStatusChip status={detail.status} />
+          {/* 实体与关系只有两态：详情接口把失活报成 `deleted`，这里与列表同一个说法 */}
+          <MemoryStatusChip
+            status={isSimple && detail.status === 'deleted' ? 'inactive' : detail.status}
+          />
           <MemoryFlagChips isFrozen={detail.is_frozen} isProtected={detail.is_protected} />
           {detail.is_sensitive && <MemorySensitiveChip />}
         </Stack>
-        {isEpisode ? renderEpisodeBody() : renderParagraphBody()}
+        {isEpisode
+          ? renderEpisodeBody()
+          : isRelation
+            ? renderRelationBody()
+            : isEntity
+              ? renderEntityBody()
+              : renderParagraphBody()}
       </Box>
     )
   }
+
+  const dialogTitle = isEpisode
+    ? t('detail.episodeTitle')
+    : isRelation
+      ? t('detail.relationTitle')
+      : isEntity
+        ? t('detail.entityTitle')
+        : t('detail.title')
 
   return (
     <NekroDialog
       open={itemId !== null}
       onClose={onClose}
-      title={isEpisode ? t('detail.episodeTitle') : t('detail.title')}
+      title={dialogTitle}
       maxWidth="md"
       actions={renderActions()}
     >
@@ -669,7 +901,7 @@ export default function MemoryItemDialog({
           memoryType={memoryType}
           itemId={itemId}
           hard={confirmMode === 'hard'}
-          scope={scope}
+          scope={deleteScope}
           onClose={() => setConfirmMode(null)}
           onDeleted={() => {
             setConfirmMode(null)

@@ -32,6 +32,47 @@ MILESTONES_PER_RECORD = 5
 # 里程碑节点标签取段落摘要的前多少个字
 _MILESTONE_LABEL_CHARS = 28
 
+# 一个人节点最多带几个实例：没选实例时前端要据此让人挑一个去打开人物卡，
+# 列全了菜单会长得没边，而一个人同时出现在八个以上实例里已经很少见。
+_PERSON_INSTANCES_LIMIT = 8
+
+
+def _person_instances(rows: Sequence[GraphRow]) -> list[dict[str, str]]:
+    """这个人出现在哪些实例上，按 `(adapter_key, instance_key)` 去重排序
+
+    行按「域」隔离，而一个人可以在几个域里各有一份好感；人物卡要能在其中任何一个实例里
+    打开，所以这里收的是**本次结果里这个人出现过的全部实例**，不是某一行的域。
+
+    只收两段标识都非空的行：组域的行这两列本来就是空串，组不是一个能选中的实例；
+    单实例适配器的实例段也是空串，同样选不出一个具体实例，一并排除。
+    """
+    pairs = sorted(
+        {
+            (str(row.record.adapter_key or ""), str(row.record.instance_key or ""))
+            for row in rows
+            if str(row.record.adapter_key or "") and str(row.record.instance_key or "")
+        },
+    )
+    return [{"adapter_key": adapter_key, "instance_key": instance_key} for adapter_key, instance_key in pairs][
+        :_PERSON_INSTANCES_LIMIT
+    ]
+
+
+def _person_instanceless_adapters(rows: Sequence[GraphRow]) -> list[str]:
+    """这个人出现过的「没有实例段」的适配器（如网页聊天），去重排序
+
+    `_person_instances` 不收这类行，于是「只在实例组里出现」和「只在网页测试会话里出现」
+    在前端看起来都是空清单；前者在顶栏选组里的一个实例就能打开人物卡，后者根本没有实例可选。
+    这份清单让人物卡入口把不可用的原因说对。组域的行适配器列也是空串，不算在内。
+    """
+    return sorted(
+        {
+            str(row.record.adapter_key or "")
+            for row in rows
+            if str(row.record.adapter_key or "") and not str(row.record.instance_key or "")
+        },
+    )
+
 
 @dataclass(frozen=True)
 class GraphRow:
@@ -231,6 +272,9 @@ def build_affection_graph(
                     "last_chat_key": last_seen.record.last_chat_key if last_seen else "",
                     "records": records,
                     "milestone_count": milestone_count,
+                    # 全局视图（没选实例）时前端要靠这份清单决定去哪个实例打开人物卡
+                    "instances": _person_instances(person_rows),
+                    "instanceless_adapters": _person_instanceless_adapters(person_rows),
                 },
             ),
         )

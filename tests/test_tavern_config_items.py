@@ -1,6 +1,6 @@
 """酒馆兼容与高级提示词槽位的配置项契约
 
-七项配置的默认值、分类、可覆盖与审计 / 确认标记都要钉住：这些标记决定前端会不会
+六项配置的默认值、分类、可覆盖与审计 / 确认标记都要钉住：这些标记决定前端会不会
 显示覆盖开关、后端写入口会不会写审计。三个槽位出厂必须是空串——NA 不内置任何
 破限文字，默认值或说明里出现示例文字，等于把一个提示词模板塞给了所有部署。
 
@@ -116,19 +116,14 @@ def _instance_key(instance_key: str) -> str:
 class TestDefaultsAndFlags:
     def test_tavern_compatibility_defaults(self) -> None:
         assert CoreConfig.model_fields["TAVERN_COMPAT_ENABLED"].default is True
-        assert CoreConfig.model_fields["PERSONA_GREETING_ENABLED"].default is False
         assert CoreConfig.model_fields["TAVERN_TRIAL_DAILY_LIMIT"].default == 100
 
         assert _extra("TAVERN_COMPAT_ENABLED")["i18n_category"] == TAVERN_CATEGORY
-        assert _extra("PERSONA_GREETING_ENABLED")["i18n_category"] == TAVERN_CATEGORY
         assert _extra("TAVERN_TRIAL_DAILY_LIMIT")["i18n_category"] == TAVERN_CATEGORY
 
-        # 回滚闸与试发上限是平台方全局项；开场白已废弃但保留覆盖，旧的覆盖文件照常读得进来
+        # 回滚闸与试发上限是平台方全局项
         assert not _extra("TAVERN_COMPAT_ENABLED").get("overridable")
         assert not _extra("TAVERN_TRIAL_DAILY_LIMIT").get("overridable")
-        assert _extra("PERSONA_GREETING_ENABLED")["is_hidden"] is True
-        assert _extra("PERSONA_GREETING_ENABLED")["overridable"] is True
-        assert not _extra("PERSONA_GREETING_ENABLED").get("tenant_may_only_lower")
 
         assert CoreConfig(TAVERN_TRIAL_DAILY_LIMIT=0).TAVERN_TRIAL_DAILY_LIMIT == 0
         with pytest.raises(ValueError):
@@ -163,7 +158,6 @@ class TestDefaultsAndFlags:
     def test_both_categories_have_bilingual_titles(self) -> None:
         for name in (
             "TAVERN_COMPAT_ENABLED",
-            "PERSONA_GREETING_ENABLED",
             "TAVERN_TRIAL_DAILY_LIMIT",
             "PROMPT_ADVANCED_SLOTS_ENABLED",
             "PROMPT_POST_HISTORY",
@@ -179,7 +173,6 @@ class TestDefaultsAndFlags:
     def test_override_model_contains_only_the_overridable_items(self) -> None:
         """`不可覆盖` 不能只写在说明里：覆盖模型里根本不该生成对应字段"""
         fields = OverridableConfig.model_fields
-        assert "enable_PERSONA_GREETING_ENABLED" in fields
         assert "enable_PROMPT_ADVANCED_SLOTS_ENABLED" in fields
         assert "enable_PROMPT_POST_HISTORY" in fields
         assert "enable_PROMPT_AUXILIARY" in fields

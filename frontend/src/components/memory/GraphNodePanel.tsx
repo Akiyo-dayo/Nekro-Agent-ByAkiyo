@@ -28,7 +28,6 @@ import GppGoodIcon from '@mui/icons-material/GppGood'
 import ListAltIcon from '@mui/icons-material/ListAlt'
 import MoreHorizRoundedIcon from '@mui/icons-material/MoreHorizRounded'
 import OpenInNewIcon from '@mui/icons-material/OpenInNew'
-import PersonOutlineIcon from '@mui/icons-material/PersonOutline'
 import RestoreIcon from '@mui/icons-material/Restore'
 import ShieldRoundedIcon from '@mui/icons-material/ShieldRounded'
 import TrendingDownIcon from '@mui/icons-material/TrendingDown'
@@ -52,13 +51,14 @@ import { BORDER_RADIUS, CHIP_VARIANTS, SCROLLBAR_VARIANTS } from '../../theme/va
 import DeleteConfirmDialog from './DeleteConfirmDialog'
 import MemoryNotFoundState from './MemoryNotFoundState'
 import PersonNames from './PersonNames'
-import PersonCardDrawer from '../person/PersonCardDrawer'
+import PersonCardButton from '../person/PersonCardButton'
 import { memoryErrorMessage } from './errorMessage'
 import { formatDateTime } from './format'
 import {
   graphNodeActions,
   isItemType,
   isMilestoneNode,
+  metaInstances,
   metaNumber,
   metaString,
   metaStrings,
@@ -146,10 +146,8 @@ export default function GraphNodePanel({
   onShowPersonInItems,
 }: GraphNodePanelProps) {
   const theme = useTheme()
-  const [cardAccount, setCardAccount] = useState<string | null>(null)
   const adapterKey = scope.adapter_key ?? ''
   const instanceKey = scope.instance_key ?? ''
-  const canOpenCard = Boolean(adapterKey && instanceKey)
 
   return (
     <>
@@ -194,20 +192,11 @@ export default function GraphNodePanel({
             onSelectNode={onSelectNode}
             onFocusPerson={onFocusPerson}
             onShowPersonInItems={onShowPersonInItems}
-            canOpenCard={canOpenCard}
-            onOpenPersonCard={setCardAccount}
+            scopeAdapterKey={adapterKey}
+            scopeInstanceKey={instanceKey}
           />
         )}
       </Box>
-      {canOpenCard && (
-        <PersonCardDrawer
-          open={cardAccount !== null}
-          onClose={() => setCardAccount(null)}
-          adapterKey={adapterKey}
-          instanceKey={instanceKey}
-          account={cardAccount ?? ''}
-        />
-      )}
     </>
   )
 }
@@ -354,8 +343,8 @@ function PersonBody({
   onSelectNode,
   onFocusPerson,
   onShowPersonInItems,
-  canOpenCard,
-  onOpenPersonCard,
+  scopeAdapterKey,
+  scopeInstanceKey,
 }: {
   node: MemoryGraphNode
   accent: string
@@ -364,12 +353,11 @@ function PersonBody({
   onSelectNode: (nodeId: string) => void
   onFocusPerson: (account: string) => void
   onShowPersonInItems: (account: string) => void
-  canOpenCard: boolean
-  onOpenPersonCard: (account: string) => void
+  scopeAdapterKey: string
+  scopeInstanceKey: string
 }) {
   const theme = useTheme()
   const { t } = useTranslation('memory')
-  const { t: tPerson } = useTranslation('person')
   const account = metaString(node.metadata, 'account')
   const accounts = metaStrings(node.metadata, 'accounts')
   const callName = metaString(node.metadata, 'call_name')
@@ -414,17 +402,15 @@ function PersonBody({
         <Typography variant="caption" color="text.secondary">
           {t('graph.person.note')}
         </Typography>
-        {canOpenCard && (
+        {account && (
           <Box>
-            <ActionButton
-              tone="ghost"
-              size="small"
-              startIcon={<PersonOutlineIcon />}
-              onClick={() => onOpenPersonCard(account)}
-              disabled={!account}
-            >
-              {tPerson('open')}
-            </ActionButton>
+            <PersonCardButton
+              account={account}
+              scopeAdapterKey={scopeAdapterKey}
+              scopeInstanceKey={scopeInstanceKey}
+              instances={metaInstances(node.metadata, 'instances')}
+              variant="button"
+            />
           </Box>
         )}
         <RelatedSection neighbours={neighbours} onSelectNode={onSelectNode} />

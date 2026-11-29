@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from pydantic import BaseModel, Field
@@ -24,7 +25,10 @@ from nekro_agent.models.db_workspace_comm_log import DBWorkspaceCommLog
 from nekro_agent.schemas.errors import ValidationError
 from nekro_agent.services.identity_scope import resolve_preset_id
 from nekro_agent.services.memory.consolidator import (
+    ConsolidationBatchFailed,
+    ConsolidationBatchSkipped,
     ConsolidationResult,
+    EpisodicConsolidator,
     advance_consolidation_cursor,
     consolidate_workspace,
 )
@@ -32,10 +36,10 @@ from nekro_agent.services.memory.feature_flags import (
     MemoryOperation,
     ensure_memory_system_enabled,
     is_domain_scope_enabled,
+    is_memory_enabled_for_channel,
     is_memory_system_enabled,
 )
-from nekro_agent.services.memory.instance_scope import CONSOLE_ONLY_PRESET_ID, CONSOLE_USER_CHAT_KEY
-from nekro_agent.services.memory.persons import persons_of_paragraphs
+from nekro_agent.services.memory.instance_scope import CONSOLE_ONLY_PRESET_ID, CONSOLE_USER_CHAT_KEY, NO_PRESET_ID
 from nekro_agent.services.memory.qdrant_manager import memory_qdrant_manager
 from nekro_agent.services.memory.rebuild_state_store import (
     MemoryRebuildChannelsFile,
@@ -77,10 +81,34 @@ _scheduled_jobs: set[str] = set()
 REBUILD_TRANSIENT_RETRY_DELAYS = (30.0, 60.0, 120.0)
 # 重试等待期间查取消的间隔。取消请求通常来自后台按钮，半秒的响应足够快。
 REBUILD_CANCEL_POLL_SECONDS = 0.5
+# 删旧域行之前，等这个频道在途的那一批实时沉淀结束的上限（秒）。一批实时沉淀通常几十秒；
+# 等不到就什么都不删、这次不重建，免得那一批回来后写出与重建重复的段落、把游标拉回去。
+REBUILD_LIVE_BATCH_WAIT_SECONDS = 300.0
+# 删旧域行之前先拿回放的头一批试调沉淀模型（只调模型、不写库）。对话文本太短的批次不会真的
+# 调模型，最多往后看这么多批找一批能试的；都试不了就照常开始（这几批回放时同样不调模型）。
+REBUILD_PROBE_MAX_BATCHES = 3
 
 # 正在做域行重建的频道。工作区重建的频道阶段与单频道重建都要登记，
 # 调度器据此暂停这个频道的实时沉淀（两边会写同一份域行，撞上就是重复）。
 _domain_channel_rebuilds: set[str] = set()
+
+# 进程内的工作区重建取消登记表。取消接口写状态文件之外在这里登记 job_id：正在跑的任务手里
+# 拿的是开始时读进内存的那份状态，只看它永远看不到取消，下一次落盘还会把文件里的取消冲掉。
+_cancel_requested_jobs: set[str] = set()
+
+# 沉淀跳过原因 → 给人看的说法。认不出的原样显示。
+_SKIP_REASON_TEXT = {
+    "parse_failed": "模型回复解析不出记忆 JSON",
+    "content_blocked": "请求被内容策略拦截",
+    "provider_refusal": "供应商返回了拒答页",
+    "memory_disabled": "这个频道的聊天记忆已关闭",
+    "channel_missing": "找不到这个频道",
+    "domain_scope_disabled": "记忆域分区已关闭",
+}
+
+
+def describe_skip_reason(reason: str | None) -> str:
+    return _SKIP_REASON_TEXT.get(reason or "", reason or "未知原因")
 
 
 def is_domain_channel_rebuild_running(chat_key: str) -> bool:
@@ -100,8 +128,11 @@ class RebuildEstimate(BaseModel):
 
     chat_key: str
     message_count: int
+    # 含删旧记忆之前那一次试调；没有消息可回放时为 0
     estimated_calls: int
     cutoff: str | None = None
+    # 这个频道的聊天记忆开着没有。关着时重建会被拒绝（只删不写），界面可据此禁用按钮或提示
+    chat_memory_enabled: bool = True
 
 
 class MemoryRebuildResult(BaseModel):
@@ -116,6 +147,14 @@ class MemoryRebuildResult(BaseModel):
     episodic_paragraphs_created: int = 0
     semantic_tasks_replayed: int = 0
     episodes_created: int = 0
+    # 单频道重建被请求取消：在批次之间停下了（旧域行已经删掉，只回放了一部分），
+    # 或者在删除旧域行之前就停下了（此时 `paragraphs_deleted` 为 0，旧域行原样保留）
+    cancelled: bool = False
+    # 单频道重建在删旧域行之前试调沉淀模型就失败了：频道记为失败，但旧域行原样保留
+    probe_failed: bool = False
+    # 回放中被沉淀判为跳过的批次数与最近一次原因（全部被跳过时频道记为失败）
+    skipped_batches: int = 0
+    last_skip_reason: str | None = None
 
 
 class MemoryRebuildChannelStatusView(BaseModel):
@@ -150,6 +189,8 @@ class MemoryRebuildStatus(BaseModel):
     total_channels: int = 0
     completed_channels: int = 0
     total_messages_processed: int = 0
+    # 这次任务要不要回放绑定频道。旧任务的状态文件没有这个键，读成 True（照旧回放）。
+    include_channels: bool = True
     channels: list[MemoryRebuildChannelStatusView] = []
 
 
@@ -191,16 +232,9 @@ async def _count_channel_messages(chat_key: str, start_cursor: int, upper_bound:
 
 
 async def _reset_workspace_structured_memory(workspace_id: int) -> int:
-    paragraph_count = await DBMemParagraph.filter(workspace_id=workspace_id).count()
-    await DBMemReinforcementLog.filter(workspace_id=workspace_id).delete()
-    await DBMemRelation.filter(workspace_id=workspace_id).delete()
-    await DBMemEntity.filter(workspace_id=workspace_id).delete()
-    await DBMemEpisode.filter(workspace_id=workspace_id).delete()
-    # 段落的人按段落 ID 挂，先清关联行再删段落。
-    await persons_of_paragraphs(workspace_id=workspace_id).delete()
-    await DBMemParagraph.filter(workspace_id=workspace_id).delete()
-    await memory_qdrant_manager.delete_by_workspace(workspace_id)
-    return paragraph_count
+    from nekro_agent.services.memory.maintenance import clear_workspace_memory
+
+    return await clear_workspace_memory(workspace_id)
 
 
 async def _count_semantic_logs(workspace_id: int, cutoff: datetime | None) -> int:
@@ -240,7 +274,39 @@ def _mark_heartbeat(state: MemoryRebuildJobState) -> None:
     state.lease_expires_at = lease_expiry_iso()
 
 
+def _job_cancel_requested(state: MemoryRebuildJobState) -> bool:
+    """这个工作区重建任务有没有被请求取消
+
+    除了内存里这份状态，还要看进程内的取消登记表：取消接口改的是状态文件，正在跑的任务
+    不会重读文件。命中时顺手把内存里的标记也置上，后面的落盘就带着它。
+    """
+    if state.cancel_requested:
+        return True
+    if state.job_id in _cancel_requested_jobs:
+        state.cancel_requested = True
+        return True
+    return False
+
+
+def _absorb_cancel_request(state: MemoryRebuildJobState) -> None:
+    """落盘前把别处写进状态文件的取消请求并进内存这一份，只许「未取消 → 已取消」
+
+    `write_job_state` 是整份覆盖。不先合并的话，取消接口刚写进文件的 `cancel_requested`
+    会被下一次进度落盘冲回 False，任务照常跑完并标成 completed。登记表只在本进程有效，
+    文件这一路兜住别的进程发来的取消。终态不再合并。
+    """
+    if state.is_terminal():
+        return
+    if not _job_cancel_requested(state):
+        on_disk = read_job_state(state.job_id)
+        if on_disk is None or not on_disk.cancel_requested:
+            return
+        state.cancel_requested = True
+    state.status = RebuildJobStatus.CANCEL_REQUESTED
+
+
 def _persist_state(state: MemoryRebuildJobState, channels_file: MemoryRebuildChannelsFile | None = None) -> None:
+    _absorb_cancel_request(state)
     _mark_heartbeat(state)
     write_job_state(state)
     if channels_file is not None:
@@ -294,25 +360,30 @@ async def _ensure_initialized(
     deleted_paragraphs = 0
     cutoff = datetime.fromisoformat(state.snapshot.cutoff) if state.snapshot.cutoff else None
     if not state.checkpoints.snapshot_built or not state.checkpoints.channels_initialized:
+        # 建快照时按当时的闸定下这次重建要不要回放绑定频道，落盘后不再变：闸开时聊天记忆
+        # 在域分区里，由「记忆」页按频道 / 实例重建，工作区重建只管工作区自己那一份。
+        # 闸开时不查频道表，快照里的频道数与消息数都是 0。
+        state.include_channels = not is_domain_scope_enabled()
         state.status = RebuildJobStatus.INITIALIZING
         state.phase = RebuildJobPhase.SNAPSHOT
         state.started_at = state.started_at or utcnow_iso()
-        workspace_channels = await DBChatChannel.filter(workspace_id=state.workspace_id).order_by("id")
         channels: dict[str, MemoryRebuildChannelState] = {}
         total_messages = 0
-        for channel in workspace_channels:
-            start_cursor = await _find_last_message_db_id_before_cutoff(channel.chat_key, cutoff)
-            upper_bound = await _find_latest_message_db_id(channel.chat_key)
-            total = await _count_channel_messages(channel.chat_key, start_cursor, upper_bound)
-            channels[channel.chat_key] = MemoryRebuildChannelState(
-                status=RebuildChannelStatus.COMPLETED if total == 0 else RebuildChannelStatus.PENDING,
-                message_count_total=total,
-                message_count_processed=0 if total > 0 else total,
-                cursor_start_db_id=start_cursor,
-                cursor_current_db_id=start_cursor,
-                cursor_upper_bound_db_id=upper_bound,
-            )
-            total_messages += total
+        if state.include_channels:
+            workspace_channels = await DBChatChannel.filter(workspace_id=state.workspace_id).order_by("id")
+            for channel in workspace_channels:
+                start_cursor = await _find_last_message_db_id_before_cutoff(channel.chat_key, cutoff)
+                upper_bound = await _find_latest_message_db_id(channel.chat_key)
+                total = await _count_channel_messages(channel.chat_key, start_cursor, upper_bound)
+                channels[channel.chat_key] = MemoryRebuildChannelState(
+                    status=RebuildChannelStatus.COMPLETED if total == 0 else RebuildChannelStatus.PENDING,
+                    message_count_total=total,
+                    message_count_processed=0 if total > 0 else total,
+                    cursor_start_db_id=start_cursor,
+                    cursor_current_db_id=start_cursor,
+                    cursor_upper_bound_db_id=upper_bound,
+                )
+                total_messages += total
         channels_file.channels = channels
         state.snapshot = RebuildSnapshot(
             cutoff=state.snapshot.cutoff,
@@ -328,7 +399,7 @@ async def _ensure_initialized(
         _persist_state(state, channels_file)
         append_job_event(state.job_id, "snapshot_built", channels=len(channels), messages=total_messages)
 
-    if state.cancel_requested:
+    if _job_cancel_requested(state):
         _mark_cancelled(state, channels_file)
         return deleted_paragraphs
 
@@ -433,7 +504,7 @@ async def _replay_cc_semantic_memories(state: MemoryRebuildJobState, channels_fi
     replayed = state.progress.processed_semantic_logs
     scope_cache: dict[str, tuple[str, int]] = {}
     for reply_log in logs[replayed:]:
-        if state.cancel_requested:
+        if _job_cancel_requested(state):
             _mark_cancelled(state, channels_file)
             return replayed
         if not reply_log.content.strip():
@@ -475,22 +546,36 @@ async def _replay_cc_semantic_memories(state: MemoryRebuildJobState, channels_fi
     return replayed
 
 
-async def reset_domain_channel_memory(chat_key: str) -> int:
-    """删除一个频道在域分区里的结构化记忆，返回删掉的段落数。
+async def reset_domain_channel_memory(chat_key: str, *, preset_id: int | None = None) -> int:
+    """删除一个频道在域分区里、**当前人设看得见**的结构化记忆，返回删掉的段落数。
 
     域行的归属有两列：`workspace_id = 0` 与 `origin_chat_key`。段落、关系、实体、episode
     都按这两列定位；「涉及的人」与强化日志没有频道列，只能跟着段落走。
+
+    **别的人设那一份不删**：换人设的约定是「切到另一份，旧的留着、换回来就回来」。重建回放
+    只会把记忆写进重建那一刻频道生效的人设，删掉别的人设那一份就再也回放不出来了。
+    删的是当前人设名下的行，加上「无人设档」（`NO_PRESET_ID`）的行——检索时无人设档对每个
+    人设都可见（`PresetVisible`），留着它们，重建写出的新行就和它们重复。当前就是无人设档时
+    只删无人设档。`preset_id` 不传时取频道当前生效的人设；频道行找不到时不按人设过滤（与改造前
+    一样）。代价是旧人设时期的对话会按当前人设再沉淀一份——消息表上没有当时的人设，分不出来。
 
     删的顺序有讲究：先清指向这些段落的强化日志与「涉及的人」，再删关系 / 实体 / episode，
     最后删段落与向量。摘要表不在这里删——重建会依次写出新版本，旧版本本来就只保留最近几份。
 
     **好感里程碑不在删除范围内**：它们不是从消息沉淀出来的，重建回放不出来，删了就永远
     没了。里程碑是「这段关系怎么走到今天的」唯一的一份记录，而重建只该重放对话。
-    排除条件写进同一份 `paragraph_filter`，强化日志的子查询、「涉及的人」、段落删除与
-    返回的计数因此共用一个判据——分开写迟早有一处漏掉，那处漏掉的就是「删了一半」。
+    排除条件写进同一个段落查询，强化日志的子查询、「涉及的人」、段落删除与返回的计数因此
+    共用一个判据——分开写迟早有一处漏掉，那处漏掉的就是「删了一半」。人设条件同理，关系 /
+    实体 / episode 也用同一份 `row_filter`。
     """
-    paragraph_filter = {"workspace_id": 0, "origin_chat_key": chat_key}
-    paragraph_query = DBMemParagraph.filter(**paragraph_filter).exclude(origin_kind=OriginKind.AFFECTION)
+    if preset_id is None:
+        channel = await DBChatChannel.filter(chat_key=chat_key).first()
+        if channel is not None:
+            preset_id = await resolve_preset_id(channel)
+    row_filter: dict[str, object] = {"workspace_id": 0, "origin_chat_key": chat_key}
+    if preset_id is not None:
+        row_filter["preset_id__in"] = sorted({preset_id, NO_PRESET_ID})
+    paragraph_query = DBMemParagraph.filter(**row_filter).exclude(origin_kind=OriginKind.AFFECTION)
     paragraph_ids: list[int] = await paragraph_query.values_list("id", flat=True)
 
     # 强化日志没有 origin_chat_key，只有 target_type + target_id；能按段落定位的只有这一档。
@@ -499,9 +584,9 @@ async def reset_domain_channel_memory(chat_key: str) -> int:
         target_type=TargetType.PARAGRAPH,
         target_id__in=Subquery(paragraph_query.values("id")),
     ).delete()
-    await DBMemRelation.filter(workspace_id=0, origin_chat_key=chat_key).delete()
-    await DBMemEntity.filter(workspace_id=0, origin_chat_key=chat_key).delete()
-    await DBMemEpisode.filter(workspace_id=0, origin_chat_key=chat_key).delete()
+    await DBMemRelation.filter(**row_filter).delete()
+    await DBMemEntity.filter(**row_filter).delete()
+    await DBMemEpisode.filter(**row_filter).delete()
     # 「涉及的人」走子查询而不是把段落 ID 拼成 `IN (...)`：段落一多会超过驱动的参数上限。
     await DBMemParagraphPerson.filter(paragraph_id__in=Subquery(paragraph_query.values("id"))).delete()
     await paragraph_query.delete()
@@ -540,6 +625,164 @@ async def _wait_for_retry(is_cancelled: Callable[[], bool], seconds: float) -> b
         if remaining <= 0:
             return False
         await asyncio.sleep(min(REBUILD_CANCEL_POLL_SECONDS, remaining))
+
+
+async def _domain_channel_refusal(chat_key: str) -> str | None:
+    """这个频道现在不能做域行重建的原因（给人看的整句）；`None` 表示可以
+
+    与按实例重建跳过聊天记忆关着的频道是同一条规则：关着时沉淀器每一批都直接跳过，重建
+    只会删掉旧记忆、一条也写不回来。判在删除之前，运维命令、后台按钮、按实例与随工作区
+    重建四条路都走这里。
+    """
+    channel = await DBChatChannel.filter(chat_key=chat_key).first()
+    if channel is None:
+        return "找不到这个频道，没有删除任何记忆"
+    if not await is_memory_enabled_for_channel(channel):
+        return (
+            "这个频道的聊天记忆已关闭：重建只会删掉旧记忆、一条也写不回来，所以没有动它。"
+            "要重建请先打开这个频道的聊天记忆；只想清掉旧记忆请用删除 / 清理"
+        )
+    return None
+
+
+async def domain_channel_rebuild_refusal(chat_key: str) -> str | None:
+    """发起前先问一次：这个频道现在不能做域行重建的原因；`None` 表示可以
+
+    后台接口在起后台任务之前调它，关着聊天记忆时直接把原因还给发起方（4xx），不先回一个
+    「已开始」再让任务以失败收尾。与 `rebuild_domain_channel` 删除之前的那道判断是同一条规则，
+    任务里那道仍在（发起到开跑之间开关可能又变了）。
+    """
+    return await _domain_channel_refusal(chat_key)
+
+
+async def _wait_for_live_consolidation(chat_key: str, is_cancelled: Callable[[], bool]) -> str:
+    """等这个频道在途的那一批实时沉淀结束；返回 "idle" / "cancelled" / "timeout"
+
+    调用前必须已经把频道登记进 `_domain_channel_rebuilds`：调度器在登记「正在跑」之前会再查
+    一次重建标记（中间没有让出点），登记之后就不会再有新的一批开始，这里只需等手上那一批。
+    不等的话，那一批在重建删完、回放完之后才返回，会写出一段与重建重复的段落，再把实时游标
+    改回它自己那一批的末尾，重建回放过的后几条消息又被沉淀一遍。
+    """
+    from nekro_agent.services.memory.scheduler import memory_scheduler
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, REBUILD_LIVE_BATCH_WAIT_SECONDS)
+    logged = False
+    while memory_scheduler.is_consolidation_running(chat_key):
+        if is_cancelled():
+            return "cancelled"
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return "timeout"
+        if not logged:
+            logger.info(f"频道还有一批实时沉淀在跑，等它结束再开始重建: chat_key={chat_key}")
+            logged = True
+        await asyncio.sleep(min(REBUILD_CANCEL_POLL_SECONDS, remaining))
+    return "idle"
+
+
+def _live_wait_timeout_text() -> str:
+    return (
+        f"这个频道的实时沉淀等了 {int(REBUILD_LIVE_BATCH_WAIT_SECONDS)} 秒还没结束，这次没有删除任何记忆；"
+        "稍后再重建"
+    )
+
+
+@dataclass(frozen=True)
+class RebuildProbeOutcome:
+    """删旧域行之前试调沉淀模型的结果"""
+
+    ok: bool
+    # 失败时的原因代码：临时故障是 `consolidator._classify_llm_failure` 的分类，
+    # 其余是沉淀跳过原因（parse_failed / provider_refusal）
+    reason: str | None = None
+    # 临时故障（鉴权、限流、超时、5xx），值得原地重试
+    transient: bool = False
+
+
+async def probe_rebuild_model(chat_key: str, *, start_after_db_id: int, upper_bound: int) -> RebuildProbeOutcome:
+    """拿回放的第一批试调一次沉淀模型：只调模型、解析回复，不写库、不动游标与摘要
+
+    重建的第一步是删旧域行。沉淀模型整体不可用（Key 失效、额度耗尽、中转站挂掉、换成了
+    不输出 JSON 的模型）时先删后放，就是把旧记忆删光、一条也写不回来；按实例重建会把整个
+    实例逐个频道清空。先试一次，不行就什么都不删。
+
+    取频道、人设、参与者代号的顺序与 `EpisodicConsolidator.consolidate` 一致，这样试调发出的
+    提示词与回放第一批时一样。内容被拦（content_blocked）说明模型应答了，算试调通过。
+    对话文本太短的批次不会调模型，往后最多看 `REBUILD_PROBE_MAX_BATCHES` 批。
+    """
+    consolidator = EpisodicConsolidator(0)
+    channel = await consolidator._load_channel(chat_key)
+    if channel is not None:
+        try:
+            consolidator.channel_config = await channel.get_effective_config()
+        except Exception as e:
+            logger.warning(f"重建试调读取频道记忆配置失败，按全局配置试调: chat_key={chat_key}, error={e}")
+            consolidator.channel_config = None
+    await consolidator.load_persona_context(chat_key)
+
+    cursor = start_after_db_id
+    for _ in range(max(1, REBUILD_PROBE_MAX_BATCHES)):
+        messages = await consolidator._fetch_messages(
+            chat_key,
+            max_message_db_id=upper_bound or None,
+            start_after_db_id=cursor,
+        )
+        if not messages:
+            break
+        await consolidator._prepare_batch_participants(messages)
+        try:
+            parsed = await consolidator._extract_memories(messages, chat_key=chat_key)
+        except ConsolidationBatchSkipped as e:
+            if e.reason == "content_blocked":
+                return RebuildProbeOutcome(ok=True)
+            return RebuildProbeOutcome(ok=False, reason=e.reason)
+        except ConsolidationBatchFailed as e:
+            return RebuildProbeOutcome(ok=False, reason=e.reason, transient=True)
+        except Exception as e:  # noqa: BLE001 - 与 consolidate 兜底一致：认不出的异常按临时故障处理
+            logger.warning(f"重建试调沉淀模型出现未分类异常: chat_key={chat_key}, error={e}")
+            return RebuildProbeOutcome(ok=False, reason="unhandled_exception", transient=True)
+        if parsed.model_replied:
+            return RebuildProbeOutcome(ok=True)
+        cursor = messages[-1].id
+    return RebuildProbeOutcome(ok=True)
+
+
+async def _probe_with_retries(
+    chat_key: str,
+    *,
+    start_after_db_id: int,
+    upper_bound: int,
+    is_cancelled: Callable[[], bool],
+    on_retry: Callable[[str], None],
+) -> RebuildProbeOutcome | None:
+    """试调，临时故障按回放批次的同一套间隔原地重试；等待期间被取消返回 None"""
+    attempt = 0
+    while True:
+        outcome = await probe_rebuild_model(chat_key, start_after_db_id=start_after_db_id, upper_bound=upper_bound)
+        if outcome.ok or not outcome.transient or attempt >= len(REBUILD_TRANSIENT_RETRY_DELAYS):
+            return outcome
+        delay = REBUILD_TRANSIENT_RETRY_DELAYS[attempt]
+        attempt += 1
+        on_retry(f"试调沉淀模型失败，{delay:.0f} 秒后重试（{outcome.reason}）")
+        logger.warning(
+            f"记忆重建试调沉淀模型失败，原地重试: chat_key={chat_key}, attempt={attempt}, "
+            f"delay={delay:.1f}s, reason={outcome.reason}",
+        )
+        if await _wait_for_retry(is_cancelled, delay):
+            return None
+
+
+def _probe_failure_text(outcome: RebuildProbeOutcome) -> str:
+    if outcome.transient:
+        return (
+            f"删旧记忆之前试调沉淀模型失败（{outcome.reason}，重试后仍不行），旧记忆没有动；"
+            "检查沉淀模型组的 Key、额度或中转站后再重建"
+        )
+    return (
+        f"删旧记忆之前试调沉淀模型：{describe_skip_reason(outcome.reason)}，旧记忆没有动；"
+        "检查沉淀模型组的配置与输出后再重建"
+    )
 
 
 async def _consolidate_batch_with_retries(
@@ -598,9 +841,13 @@ async def _run_channel_batches(
     - 临时故障（`failed_reason` 非空）原地重试，仍失败就把频道标 `FAILED`；
     - 单条记忆写库失败（`errors` 非空但 `failed_reason` 为空）只记 warning 与 `last_error`，
       游标已推进，照常前进；
-    - 没有前进（没取到消息或游标没动）把频道标 `FAILED`。
+    - 没有前进（没取到消息或游标没动）把频道标 `FAILED`；沉淀给了跳过原因的（比如回放中途
+      频道记忆被关掉）把原因写进 `last_error`。
 
     后两种与第一种一样只影响这个频道：调用方接着处理下一个频道。
+
+    被沉淀判为跳过的批次（解析失败、内容被拦、供应商拒答）游标照样前进，但要计数：全部批次
+    都被跳过时一条新记忆都没写出来，频道按失败收尾并写明原因，不能报成「重建完成」。
     """
     total_messages_processed = 0
     total_paragraphs_created = 0
@@ -612,7 +859,7 @@ async def _run_channel_batches(
         before_cursor = channel_state.cursor_current_db_id
         upper_bound = channel_state.cursor_upper_bound_db_id
         if upper_bound <= before_cursor or channel_state.message_count_total <= channel_state.message_count_processed:
-            channel_state.status = RebuildChannelStatus.COMPLETED
+            _finish_channel(channel_state)
             on_state_change()
             break
 
@@ -648,7 +895,11 @@ async def _run_channel_batches(
 
         if consolidation.messages_processed <= 0 or next_cursor <= before_cursor:
             channel_state.status = RebuildChannelStatus.FAILED
-            channel_state.last_error = "rebuild batch finished without forward progress"
+            channel_state.last_error = (
+                f"回放停下了：{describe_skip_reason(consolidation.skipped_reason)}"
+                if consolidation.skipped_reason
+                else "rebuild batch finished without forward progress"
+            )
             channel_state.retry_count += 1
             on_state_change()
             break
@@ -659,6 +910,14 @@ async def _run_channel_batches(
             channel_state.message_count_processed + consolidation.messages_processed,
         )
         channel_state.last_batch_finished_at = utcnow_iso()
+        channel_state.replayed_batches += 1
+        if consolidation.skipped_reason:
+            channel_state.skipped_batches += 1
+            channel_state.last_skip_reason = consolidation.skipped_reason
+            logger.warning(
+                f"记忆重建有一批被沉淀跳过: chat_key={chat_key}, reason={consolidation.skipped_reason}, "
+                f"skipped={channel_state.skipped_batches}/{channel_state.replayed_batches}",
+            )
         if not consolidation.errors:
             channel_state.last_error = None
         total_messages_processed += consolidation.messages_processed
@@ -669,13 +928,26 @@ async def _run_channel_batches(
             channel_state.cursor_current_db_id >= upper_bound
             or channel_state.message_count_processed >= channel_state.message_count_total
         ):
-            channel_state.status = RebuildChannelStatus.COMPLETED
+            _finish_channel(channel_state)
             channel_state.last_batch_finished_at = utcnow_iso()
             on_state_change()
             break
         await asyncio.sleep(0.05)
 
     return total_messages_processed, total_paragraphs_created, False
+
+
+def _finish_channel(channel_state: MemoryRebuildChannelState) -> None:
+    """回放走到上界时给频道定终态：全部批次都被跳过算失败，否则算完成"""
+    replayed = channel_state.replayed_batches
+    if replayed > 0 and channel_state.skipped_batches >= replayed:
+        channel_state.status = RebuildChannelStatus.FAILED
+        channel_state.last_error = (
+            f"回放的 {replayed} 批全部被沉淀跳过（{describe_skip_reason(channel_state.last_skip_reason)}），"
+            "没有写出任何新记忆；检查沉淀模型组的配置与输出后再重建"
+        )
+        return
+    channel_state.status = RebuildChannelStatus.COMPLETED
 
 
 async def _rebuild_one_channel(
@@ -689,7 +961,7 @@ async def _rebuild_one_channel(
     """回放一个频道并落下频道级结果；失败只影响这个频道。"""
 
     def is_cancelled() -> bool:
-        return state.cancel_requested
+        return _job_cancel_requested(state)
 
     def on_state_change() -> None:
         _refresh_progress(state, channels_file)
@@ -742,6 +1014,11 @@ async def _rebuild_channels(
     state: MemoryRebuildJobState,
     channels_file: MemoryRebuildChannelsFile,
 ) -> tuple[int, int]:
+    # 快照时闸是开的（聊天记忆在域分区里）：这个任务不回放频道，频道状态、沉淀游标与
+    # 域行都不动。没频道可回放时连 status / phase 都不改，收尾统计也不受影响。
+    if not state.include_channels:
+        return 0, 0
+
     state.status = RebuildJobStatus.REBUILDING_CHANNELS
     state.phase = RebuildJobPhase.CHANNEL_BATCH
     _persist_state(state, channels_file)
@@ -758,7 +1035,7 @@ async def _rebuild_channels(
         )
         if channel_state.status == RebuildChannelStatus.COMPLETED and not needs_domain_reset:
             continue
-        if state.cancel_requested:
+        if _job_cancel_requested(state):
             _mark_cancelled(state, channels_file)
             return total_messages_processed, total_paragraphs_created
 
@@ -769,9 +1046,40 @@ async def _rebuild_channels(
         workspace_id_for_rows = 0 if gate_open else state.workspace_id
         processed = 0
         created = 0
+        registered = False
         if gate_open:
+            if chat_key in _domain_channel_rebuilds:
+                # 「记忆」页 / 按实例 / 运维命令正在重建这个频道（升级前开始、升级后续跑的旧任务，
+                # 或跑到一半闸被打开的任务才会走到这里）。不删也不回放：两边交错写同一份域行就是
+                # 重复段落，后删的一方还会删掉先跑的刚写出的行。登记也不能动，那是对方的。
+                _skip_workspace_channel(
+                    state,
+                    channels_file,
+                    chat_key,
+                    channel_state,
+                    "这个频道正由别的重建任务处理（记忆页、按实例重建或运维命令），本次工作区重建跳过它，"
+                    "没有删除也没有回放",
+                )
+                continue
+            # 判完立刻登记，中间不能有让出点；只摘自己登记的那一个。
             _domain_channel_rebuilds.add(chat_key)
+            registered = True
         try:
+            if gate_open:
+                skip_text, cancelled = await _precheck_workspace_domain_channel(
+                    state,
+                    channels_file,
+                    chat_key,
+                    channel_state,
+                    needs_domain_reset=needs_domain_reset,
+                )
+                if cancelled:
+                    _mark_cancelled(state, channels_file)
+                    return total_messages_processed, total_paragraphs_created
+                if skip_text is not None:
+                    _skip_workspace_channel(state, channels_file, chat_key, channel_state, skip_text)
+                    continue
+
             if needs_domain_reset:
                 # 每个绑定频道只删一次旧域行，删完立刻落盘标记：续跑时不会再删一次已经写出的
                 # 新行。回看窗口里一条消息都没有的频道（快照时已标 COMPLETED）也要删——
@@ -800,7 +1108,7 @@ async def _rebuild_channels(
                     workspace_id_for_rows=workspace_id_for_rows,
                 )
         finally:
-            if gate_open:
+            if registered:
                 _domain_channel_rebuilds.discard(chat_key)
 
         total_messages_processed += processed
@@ -811,6 +1119,70 @@ async def _rebuild_channels(
     return total_messages_processed, total_paragraphs_created
 
 
+async def _precheck_workspace_domain_channel(
+    state: MemoryRebuildJobState,
+    channels_file: MemoryRebuildChannelsFile,
+    chat_key: str,
+    channel_state: MemoryRebuildChannelState,
+    *,
+    needs_domain_reset: bool,
+) -> tuple[str | None, bool]:
+    """随工作区重建、闸开时处理一个频道之前的检查；返回（跳过原因, 是否被取消）
+
+    与单频道重建删旧域行之前做的是同一套：聊天记忆关着的不动、等在途的实时沉淀结束、
+    要删旧域行的先试调沉淀模型。
+    """
+    refusal = await _domain_channel_refusal(chat_key)
+    if refusal is not None:
+        return refusal, False
+
+    def is_cancelled() -> bool:
+        return _job_cancel_requested(state)
+
+    waited = await _wait_for_live_consolidation(chat_key, is_cancelled)
+    if waited == "cancelled":
+        return None, True
+    if waited == "timeout":
+        return _live_wait_timeout_text(), False
+
+    if needs_domain_reset and channel_state.status != RebuildChannelStatus.COMPLETED:
+
+        def on_retry(text: str) -> None:
+            channel_state.last_error = text
+            _persist_state(state, channels_file)
+
+        outcome = await _probe_with_retries(
+            chat_key,
+            start_after_db_id=channel_state.cursor_current_db_id,
+            upper_bound=channel_state.cursor_upper_bound_db_id,
+            is_cancelled=is_cancelled,
+            on_retry=on_retry,
+        )
+        if outcome is None:
+            return None, True
+        if not outcome.ok:
+            return _probe_failure_text(outcome), False
+    return None, False
+
+
+def _skip_workspace_channel(
+    state: MemoryRebuildJobState,
+    channels_file: MemoryRebuildChannelsFile,
+    chat_key: str,
+    channel_state: MemoryRebuildChannelState,
+    reason: str,
+) -> None:
+    """随工作区重建跳过一个频道：不删不回放，记成这个频道失败并写明原因，接着下一个"""
+    channel_state.status = RebuildChannelStatus.FAILED
+    channel_state.last_error = reason
+    if chat_key not in state.failed_channels:
+        state.failed_channels.append(chat_key)
+    _refresh_progress(state, channels_file)
+    _persist_state(state, channels_file)
+    append_job_event(state.job_id, "channel_skipped", chat_key=chat_key, reason=reason)
+    logger.warning(f"记忆重建跳过一个频道: job={state.job_id}, chat_key={chat_key}, reason={reason}")
+
+
 async def estimate_domain_channel_rebuild(chat_key: str) -> RebuildEstimate:
     """按回看天数估算一个频道要回放多少消息、大约调几次沉淀模型。"""
     cutoff = _get_rebuild_cutoff()
@@ -818,60 +1190,147 @@ async def estimate_domain_channel_rebuild(chat_key: str) -> RebuildEstimate:
     upper_bound = await _find_latest_message_db_id(chat_key)
     message_count = await _count_channel_messages(chat_key, start_cursor, upper_bound)
     batch_size = max(1, int(config.MEMORY_CONSOLIDATION_BATCH_SIZE))
+    channel = await DBChatChannel.filter(chat_key=chat_key).first()
+    chat_memory_enabled = channel is not None and await is_memory_enabled_for_channel(channel)
+    # 有消息可回放时，删旧记忆之前还有一次试调（见 `probe_rebuild_model`）
+    estimated_calls = math.ceil(message_count / batch_size) + 1 if message_count > 0 else 0
     return RebuildEstimate(
         chat_key=chat_key,
         message_count=message_count,
-        estimated_calls=math.ceil(message_count / batch_size) if message_count > 0 else 0,
+        estimated_calls=estimated_calls,
         cutoff=cutoff.isoformat() if cutoff else None,
+        chat_memory_enabled=chat_memory_enabled,
     )
 
 
-async def rebuild_domain_channel(chat_key: str) -> MemoryRebuildResult:
+async def rebuild_domain_channel(
+    chat_key: str,
+    *,
+    is_cancelled: Callable[[], bool] | None = None,
+    on_progress: Callable[[MemoryRebuildChannelState, int], None] | None = None,
+) -> MemoryRebuildResult:
     """按频道重建域行：删除旧域行后从回看起点回放到最新消息。
 
-    给运维命令用，不建持久化的任务文件；统计与失败信息随返回值带走。重建期间这个频道
-    登记进暂停集合，调度器会挂起它的实时沉淀。闸关时域分区不存在，直接拒绝。
+    运维命令与后台「重建频道记忆」共用，不建持久化的任务文件；统计与失败信息随返回值带走。
+    重建期间这个频道登记进暂停集合，调度器会挂起它的实时沉淀。闸关时域分区不存在，直接拒绝。
+
+    同一个频道同一时间只跑一个：正在重建（不管是单频道的还是随工作区的）就拒绝。两个回放
+    交错写同一份域行，结果是重复段落，而且后跑的那个会把先跑的刚写出的行删掉。
+
+    删旧域行之前依次做三件事，任何一件不过都什么都不删：
+
+    1. 频道聊天记忆关着（或频道不存在）就拒绝，抛 `ValidationError`：关着时沉淀器每一批都
+       直接跳过，重建只删不写；
+    2. 等这个频道在途的那一批实时沉淀结束（登记暂停之后不会再有新的一批开始），等不到就拒绝；
+    3. 有消息可回放时先拿第一批试调沉淀模型（`probe_rebuild_model`，不写库）；模型不可用时
+       频道记为失败（`probe_failed`），旧域行原样保留。
+
+    删的只是频道**当前人设**名下的域行（见 `reset_domain_channel_memory`）。
+
+    Args:
+        chat_key: 要重建的频道
+        is_cancelled: 删除旧域行之前（等实时沉淀、试调重试的间隙里也在问）与每一批之前各问一次。
+            删除之前就返回真，则什么都不动；之后返回真，就在批次之间停下（旧域行已经删了，只回放
+            了一部分）。两种情况返回值的 `cancelled` 都为真，实时游标都不动
+        on_progress: 进度每变一次调一次，参数是频道的回放状态与开始时删掉的旧段落数
+
+    Raises:
+        ValidationError: 闸关、频道正在别处重建、频道不存在或聊天记忆关着、等不到实时沉淀结束
     """
     ensure_memory_system_enabled(MemoryOperation.REBUILD)
     if not is_domain_scope_enabled():
         raise ValidationError(reason="记忆域分区未开启")
+    if chat_key in _domain_channel_rebuilds:
+        raise ValidationError(reason="这个频道正在重建记忆，等它结束后再试")
 
-    cutoff = _get_rebuild_cutoff()
-    start_cursor = await _find_last_message_db_id_before_cutoff(chat_key, cutoff)
-    upper_bound = await _find_latest_message_db_id(chat_key)
-    total = await _count_channel_messages(chat_key, start_cursor, upper_bound)
-    channel_state = MemoryRebuildChannelState(
-        status=RebuildChannelStatus.PENDING,
-        message_count_total=total,
-        message_count_processed=0,
-        cursor_start_db_id=start_cursor,
-        cursor_current_db_id=start_cursor,
-        cursor_upper_bound_db_id=upper_bound,
-    )
-    result = MemoryRebuildResult(job_id=f"channel:{chat_key}", channels_total=1)
-
-    def on_state_change() -> None:
-        return None
-
+    # 判完立刻登记，中间不能有让出点：否则两个请求都能通过上面那一条
     _domain_channel_rebuilds.add(chat_key)
+    result = MemoryRebuildResult(job_id=f"channel:{chat_key}", channels_total=1)
+    cancelled = False
+    check_cancelled: Callable[[], bool] = is_cancelled or (lambda: False)
     try:
+        refusal = await _domain_channel_refusal(chat_key)
+        if refusal is not None:
+            raise ValidationError(reason=refusal)
+
+        cutoff = _get_rebuild_cutoff()
+        start_cursor = await _find_last_message_db_id_before_cutoff(chat_key, cutoff)
+        upper_bound = await _find_latest_message_db_id(chat_key)
+        total = await _count_channel_messages(chat_key, start_cursor, upper_bound)
+        channel_state = MemoryRebuildChannelState(
+            status=RebuildChannelStatus.PENDING,
+            message_count_total=total,
+            message_count_processed=0,
+            cursor_start_db_id=start_cursor,
+            cursor_current_db_id=start_cursor,
+            cursor_upper_bound_db_id=upper_bound,
+        )
+
+        def on_state_change() -> None:
+            if on_progress is not None:
+                on_progress(channel_state, result.paragraphs_deleted)
+
+        waited = await _wait_for_live_consolidation(chat_key, check_cancelled)
+        if waited == "timeout":
+            raise ValidationError(reason=_live_wait_timeout_text())
+
+        # 删之前再问一次：上面几次查库都是让出点，取消可能恰好在这里到达。此时停下，旧域行原样
+        # 保留；否则会先删光、再在第一批之前停下，这个频道的记忆就空了。
+        if waited == "cancelled" or check_cancelled():
+            result.cancelled = True
+            return result
+
+        if total > 0:
+
+            def on_probe_retry(text: str) -> None:
+                channel_state.last_error = text
+                on_state_change()
+
+            outcome = await _probe_with_retries(
+                chat_key,
+                start_after_db_id=start_cursor,
+                upper_bound=upper_bound,
+                is_cancelled=check_cancelled,
+                on_retry=on_probe_retry,
+            )
+            if outcome is None or check_cancelled():
+                result.cancelled = True
+                return result
+            if not outcome.ok:
+                channel_state.status = RebuildChannelStatus.FAILED
+                channel_state.last_error = _probe_failure_text(outcome)
+                on_state_change()
+                logger.warning(
+                    f"频道记忆重建试调沉淀模型失败，旧域行未动: chat_key={chat_key}, reason={outcome.reason}",
+                )
+                result.probe_failed = True
+                result.channels_failed = 1
+                result.failed_channels = [chat_key]
+                result.last_error = channel_state.last_error
+                return result
+
         result.paragraphs_deleted = await reset_domain_channel_memory(chat_key)
-        processed, created, _cancelled = await _run_channel_batches(
+        on_state_change()
+        processed, created, cancelled = await _run_channel_batches(
             chat_key,
             channel_state,
             workspace_id_for_rows=0,
-            is_cancelled=lambda: False,
+            is_cancelled=check_cancelled,
             on_state_change=on_state_change,
         )
+        if channel_state.status == RebuildChannelStatus.COMPLETED:
+            # 同工作区重建：实时游标推到重建覆盖到的最后一条，避免恢复后重复沉淀这段消息。
+            # 放在摘掉暂停标记之前：摘掉以后实时沉淀就可能开跑，那时游标必须已经推好。
+            await _advance_live_cursor_after_rebuild(chat_key, channel_state.cursor_upper_bound_db_id)
     finally:
         _domain_channel_rebuilds.discard(chat_key)
 
+    result.cancelled = cancelled
     result.messages_processed = processed
     result.episodic_paragraphs_created = created
+    result.skipped_batches = channel_state.skipped_batches
+    result.last_skip_reason = channel_state.last_skip_reason
     result.channels_completed = 1 if channel_state.status == RebuildChannelStatus.COMPLETED else 0
-    if channel_state.status == RebuildChannelStatus.COMPLETED:
-        # 同工作区重建：实时游标推到重建覆盖到的最后一条，避免恢复后重复沉淀这段消息。
-        await _advance_live_cursor_after_rebuild(chat_key, channel_state.cursor_upper_bound_db_id)
     if channel_state.status == RebuildChannelStatus.FAILED:
         result.channels_failed = 1
         result.failed_channels = [chat_key]
@@ -911,9 +1370,9 @@ async def rebuild_workspace_memories(job_id: str) -> MemoryRebuildResult:
         1 for channel in channels_file.channels.values() if channel.status == RebuildChannelStatus.FAILED
     )
     result.failed_channels = list(state.failed_channels)
-    # 统计要按这次实际写入的分区算：闸开时频道回放写的是域分区 0、按频道归属，
-    # 按工作区数会是 0（工作区行刚被清空）。
-    if is_domain_scope_enabled():
+    # 统计要按这次实际写入的分区算：只有「回放频道」且闸开时，频道回放才写域分区 0、
+    # 按频道归属，此时按工作区数会是 0（工作区行刚被清空）。其余情况写完的都是工作区行。
+    if state.include_channels and is_domain_scope_enabled():
         bound_chat_keys = list(channels_file.channels)
         result.episodes_created = (
             await DBMemEpisode.filter(workspace_id=0, origin_chat_key__in=bound_chat_keys).count()
@@ -958,6 +1417,7 @@ def _schedule_job_runner(job_id: str) -> bool:
                 _mark_failed(state, code=RebuildFailureCode.UNKNOWN, reason=str(e), channels_file=read_job_channels(job_id))
         finally:
             _scheduled_jobs.discard(job_id)
+            _cancel_requested_jobs.discard(job_id)
 
     asyncio.create_task(_runner())
     return True
@@ -1040,6 +1500,9 @@ def cancel_workspace_memory_rebuild(workspace_id: int) -> MemoryRebuildStartResu
             return MemoryRebuildStartResult(job_id=job_id, reused=True, status="idle", message="当前没有运行中的记忆重建任务")
         state.cancel_requested = True
         state.status = RebuildJobStatus.CANCEL_REQUESTED
+        # 先登记再写盘：正在跑的任务只看自己内存里那份状态，靠登记表才能在下一个检查点看到取消
+        # （落盘时也会把文件里的取消合并进去，见 `_absorb_cancel_request`）。
+        _cancel_requested_jobs.add(job_id)
         write_job_state(state)
         append_job_event(job_id, "cancel_requested")
         _schedule_job_runner(job_id)
@@ -1102,6 +1565,7 @@ async def get_workspace_memory_rebuild_status(workspace_id: int) -> MemoryRebuil
         total_channels=state.progress.total_channels,
         completed_channels=state.progress.completed_channels,
         total_messages_processed=state.progress.processed_messages,
+        include_channels=state.include_channels,
         channels=channels,
     )
 

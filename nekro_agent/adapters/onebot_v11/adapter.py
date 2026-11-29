@@ -12,6 +12,7 @@ from nekro_agent.adapters.interface.schemas.platform import (
     PlatformMessage,
     PlatformSendRequest,
     PlatformSendResponse,
+    PlatformSendSegment,
     PlatformSendSegmentType,
     PlatformUser,
 )
@@ -183,6 +184,30 @@ class OnebotV11Config(BaseAdapterConfig):
             ),
         ).model_dump(),
     )
+
+
+async def _chat_runs_through_qbob(chat_key: str) -> bool:
+    """这个会话所属的实例是不是内置 qbob 托管的（协议端是 QQ 官方机器人桥，不是 NapCat 一类的个人号框架）
+
+    查不到实例段、查库出错都按「不是」处理：只用来跳过 qbob 不支持的可选动作，判错的代价是照旧调一次。
+    """
+    instance_key = channel.parse_instance_key(chat_key)
+    if not instance_key:
+        return False
+    # 延迟导入：模型层与 console schema 在适配器加载时还不一定就绪
+    from nekro_agent.models.db_adapter_instance import DBAdapterInstance
+    from nekro_agent.schemas.console import InstanceProvider
+
+    try:
+        providers = (
+            await DBAdapterInstance.filter(adapter_key="onebot_v11", instance_key=instance_key)
+            .limit(1)
+            .values_list("provider", flat=True)
+        )
+    except Exception as e:
+        logger.debug(f"查实例协议端类型失败，按非 qbob 处理: {e}")
+        return False
+    return bool(providers) and providers[0] == InstanceProvider.BUILTIN_QBOB.value
 
 
 class OnebotV11Adapter(BaseAdapter[OnebotV11Config]):
@@ -494,13 +519,22 @@ class OnebotV11Adapter(BaseAdapter[OnebotV11Config]):
         try:
             message_id: Optional[str] = None
 
-            # 分离文件类型和其他类型的消息段
+            # 分离文件、视频和其他类型的消息段
             file_segments = [seg for seg in request.segments if seg.type == PlatformSendSegmentType.FILE]
-            other_segments = [seg for seg in request.segments if seg.type != PlatformSendSegmentType.FILE]
+            video_segments = [seg for seg in request.segments if seg.type == PlatformSendSegmentType.VIDEO]
+            other_segments = [
+                seg
+                for seg in request.segments
+                if seg.type not in (PlatformSendSegmentType.FILE, PlatformSendSegmentType.VIDEO)
+            ]
 
             # 先发送文件（如果有）
             if file_segments:
                 await self._send_files(request.chat_key, file_segments)
+
+            # 再发视频：QQ 的视频消息不能和文字拼在一条里，每个视频单独一条
+            if video_segments:
+                message_id = await self._send_videos(request.chat_key, video_segments)
 
             # 再发送其他类型消息（如果有）
             if other_segments:
@@ -514,24 +548,125 @@ class OnebotV11Adapter(BaseAdapter[OnebotV11Config]):
             # 真发出去了：之前登记的「发不出去」作废
             channel_delivery_blocks.clear(request.chat_key)
             return PlatformSendResponse(success=True, message_id=message_id)
-        except BotInstanceOfflineError as e:
-            channel_delivery_blocks.mark(
-                request.chat_key,
-                UndeliverableReason.INSTANCE_OFFLINE,
-                str(e),
-            )
+        except Exception as e:
+            self._note_undeliverable(request.chat_key, e)
             raise
-        except ActionFailed as e:
-            if is_bot_not_in_group_failure(e):
-                channel_delivery_blocks.mark(
-                    request.chat_key,
-                    UndeliverableReason.BOT_NOT_IN_GROUP,
-                    str(e),
-                )
-                logger.warning(
-                    f"QQ 回「已被移出该群」，频道 {request.chat_key} 的发送与失败回执会暂停一段时间；"
-                    "这条只作旁证，确认 Bot 已离群后可在后台手动停用频道",
-                )
+
+    def _note_undeliverable(self, chat_key: str, error: BaseException) -> None:
+        """把确定性失败登记进投递阻塞表；普通失败原样交给调用方
+
+        合并转发与普通发送共用这一段：两条路面对的是同一批协议端错误，登记口径必须一致，
+        否则「发不出去」的频道在一条路上被暂停、在另一条路上还在反复重试。
+        """
+        if isinstance(error, BotInstanceOfflineError):
+            channel_delivery_blocks.mark(
+                chat_key,
+                UndeliverableReason.INSTANCE_OFFLINE,
+                str(error),
+            )
+            return
+        if isinstance(error, ActionFailed) and is_bot_not_in_group_failure(error):
+            channel_delivery_blocks.mark(
+                chat_key,
+                UndeliverableReason.BOT_NOT_IN_GROUP,
+                str(error),
+            )
+            logger.warning(
+                f"QQ 回「已被移出该群」，频道 {chat_key} 的发送与失败回执会暂停一段时间；"
+                "这条只作旁证，确认 Bot 已离群后可在后台手动停用频道",
+            )
+
+    def supports_forward_segments(self) -> bool:
+        """OneBot 的合并转发节点能同时装文字与图片，且群里只占一条"""
+        return True
+
+    def supports_video_segments(self) -> bool:
+        """OneBot 有 video 消息段：先试可播放的视频消息，协议端不认再退回按文件上传（见 `_send_videos`）"""
+        return True
+
+    async def forward_message_as_forward(self, request: PlatformSendRequest) -> PlatformSendResponse:
+        """把请求里的消息段打包成一条合并转发（聊天记录）发出
+
+        节点内容按「文字累积，遇到图片就收一个节点」分组，与命令输出那条合并转发同一规则。
+        文本经 `neutralize_onebot_cq_at_all_markup` 中和 @全体，再**按纯文本**放入节点：
+        合并转发里不该解析 @ 与 CQ 码，否则模型输出能变成真实的提醒或伪造的消息段。
+        """
+        try:
+            bot: Bot = await get_bot_by_chat_key(request.chat_key)
+            db_chat_channel = await DBChatChannel.get_channel(chat_key=request.chat_key)
+            chat_type = db_chat_channel.chat_type
+            chat_id = parse_numeric_target_id(db_chat_channel.channel_id)
+
+            nodes: List[Dict[str, Any]] = []
+            # 节点内容用 NoneBot 的消息段构建，与 `_send_forward_segments` 一致：
+            # `MessageSegment.image(file=bytes)` 会转成 `base64://`，手写 dict 塞原始 bytes 则过不了 JSON 编码
+            current = Message()
+
+            def flush_current() -> None:
+                if current:
+                    # 安全约束：node 的 name/uin 必须保持为 Bot 自身身份的常量。
+                    # 一旦接入模型输出或用户输入，即可对外伪造任意 QQ 用户的发言。
+                    nodes.append(
+                        {
+                            "type": "node",
+                            "data": {
+                                "name": "NekroAgent",
+                                "uin": bot.self_id,
+                                "content": current.copy(),
+                            },
+                        },
+                    )
+                    current.clear()
+
+            for segment in request.segments:
+                if segment.type == PlatformSendSegmentType.TEXT:
+                    text = neutralize_onebot_cq_at_all_markup(segment.content).strip()
+                    if text:
+                        # `MessageSegment.text` 不解析 CQ 码：文字里写的 CQ 码原样当文字
+                        current.append(MessageSegment.text(text))
+                    continue
+
+                if segment.type == PlatformSendSegmentType.AT:
+                    at_user = segment.at_info.platform_user_id if segment.at_info else ""
+                    if at_user:
+                        nickname = (segment.at_info.nickname if segment.at_info else "") or at_user
+                        current.append(MessageSegment.text(f"@{nickname}"))
+                    continue
+
+                if segment.type == PlatformSendSegmentType.IMAGE:
+                    if not segment.file_path:
+                        raise ValueError("合并转发里的图片缺少文件路径")
+                    image_path = Path(segment.file_path)
+                    if not image_path.is_file():
+                        raise ValueError(f"合并转发里的图片不存在：{image_path.name}")
+                    current.append(MessageSegment.image(file=image_path.read_bytes()))
+                    flush_current()
+                    continue
+
+                if segment.type == PlatformSendSegmentType.FILE:
+                    raise ValueError("合并转发里不能放文件")
+
+                raise ValueError(f"合并转发不支持的消息段类型: {segment.type}")
+
+            flush_current()
+
+            if not nodes:
+                raise ValueError("无法构建合并转发节点")
+
+            if chat_type is ChatType.GROUP:
+                result = await bot.call_api("send_group_forward_msg", group_id=chat_id, messages=nodes)
+            elif chat_type is ChatType.PRIVATE:
+                result = await bot.call_api("send_private_forward_msg", user_id=chat_id, messages=nodes)
+            else:
+                raise ValueError(f"不支持的聊天类型: {chat_type}")
+
+            channel_delivery_blocks.clear(request.chat_key)
+            message_id = (
+                str(result["message_id"]) if isinstance(result, dict) and result.get("message_id") is not None else None
+            )
+            return PlatformSendResponse(success=True, message_id=message_id)
+        except Exception as e:
+            self._note_undeliverable(request.chat_key, e)
             raise
 
     async def _send_message(self, request: PlatformSendRequest) -> Optional[str]:
@@ -594,6 +729,57 @@ class OnebotV11Adapter(BaseAdapter[OnebotV11Config]):
         for segment in Message(text):
             message.append(segment)
 
+    @staticmethod
+    def _onebot_visible_path(local_path: Path) -> Path:
+        """若配置了协议端挂载目录，将本地路径转换为协议端可访问路径"""
+        if config.SANDBOX_ONEBOT_SERVER_MOUNT_DIR:
+            return Path(config.SANDBOX_ONEBOT_SERVER_MOUNT_DIR) / local_path.relative_to(Path(OsEnv.DATA_DIR))
+        return local_path
+
+    async def _send_videos(self, chat_key: str, video_segments: List[PlatformSendSegment]) -> Optional[str]:
+        """视频段：物化到 uploads 后发 `video` 消息段，协议端发不出去时退回按文件上传
+
+        路径换算与 `_send_files` 同一套（`copy_to_upload_dir` + 协议端挂载目录）。不用 base64：视频动辄几十 MB，
+        塞进一条 WebSocket 消息协议端多半直接断开。协议端不认 video 段、看不到这个路径（内置 qbob、挂载目录没配对）
+        时 `send_*_msg` 会报错，这时改走群文件 / 私聊文件上传，视频至少能作为文件送到，并在日志里说明。
+        实例掉线、Bot 不在群里这类确定性失败退回文件也一样会失败，那次失败照常往上抛。
+
+        Returns:
+            最后一条成功发出的视频消息的 ID（退回文件上传的没有消息 ID）
+        """
+        from nekro_agent.tools.common_util import copy_to_upload_dir
+
+        message_id: Optional[str] = None
+        for segment in video_segments:
+            if not segment.file_path:
+                continue
+            src_path = Path(segment.file_path)
+            if not src_path.exists():
+                logger.warning(f"Video file not found: {segment.file_path}")
+                continue
+            copied_path, _copied_name = await copy_to_upload_dir(
+                file_path=str(src_path),
+                file_name=src_path.name,
+                from_chat_key=chat_key,
+            )
+            onebot_path = self._onebot_visible_path(Path(copied_path))
+            try:
+                message_id = await self._send_to_chat(chat_key, Message(MessageSegment.video(file=f"file://{onebot_path}")))
+            except ActionFailed as e:
+                # 只在协议端明确回了失败时退回文件。调用超时、连接断开这类不退：视频可能其实已经发出去了
+                # （协议端上传大文件常比调用时限慢），再按文件发一遍就成了重复，这类失败照常往上抛。
+                # 「Bot 已不在群里」退回文件也一样失败，直接抛给上层登记
+                if is_bot_not_in_group_failure(e):
+                    raise
+                logger.warning(
+                    f"[OneBotV11] 视频消息没发出去（{type(e).__name__}），退回按文件上传: {src_path.name}；"
+                    "常见原因是协议端不支持 video 段，或协议端看不到 NA 的上传目录（检查协议端挂载目录配置）",
+                )
+                await self._send_files(
+                    chat_key, [PlatformSendSegment(type=PlatformSendSegmentType.FILE, file_path=str(copied_path))]
+                )
+        return message_id
+
     async def _send_files(self, chat_key: str, file_segments: List) -> None:
         """发送文件（物化到 uploads 目录后通过 OneBot 文件上传 API 发送）"""
         bot: Bot = await get_bot_by_chat_key(chat_key)
@@ -602,11 +788,7 @@ class OnebotV11Adapter(BaseAdapter[OnebotV11Config]):
 
         from nekro_agent.tools.common_util import copy_to_upload_dir
 
-        def _get_onebot_path(local_path: Path) -> Path:
-            """若配置了协议端挂载目录，将本地路径转换为协议端可访问路径"""
-            if config.SANDBOX_ONEBOT_SERVER_MOUNT_DIR:
-                return Path(config.SANDBOX_ONEBOT_SERVER_MOUNT_DIR) / local_path.relative_to(Path(OsEnv.DATA_DIR))
-            return local_path
+        _get_onebot_path = self._onebot_visible_path
 
         for segment in file_segments:
             if not segment.file_path:
@@ -783,6 +965,10 @@ class OnebotV11Adapter(BaseAdapter[OnebotV11Config]):
         Returns:
             bool: 是否成功设置
         """
+        if chat_key and await _chat_runs_through_qbob(chat_key):
+            # qbob（QQ 官方机器人桥）没有消息表情回应：它把 set_msg_emoji_like 降级成一条引用原消息的
+            # 「[托腮]」文字，设一次、撤一次，群里每轮回复前后各多出一条。所以内置 qbob 实例直接不发
+            return False
         try:
             bot: Bot = await get_bot_by_chat_key(chat_key) if chat_key else get_bot()
             await bot.call_api(

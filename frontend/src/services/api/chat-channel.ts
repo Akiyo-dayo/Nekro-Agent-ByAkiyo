@@ -208,6 +208,20 @@ export interface ChatChannelAutoDisable {
   disabled_at: number
 }
 
+/** 频道 data 里的沉淀跳过 / 失败计数；从没沉淀过时详情里没有这个键 */
+export interface MemoryConsolidationInfo {
+  last_consolidated_at: string | null
+  skipped_batches: number
+  skipped_messages: number
+  last_skip_at: string | null
+  last_skip_reason: string | null
+  consecutive_failures: number
+  last_failure_at: string | null
+  last_failure_reason: string | null
+  /** 退避到这个时间之前不再重试 */
+  retry_after: string | null
+}
+
 export interface ChatChannelDetail extends ChatChannel {
   unique_users: number
   conversation_start_time: string
@@ -215,6 +229,8 @@ export interface ChatChannelDetail extends ChatChannel {
   can_send?: boolean
   ai_always_include_msg_id?: boolean
   auto_disable?: ChatChannelAutoDisable | null
+  /** 沉淀跳过 / 失败计数；老后端没有这个键 */
+  memory_consolidation?: MemoryConsolidationInfo | null
   /**
    * 频道所属实例（存量单实例频道为空串）
    *

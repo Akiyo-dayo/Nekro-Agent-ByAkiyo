@@ -214,6 +214,28 @@ async def _resolve_group(name: str, config: Any, tenant_id: Optional[int]) -> Op
     return _Group(name=name, group=group)
 
 
+async def instance_update_group(adapter_key: str, instance_key: str) -> tuple[str, bool]:
+    """实例视角下「更新用的模型组」与它能不能用（后台启用引导用，只读）
+
+    取法与 :func:`run_once` 相同：插件配置里选了就用它，留空回落主对话模型组。这里手上没有频道，
+    回落取的是**实例**生效配置（实例 > 适配器 > 全局），不能取全局 `USE_MODEL_GROUP`：租户在实例层改了
+    主模型组时，页面会写着平台方的全局组，实际更新用的却是实例的组。频道单独覆盖了主模型组的，以频道为准。
+    能不能用与 :func:`_resolve_group` 同一判据（租户可见、出站允许、存在且是对话模型），
+    免得页面显示「已就绪」、每次更新却是 `no_model_group`。
+    """
+    from nekro_agent.services.config_resolver import config_resolver
+
+    config = config_resolver.get_instance_effective_config(adapter_key, instance_key)
+    group_name = str(scoped_config(instance_key).UPDATE_MODEL_GROUP or "").strip()
+    if not group_name:
+        group_name = str(getattr(config, "USE_MODEL_GROUP", "") or "").strip()
+    if not group_name:
+        return "", False
+    instance = await DBAdapterInstance.filter(adapter_key=adapter_key, instance_key=instance_key).first()
+    tenant_id = instance.tenant_id if instance is not None else None
+    return group_name, await _resolve_group(group_name, config, tenant_id) is not None
+
+
 async def _messages(channel: DBChatChannel, row: Any, *, private: bool, cfg: StateTableConfig) -> list[DBChatMessage]:
     floor = int(channel.conversation_start_time.timestamp()) if channel.conversation_start_time else 0
     query = DBChatMessage.filter(chat_key=channel.chat_key, send_timestamp__gte=floor)

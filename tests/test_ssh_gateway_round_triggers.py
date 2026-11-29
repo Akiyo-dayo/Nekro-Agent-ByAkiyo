@@ -86,6 +86,8 @@ def switches(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(config, "SSH_GATEWAY_USER_ACCOUNTS", [f"{ADAPTER}:{OPERATOR}"])
         monkeypatch.setattr(config, "SSH_GATEWAY_LEASE_MAX_SECONDS", 600)
         monkeypatch.setattr(config, "AI_CHAT_QUOTA_WHITELIST_USERS", [])
+        # 超级用户名单也会让来源被查一次：这里的用例默认谁都不在名单里
+        monkeypatch.setattr(config, "SUPER_USERS", [])
 
     apply(ops=False, gateway=False)
     return apply
@@ -307,3 +309,79 @@ class TestHumanTrigger:
 
         assert source_spy.calls == []
         assert (trigger.operator_trusted, trigger.source_trusted) == (False, False)
+
+    # --- 超级用户标志：回合里的工具要认「这一轮是超级用户发起的」时读它 ---
+
+    async def test_a_listed_super_user_is_marked_when_the_source_is_trusted(
+        self,
+        db,  # noqa: ARG002
+        switches,
+        source_spy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        switches(ops=False, gateway=False)
+        monkeypatch.setattr(config, "SUPER_USERS", [f"{ADAPTER}:{OWNER}"])
+        trigger = await module.message_service._human_trigger(human_message(OWNER), await channel())
+
+        assert source_spy.calls == [(ADAPTER, INSTANCE)]
+        assert trigger.super_user is True
+        # 另外两个字段照旧：它们只认运维名单与网关名单
+        assert (trigger.operator_trusted, trigger.source_trusted) == (False, False)
+
+    async def test_a_listed_super_user_from_an_untrusted_source_is_not_marked(
+        self,
+        db,  # noqa: ARG002
+        switches,
+        source_spy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        switches(ops=False, gateway=False)
+        monkeypatch.setattr(config, "SUPER_USERS", [f"{ADAPTER}:{OWNER}"])
+        source_spy.trusted = False
+        trigger = await module.message_service._human_trigger(human_message(OWNER), await channel())
+
+        assert source_spy.calls == [(ADAPTER, INSTANCE)]
+        assert trigger.super_user is False
+
+    async def test_someone_not_on_the_list_is_not_marked_and_costs_no_lookup(
+        self,
+        db,  # noqa: ARG002
+        switches,
+        source_spy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        switches(ops=False, gateway=False)
+        monkeypatch.setattr(config, "SUPER_USERS", [f"{ADAPTER}:{OWNER}"])
+        trigger = await module.message_service._human_trigger(human_message(OUTSIDER), await channel())
+
+        assert source_spy.calls == []
+        assert trigger.super_user is False
+
+    async def test_a_super_user_who_is_also_a_gateway_owner_is_looked_up_once(
+        self,
+        db,  # noqa: ARG002
+        switches,
+        source_spy: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        switches(ops=False, gateway=True)
+        monkeypatch.setattr(config, "SUPER_USERS", [f"{ADAPTER}:{OWNER}"])
+        trigger = await module.message_service._human_trigger(human_message(OWNER), await channel())
+
+        assert len(source_spy.calls) == 1
+        assert (trigger.super_user, trigger.source_trusted) == (True, True)
+
+    async def test_a_gateway_owner_who_is_not_a_super_user_is_not_marked(
+        self,
+        db,  # noqa: ARG002
+        switches,
+        source_spy: Any,  # noqa: ARG002
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """来源可信只说明账号是真的，不说明他在超级用户名单里"""
+        switches(ops=False, gateway=True)
+        monkeypatch.setattr(config, "SUPER_USERS", [])
+        trigger = await module.message_service._human_trigger(human_message(OWNER), await channel())
+
+        assert trigger.source_trusted is True
+        assert trigger.super_user is False

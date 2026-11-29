@@ -52,7 +52,7 @@ class ModelConfigGroup(ConfigBase):
         title="预填方式",
         description="只有声明支持预填的服务才设成非 off；DeepSeek 前缀续写要把接口地址设成它的 beta 地址",
     )
-    API_FORMAT: Literal["openai", "gemini"] = Field(
+    API_FORMAT: Literal["openai", "gemini", "anthropic"] = Field(
         default="openai",
         title="接口格式",
         description=(
@@ -60,7 +60,10 @@ class ModelConfigGroup(ConfigBase):
             "Gemini 原生直接调用 generateContent，可以拿到被拦的具体原因、用生成配置控制思考预算。"
             "选 Gemini 原生时接口地址填到版本号为止，例如 https://generativelanguage.googleapis.com/v1beta；"
             "思考预算、安全阈值等原生参数写在额外请求体的 generationConfig / safetySettings 里。"
-            "只对聊天模型生效。"
+            "Claude 原生直接调用 Anthropic Messages 接口：接口地址填到域名或 /v1，"
+            "例如 https://api.anthropic.com；温度等采样参数不会发送（新模型收到会报错），"
+            '思考、effort 等原生参数写在额外参数里，如 {"thinking": {"type": "adaptive"}, '
+            '"output_config": {"effort": "high"}}。只对聊天模型生效。'
         ),
     )
     CONTEXT_LENGTH: int = Field(
@@ -528,15 +531,30 @@ class CoreConfig(ConfigBase):
     )
     ENABLE_COMMAND_UNAUTHORIZED_OUTPUT: bool = Field(
         default=False,
-        title="启用未授权命令反馈",
+        title="启用未授权命令反馈（旧版插件命令）",
+        description=(
+            "只管市场插件经旧版 OneBot 命令接口注册的命令：没有权限的人用了，回一句「不在允许的管理用户中」。"
+            "内置命令和新命令系统的这项反馈在「适配器配置 → 命令」里设"
+        ),
         json_schema_extra=ExtraField(
             i18n_category=i18n_text(
                 zh_CN="基础设置",
                 en_US="Basic Settings",
             ),
             i18n_title=i18n_text(
-                zh_CN="启用未授权命令反馈",
-                en_US="Enable Unauthorized Command Feedback",
+                zh_CN="启用未授权命令反馈（旧版插件命令）",
+                en_US="Unauthorized Command Feedback (Legacy Plugin Commands)",
+            ),
+            i18n_description=i18n_text(
+                zh_CN=(
+                    "只管市场插件经旧版 OneBot 命令接口注册的命令：没有权限的人用了，回一句「不在允许的管理用户中」。"
+                    "内置命令和新命令系统的这项反馈在「适配器配置 → 命令」里设"
+                ),
+                en_US=(
+                    "Only affects commands that marketplace plugins register through the legacy OneBot command interface: "
+                    "unauthorized users get a reply saying they are not allowed. For built-in commands and the new command "
+                    "system, set this under Adapter Settings → Commands."
+                ),
             ),
         ).model_dump(),
     )
@@ -985,6 +1003,65 @@ class CoreConfig(ConfigBase):
                     "current topic are kept; empty = no filtering, keep the similarity ranking. This adds one model "
                     "call per round, so a cheap and fast model group is recommended. It takes effect only when chat "
                     "memory (domain memory) is enabled."
+                ),
+            ),
+        ).model_dump(),
+    )
+    MEMORY_RECALL_JUDGE_TIMEOUT_SECONDS: float = Field(
+        default=12.0,
+        ge=1.0,
+        le=30.0,
+        title="记忆筛选最多等几秒",
+        description=(
+            "记忆筛选在主回复之前，等它的这段时间用户一直在等回复。超时就按相似度取；"
+            "同一个模型组连续 3 次超时或出错后，10 分钟内不再调用它。"
+        ),
+        json_schema_extra=ExtraField(
+            i18n_category=i18n_text(zh_CN="记忆系统", en_US="Memory System"),
+            i18n_title=i18n_text(zh_CN="记忆筛选最多等几秒", en_US="Memory recall filter time limit (s)"),
+            i18n_description=i18n_text(
+                zh_CN=(
+                    "记忆筛选在主回复之前，等它的这段时间用户一直在等回复。超时就按相似度取；"
+                    "同一个模型组连续 3 次超时或出错后，10 分钟内不再调用它。"
+                ),
+                en_US=(
+                    "The recall filter runs before the main reply, so the user waits for it. On timeout the "
+                    "similarity ranking is used; after 3 timeouts or errors in a row from the same model group, "
+                    "it is not called again for 10 minutes."
+                ),
+            ),
+        ).model_dump(),
+    )
+    MEMORY_RECALL_PREFETCH: bool = Field(
+        default=True,
+        title="提前开始记忆召回",
+        description=(
+            "消息进入回复防抖、等过一半防抖时间后，在后台开始记忆的规划、检索与筛选，和防抖的后半段、"
+            "读配置、插件、世界书等步骤同时进行，组装提示词时直接取结果，能缩短回复前的等待。"
+            "选记忆的规则与关掉时相同，注入前会回库核对，预取之后被删除或隔离的记忆不会注入。"
+            "前一半时间里来了新消息只重新计时、不开跑；开跑之后再来新消息会取消这一次、按新消息重来，"
+            "所以规划与筛选模型可能多被调用几次。"
+        ),
+        json_schema_extra=ExtraField(
+            i18n_category=i18n_text(zh_CN="记忆系统", en_US="Memory System"),
+            i18n_title=i18n_text(zh_CN="提前开始记忆召回", en_US="Start memory recall early"),
+            i18n_description=i18n_text(
+                zh_CN=(
+                    "消息进入回复防抖、等过一半防抖时间后，在后台开始记忆的规划、检索与筛选，和防抖的后半段、"
+                    "读配置、插件、世界书等步骤同时进行，组装提示词时直接取结果，能缩短回复前的等待。"
+                    "选记忆的规则与关掉时相同，注入前会回库核对，预取之后被删除或隔离的记忆不会注入。"
+                    "前一半时间里来了新消息只重新计时、不开跑；开跑之后再来新消息会取消这一次、按新消息重来，"
+                    "所以规划与筛选模型可能多被调用几次。"
+                ),
+                en_US=(
+                    "Once a message has waited half of the reply debounce time, start memory recall planning, "
+                    "retrieval and filtering in the background, in parallel with the rest of the debounce, config "
+                    "loading, plugins and worldbooks, and use the result when the prompt is assembled. This shortens "
+                    "the wait before a reply. Memories are chosen by the same rules as with this off, and they are "
+                    "checked against the database before injection, so a memory deleted or quarantined after the "
+                    "prefetch is not injected. A new message in the first half of the debounce only restarts the "
+                    "timer; one that arrives after the work has started cancels it and the work starts over for the "
+                    "new message, so the planning and filter model groups may be called a few extra times."
                 ),
             ),
         ).model_dump(),
@@ -2148,42 +2225,6 @@ class CoreConfig(ConfigBase):
             ),
         ).model_dump(),
     )
-    # 已废弃：0.4.7 起世界书预算按 token 计（`WORLDBOOK_BUDGET_PERCENT` 与 `WORLDBOOK_BUDGET_CAP_TOKENS`）。启动时迁移一次（见
-    # `services/worldbook/budget_migration.py`），之后运行时不再读它；保留字段只为让旧配置文件照常加载，
-    # 0.4.8 删除。仍保留覆盖与「租户只能调低」两个标记：旧的覆盖文件照常读得进来，迁移前也不会被放宽。
-    WORLDBOOK_MAX_CHARS: int = Field(
-        default=3000,
-        ge=0,
-        le=20000,
-        title="（已废弃）世界书每轮正文字数上限",
-        description="0.4.7 起改为按 token 计的两项（占上下文的百分比、token 上限），启动时已自动迁移；本项不再生效，0.4.8 删除。",
-        json_schema_extra=ExtraField(
-            i18n_category=i18n_text(zh_CN="世界书", en_US="Worldbook"),
-            is_hidden=True,
-            overridable=True,
-            tenant_may_only_lower=True,
-            i18n_title=i18n_text(
-                zh_CN="（已废弃）世界书每轮正文字数上限",
-                en_US="(Deprecated) Worldbook Max Chars per Round",
-            ),
-            i18n_description=i18n_text(
-                zh_CN="0.4.7 起改为按 token 计的两项（占上下文的百分比、token 上限），启动时已自动迁移；本项不再生效，0.4.8 删除。",
-                en_US=(
-                    "Replaced in 0.4.7 by the two token-based items (context % and token cap) and migrated at "
-                    "startup; this item no longer has any effect and will be removed in 0.4.8."
-                ),
-            ),
-        ).model_dump(),
-    )
-    WORLDBOOK_BUDGET_MIGRATED: bool = Field(
-        default=False,
-        title="世界书预算已迁移到按 token 计",
-        description="启动时把旧的字数上限迁移到 token 预算以后置为 true，之后不再迁移。由系统维护，不要手改",
-        json_schema_extra=ExtraField(
-            i18n_category=i18n_text(zh_CN="世界书", en_US="Worldbook"),
-            is_hidden=True,
-        ).model_dump(),
-    )
     WORLDBOOK_VECTOR_BACKFILLED: bool = Field(
         default=False,
         title="世界书向量激活标记已回填",
@@ -2193,15 +2234,25 @@ class CoreConfig(ConfigBase):
             is_hidden=True,
         ).model_dump(),
     )
-    WORLDBOOK_BUDGET_MIGRATION_NOTICE: List[str] = Field(
-        default_factory=list,
-        title="世界书预算迁移记录",
-        description="迁移逐层做了什么；非空时世界书配置页顶部显示一次性提示，平台方点「知道了」后清空。由系统维护",
+    # 本版不读它。旧版（fork-v0.4.7）启动时按它决定要不要跑世界书预算迁移：配置文件里少了它，
+    # 回滚到旧版就会重跑迁移、把平台方调过的全局预算改回 100% / 2400。所以留着、恒写 true，
+    # 保证落盘后的文件回滚也安全。至少保留到下一个版本。
+    WORLDBOOK_BUDGET_MIGRATED: bool = Field(
+        default=True,
+        title="世界书预算迁移标记（兼容旧版）",
+        description="只为回滚到旧版时不重跑世界书预算迁移而保留，本版不读。由系统维护，不要手改",
         json_schema_extra=ExtraField(
             i18n_category=i18n_text(zh_CN="世界书", en_US="Worldbook"),
             is_hidden=True,
         ).model_dump(),
     )
+
+    @field_validator("WORLDBOOK_BUDGET_MIGRATED", mode="after")
+    @classmethod
+    def _always_budget_migrated(cls, _value: bool) -> bool:
+        """本版的预算字段已是迁移后的形态，旧文件里写着 false 也一律记成 true，回滚时不重跑迁移"""
+        return True
+
     WORLDBOOK_MAX_ENTRIES_PER_ROUND: int = Field(
         default=32,
         ge=1,
@@ -2294,26 +2345,6 @@ class CoreConfig(ConfigBase):
                     "persona's tavern extension, does not expand macros, sends no greeting, applies no output "
                     "cleanup and sends no advanced slot; the prompts stay byte-for-byte identical to before. "
                     "Import/export and the extension page keep working. This item is not overridable"
-                ),
-            ),
-        ).model_dump(),
-    )
-    # 已废弃：开场白自 0.4.7 起不再发进聊天，本项不再被运行时读取；保留字段只为让旧配置文件与覆盖文件
-    # 照常加载，下一个版本删除。导入、编辑、导出照常保存开场白。
-    PERSONA_GREETING_ENABLED: bool = Field(
-        default=False,
-        title="发送人设开场白（已废弃）",
-        description="已废弃：开场白不再发进聊天，本项不起作用，下一个版本删除。导入、编辑、导出照常保存开场白",
-        json_schema_extra=ExtraField(
-            is_hidden=True,
-            overridable=True,
-            i18n_category=i18n_text(zh_CN="酒馆兼容", en_US="Tavern Compatibility"),
-            i18n_title=i18n_text(zh_CN="发送人设开场白（已废弃）", en_US="Send Persona Greeting (Deprecated)"),
-            i18n_description=i18n_text(
-                zh_CN="已废弃：开场白不再发进聊天，本项不起作用，下一个版本删除。导入、编辑、导出照常保存开场白",
-                en_US=(
-                    "Deprecated: greetings are no longer sent to the chat, so this item has no effect and will be "
-                    "removed in the next version. Importing, editing and exporting still keep greetings."
                 ),
             ),
         ).model_dump(),
@@ -4967,26 +4998,6 @@ class CoreConfig(ConfigBase):
     )
 
     """其他功能"""
-    ENABLE_FESTIVAL_REMINDER: bool = Field(
-        default=True,
-        title="启用节日祝福提醒 (已弃用)",
-        description="已弃用，请使用节日祝福插件的配置代替",
-        json_schema_extra=ExtraField(
-            is_hidden=True,
-            i18n_category=i18n_text(
-                zh_CN="基础设置",
-                en_US="Basic Settings",
-            ),
-            i18n_title=i18n_text(
-                zh_CN="启用节日祝福提醒 (已弃用)",
-                en_US="Enable Festival Greeting Reminder (Deprecated)",
-            ),
-            i18n_description=i18n_text(
-                zh_CN="已弃用，请使用节日祝福插件的配置代替",
-                en_US="Deprecated, please use the Festival Greeting plugin settings instead",
-            ),
-        ).model_dump(),
-    )
     ENABLE_ADVANCED_COMMAND: bool = Field(
         default=False,
         title="启用高级管理命令",
@@ -5267,6 +5278,195 @@ class CoreConfig(ConfigBase):
                     "been. It counts from the last interaction that left an affection record (updated by a "
                     "background evaluation or by the model adjusting the score itself), not from the last time "
                     "they spoke; 0 turns the line off"
+                ),
+            ),
+        ).model_dump(),
+    )
+
+    """多角色同台（客串）
+
+    默认值都是推荐值（K3、K5、K6、K13），要改默认值只改这里。判据与行为在
+    `services/persona_stage.py`，那里的模块文档写着每一项怎么用。
+    """
+    PERSONA_CAMEO_ENABLED: bool = Field(
+        default=False,
+        title="启用客串（总开关）",
+        description=(
+            "回滚闸。关着时一次查询都不做，提示词与行为和没有这个功能时逐字相同；"
+            "打开后，配了客串名单的频道里，名单上的人设被点名或被提到时可以临时出来说几句"
+        ),
+        json_schema_extra=ExtraField(
+            i18n_category=i18n_text(zh_CN="多角色同台", en_US="Persona Cameo"),
+            i18n_title=i18n_text(zh_CN="启用客串（总开关）", en_US="Enable Persona Cameos (Master Switch)"),
+            i18n_description=i18n_text(
+                zh_CN=(
+                    "回滚闸。关着时一次查询都不做，提示词与行为和没有这个功能时逐字相同；"
+                    "打开后，配了客串名单的频道里，名单上的人设被点名或被提到时可以临时出来说几句"
+                ),
+                en_US=(
+                    "Rollback switch. While off nothing is queried and prompts and behaviour are byte-for-byte "
+                    "the same as without this feature; when on, personas on a chat's cameo list may briefly "
+                    "take over when they are named or mentioned"
+                ),
+            ),
+        ).model_dump(),
+    )
+    PERSONA_CAMEO_PRESET_IDS: List[int] = Field(
+        default=[],
+        title="客串名单",
+        description=(
+            "可以客串的人设编号。只能是 /preset 能切到的人设（全局共享的与本实例的），当前主演自动不算，"
+            "最多取前 5 个；不可见或已删除的跳过。留空表示没有客串，行为与关掉时相同"
+        ),
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_category=i18n_text(zh_CN="多角色同台", en_US="Persona Cameo"),
+            i18n_title=i18n_text(zh_CN="客串名单", en_US="Cameo Personas"),
+            i18n_description=i18n_text(
+                zh_CN=(
+                    "可以客串的人设编号。只能是 /preset 能切到的人设（全局共享的与本实例的），当前主演自动不算，"
+                    "最多取前 5 个；不可见或已删除的跳过。留空表示没有客串，行为与关掉时相同"
+                ),
+                en_US=(
+                    "Persona IDs that may make a cameo. Only personas /preset can switch to (shared ones and this "
+                    "instance's own); the current lead is skipped and at most the first 5 are used. Hidden or "
+                    "deleted ones are skipped. Empty means no cameos, the same as turning the feature off"
+                ),
+            ),
+        ).model_dump(),
+    )
+    PERSONA_CAMEO_MENTION_PROBABILITY: float = Field(
+        default=0.3,
+        ge=0.0,
+        le=1.0,
+        title="被提到时出场概率",
+        description="消息里提到客串的名字、但不是在叫她时，她出场的概率。被点名（叫她、@Bot 带名字、回复她的话）一定出场",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_category=i18n_text(zh_CN="多角色同台", en_US="Persona Cameo"),
+            i18n_title=i18n_text(zh_CN="被提到时出场概率", en_US="Entry Chance When Mentioned"),
+            i18n_description=i18n_text(
+                zh_CN="消息里提到客串的名字、但不是在叫她时，她出场的概率。被点名（叫她、@Bot 带名字、回复她的话）一定出场",
+                en_US=(
+                    "Chance that a cameo steps in when a message mentions her name without addressing her. "
+                    "Being addressed (name first, @bot with her name, replying to her message) always brings her in"
+                ),
+            ),
+        ).model_dump(),
+    )
+    PERSONA_CAMEO_COOLDOWN_SECONDS: int = Field(
+        default=600,
+        ge=0,
+        title="客串冷却（秒）",
+        description="同一个客串退场后多久内，被提到不会再让她出场；被点名的冷却是它的十分之一",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_category=i18n_text(zh_CN="多角色同台", en_US="Persona Cameo"),
+            i18n_title=i18n_text(zh_CN="客串冷却（秒）", en_US="Cameo Cooldown (Seconds)"),
+            i18n_description=i18n_text(
+                zh_CN="同一个客串退场后多久内，被提到不会再让她出场；被点名的冷却是它的十分之一",
+                en_US=(
+                    "After a cameo leaves, mentions do not bring her back within this many seconds; "
+                    "being addressed uses a tenth of it"
+                ),
+            ),
+        ).model_dump(),
+    )
+    PERSONA_CAMEO_MAX_STAY_ROUNDS: int = Field(
+        default=3,
+        ge=1,
+        title="客串最多连续轮数",
+        description="客串一次在场最多说几轮（含出场那一轮）；到了就退场，下一轮回到主演",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_category=i18n_text(zh_CN="多角色同台", en_US="Persona Cameo"),
+            i18n_title=i18n_text(zh_CN="客串最多连续轮数", en_US="Max Cameo Rounds"),
+            i18n_description=i18n_text(
+                zh_CN="客串一次在场最多说几轮（含出场那一轮）；到了就退场，下一轮回到主演",
+                en_US="How many rounds a cameo may speak in one stint, including the first; then the lead takes over",
+            ),
+        ).model_dump(),
+    )
+    PERSONA_CAMEO_MAX_STAY_SECONDS: int = Field(
+        default=600,
+        ge=1,
+        title="客串最长在场（秒）",
+        description="客串出场后最多留多久；过了就退场（不发任何消息），下一轮回到主演",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_category=i18n_text(zh_CN="多角色同台", en_US="Persona Cameo"),
+            i18n_title=i18n_text(zh_CN="客串最长在场（秒）", en_US="Max Cameo Stay (Seconds)"),
+            i18n_description=i18n_text(
+                zh_CN="客串出场后最多留多久；过了就退场（不发任何消息），下一轮回到主演",
+                en_US="How long a cameo may stay after stepping in; after that she leaves silently and the lead returns",
+            ),
+        ).model_dump(),
+    )
+    PERSONA_CAMEO_HOURLY_LIMIT: int = Field(
+        default=6,
+        ge=0,
+        title="每小时客串出场上限",
+        description="一个频道一小时内客串最多出场几次（管理员命令不受限）；0 表示只能靠管理员命令出场",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_category=i18n_text(zh_CN="多角色同台", en_US="Persona Cameo"),
+            i18n_title=i18n_text(zh_CN="每小时客串出场上限", en_US="Cameo Entries per Hour"),
+            i18n_description=i18n_text(
+                zh_CN="一个频道一小时内客串最多出场几次（管理员命令不受限）；0 表示只能靠管理员命令出场",
+                en_US="How many times cameos may step in per chat per hour (admin commands excepted); 0 means only by admin command",
+            ),
+        ).model_dump(),
+    )
+    PERSONA_CAMEO_PER_USER_HOURLY_LIMIT: int = Field(
+        default=2,
+        ge=0,
+        title="每人每小时引出客串上限",
+        description="同一个群友一小时内最多引出几次客串（点名、提到都算）",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_category=i18n_text(zh_CN="多角色同台", en_US="Persona Cameo"),
+            i18n_title=i18n_text(zh_CN="每人每小时引出客串上限", en_US="Cameo Entries per User per Hour"),
+            i18n_description=i18n_text(
+                zh_CN="同一个群友一小时内最多引出几次客串（点名、提到都算）",
+                en_US="How many cameo entries one member may cause per hour (addressing and mentioning both count)",
+            ),
+        ).model_dump(),
+    )
+    PERSONA_CAMEO_NAME_PREFIX: bool = Field(
+        default=True,
+        title="客串发言加名字前缀",
+        description="客串说的话发出去时前面加「【名字】」，让群友看出是谁在说；聊天记录里不带这个前缀",
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_category=i18n_text(zh_CN="多角色同台", en_US="Persona Cameo"),
+            i18n_title=i18n_text(zh_CN="客串发言加名字前缀", en_US="Prefix Cameo Messages with Name"),
+            i18n_description=i18n_text(
+                zh_CN="客串说的话发出去时前面加「【名字】」，让群友看出是谁在说；聊天记录里不带这个前缀",
+                en_US="Prefix what a cameo sends with 【name】 so members can tell who is speaking; the stored history has no prefix",
+            ),
+        ).model_dump(),
+    )
+    PERSONA_SPEAKER_MARK_ALL_CHANNELS: bool = Field(
+        default=False,
+        title="没配客串的频道也标出别的人设",
+        description=(
+            "用 /preset 换过人设后，旧人设说过的话在历史、好感评估与记忆沉淀里标成「别的角色说的」，"
+            "不再算到新人设头上。只在客串总开关打开时生效；配了客串名单的频道本来就会标"
+        ),
+        json_schema_extra=ExtraField(
+            overridable=True,
+            i18n_category=i18n_text(zh_CN="多角色同台", en_US="Persona Cameo"),
+            i18n_title=i18n_text(zh_CN="没配客串的频道也标出别的人设", en_US="Mark Other Personas Everywhere"),
+            i18n_description=i18n_text(
+                zh_CN=(
+                    "用 /preset 换过人设后，旧人设说过的话在历史、好感评估与记忆沉淀里标成「别的角色说的」，"
+                    "不再算到新人设头上。只在客串总开关打开时生效；配了客串名单的频道本来就会标"
+                ),
+                en_US=(
+                    "After a /preset switch, lines the previous persona said are marked as another character's in "
+                    "the history, affection evaluation and memory consolidation instead of counting as the new "
+                    "persona's. Only effective while the cameo master switch is on; chats with a cameo list are "
+                    "always marked"
                 ),
             ),
         ).model_dump(),

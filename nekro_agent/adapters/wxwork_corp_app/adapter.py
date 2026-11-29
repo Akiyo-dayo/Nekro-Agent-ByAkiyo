@@ -18,7 +18,6 @@ from nekro_agent.adapters.interface.schemas.platform import (
     PlatformUser,
 )
 from nekro_agent.core.logger import get_sub_logger
-from nekro_agent.core.config import config as system_config
 from nekro_agent.schemas.chat_message import ChatType
 
 from nekro_agent.adapters.wxwork.corp_app import WxWorkCorpAppClient
@@ -377,8 +376,12 @@ class WxWorkCorpAppAdapter(BaseAdapter[WxWorkCorpAppConfig]):
 
     async def _send_kf_command_limit_error(self, chat_key: str, estimated_count: int) -> None:
         _, channel_id = self.parse_chat_key(chat_key)
+        # 命令输出前缀按频道生效值取，与命令输出本身（`services/command/output.py`）同一口径
+        from nekro_agent.services.config_resolver import config_resolver
+
+        output_prefix = (await config_resolver.get_effective_config(chat_key)).AI_COMMAND_OUTPUT_PREFIX
         error_message = (
-            f"{system_config.AI_COMMAND_OUTPUT_PREFIX} 当前命令输出预计发送 {estimated_count} 条消息，"
+            f"{output_prefix} 当前命令输出预计发送 {estimated_count} 条消息，"
             f"超过企业微信客服单次最多 {WXWORK_CORP_APP_KF_COMMAND_MAX_MESSAGES} 条的限制，请缩小范围后重试"
         ).strip()
         async with self._send_lock:

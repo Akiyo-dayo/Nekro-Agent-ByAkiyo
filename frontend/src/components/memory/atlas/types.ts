@@ -134,8 +134,8 @@ export interface AtlasClusterConfig<TContext = unknown> {
   prepare?: (graph: AtlasGraphData) => TContext
   /** 这个节点在当前视图里画不画（在 `episodeRole === 'hidden'` 之外的进一步过滤） */
   isVisible?: (node: AtlasGraphNodeData, viewMode: AtlasViewMode, context: TContext) => boolean
-  /** 选中节点时高亮的那几条边怎么画：线宽系数与虚线样式 */
-  edgeStyle: (edge: AtlasGraphEdgeData) => { width: number; dash?: string }
+  /** 选中节点时高亮的那几条边怎么画：线宽系数、虚线样式、可选颜色与可选透明度 */
+  edgeStyle: (edge: AtlasGraphEdgeData) => { width: number; dash?: string; color?: string; opacity?: number }
   /** 事件视图的环境连线怎么画；`color` 只在 `showAmbientEdges` 打开时用得上（缺省用核心簇的颜色） */
   ambientEdgeStyle: (edge: AtlasGraphEdgeData) => { width: number; dash?: string; color?: string }
   /**

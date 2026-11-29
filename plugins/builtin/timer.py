@@ -22,7 +22,7 @@ from datetime import datetime
 from pydantic import Field
 from tzlocal import get_localzone
 
-from nekro_agent.api import core, i18n, recurring_timer, timer
+from nekro_agent.api import i18n, recurring_timer, timer
 from nekro_agent.api.plugin import (
     ConfigBase,
     ExtraField,
@@ -32,6 +32,7 @@ from nekro_agent.api.plugin import (
 from nekro_agent.api.schemas import AgentCtx
 from nekro_agent.models.db_recurring_timer_job import DBRecurringTimerJob
 from nekro_agent.services.plugin.scope_guard import require_same_tenant_chat_key
+from nekro_agent.services.timer.reminder_message import safe_last_error
 
 plugin = NekroPlugin(
     name="定时器工具集",
@@ -404,7 +405,7 @@ async def list_recurring_timers(
                 "next_run_at": _fmt(j.next_run_at),
                 "last_run_at": _fmt(j.last_run_at),
                 "consecutive_failures": j.consecutive_failures,
-                "last_error": j.last_error or "",
+                "last_error": safe_last_error(j.last_error),
             }
             for j in jobs
         ],

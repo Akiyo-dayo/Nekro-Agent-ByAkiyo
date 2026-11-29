@@ -979,3 +979,20 @@ class TestTheFixesAreActuallyWiredIn:
         calls = _calls_made_inside(source, "prepare_workspace_network")
         assert "schedule_rule_verification" in calls
         assert "mark_rules_verified" in calls
+
+
+class TestExecRecordSuccess:
+    """执行记录的成败（仪表盘的沙盒成功率、执行日志的筛选都按它）"""
+
+    def test_a_manual_stop_counts_as_success(self) -> None:
+        """实测：模型照运行时契约「print + exit(9)」调试，输出正常却被记成失败"""
+        assert ExecStopType.MANUAL in runner.SUCCESSFUL_STOP_TYPES
+        assert {ExecStopType.NORMAL, ExecStopType.AGENT, ExecStopType.MULTIMODAL_AGENT} <= runner.SUCCESSFUL_STOP_TYPES
+
+    def test_real_failures_still_count_as_failures(self) -> None:
+        for stop_type in (ExecStopType.ERROR, ExecStopType.TIMEOUT, ExecStopType.SECURITY):
+            assert stop_type not in runner.SUCCESSFUL_STOP_TYPES
+
+    def test_the_record_uses_that_set(self) -> None:
+        source = Path(runner.__file__).read_text(encoding="utf-8")
+        assert "success=stop_type in SUCCESSFUL_STOP_TYPES" in source

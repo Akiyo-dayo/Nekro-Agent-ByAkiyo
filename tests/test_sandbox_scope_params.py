@@ -749,6 +749,13 @@ def draw_spies(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(AgentCtx, "fs", property(lambda _self: SimpleNamespace(mixed_forward_file=fake_forward)))
     monkeypatch.setattr(handlers.config, "ENABLE_MULTI_IMAGE", True)
     monkeypatch.setattr(handlers, "_supports_multi_image_draw", lambda: True)
+
+    # 绘图模型组的租户可见性另有用例（`test_draw_view_image_group_scope.py`）；这里测的是发图目标，
+    # 夹具库里没有绘图模型组，放行这一道
+    async def allow_group(_name: str, _tenant_id: Any) -> None:
+        return None
+
+    monkeypatch.setattr(handlers, "assert_runtime_group_allowed", allow_group)
     # 发图现在走插件推送方法：目标频道上绘图插件没开就返回 False、按「频道不存在」处理。
     # 这些用例测的是租户边界，不是插件开关，所以让它在全局开着，否则允许的调用也发不出去。
     monkeypatch.setattr(core_config, "PLUGIN_ENABLED", [*core_config.PLUGIN_ENABLED, handlers.plugin.key])

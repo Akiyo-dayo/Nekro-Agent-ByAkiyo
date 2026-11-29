@@ -106,6 +106,38 @@ def filter_cooled(
     return kept
 
 
+def peek_cooled_next_round(
+    key: CooldownKey,
+    memories: Sequence["RetrievedMemory"],
+    *,
+    rounds: int,
+    bypass_similarity: float,
+) -> list["RetrievedMemory"]:
+    """预估「下一轮」调 `filter_cooled` 会留下哪些，不改任何状态。
+
+    记忆召回预取在本轮令牌出现之前就要知道候选池长什么样，但不能替还不存在的那一轮推进
+    轮次。这里按「下一次渲染会拿到一个新令牌」来算：现有状态的轮次加一。它只是预估——
+    正式一轮仍然调 `filter_cooled`，两者对不上时调用方丢掉预估结果重新算。
+    """
+    if rounds <= 0:
+        return list(memories)
+    state = _cooldowns.get(key)
+    if state is None:
+        return list(memories)
+    current_round = state.round_index + 1
+    kept: list["RetrievedMemory"] = []
+    for memory in memories:
+        recorded_round = state.injected.get((memory.source_type, memory.target_id))
+        if recorded_round is None:
+            kept.append(memory)
+            continue
+        gap = current_round - recorded_round
+        if 1 <= gap <= rounds and memory.similarity_score < bypass_similarity:
+            continue
+        kept.append(memory)
+    return kept
+
+
 def mark_injected(
     key: CooldownKey,
     one_time_code: str,
@@ -151,5 +183,6 @@ __all__ = [
     "MAX_MEMORIES_PER_KEY",
     "filter_cooled",
     "mark_injected",
+    "peek_cooled_next_round",
     "reset_recall_cooldown",
 ]

@@ -25,7 +25,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
+import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Optional
@@ -38,6 +41,7 @@ from nekro_agent.core.logger import get_sub_logger
 from nekro_agent.models.db_adapter_instance import DBAdapterInstance
 from nekro_agent.models.db_chat_channel import DBChatChannel
 from nekro_agent.models.db_chat_message import DBChatMessage
+from nekro_agent.models.db_preset import DBPreset
 from nekro_agent.models.db_user import DBUser
 from nekro_agent.models.db_wb_book import DBWbBook
 from nekro_agent.models.db_wb_entry import DBWbEntry
@@ -48,7 +52,14 @@ from nekro_agent.routers.presets import (
     visible_presets,
     writable_presets,
 )
-from nekro_agent.schemas.errors import NotFoundError, PermissionDeniedError, ValidationError
+from nekro_agent.schemas.errors import (
+    NeighborMinScoreRangeError,
+    NotFoundError,
+    PermissionDeniedError,
+    SemanticProbeTimeoutError,
+    SemanticProbeUnavailableError,
+    ValidationError,
+)
 from nekro_agent.schemas.memory_admin import ChannelOption, InstanceOption, PresetOption, ScopeOptionsResponse
 from nekro_agent.schemas.worldbook import (
     BookBudgetCheck,
@@ -72,6 +83,10 @@ from nekro_agent.schemas.worldbook import (
     PersonNoteListResponse,
     QuarantineItem,
     QuarantineListResponse,
+    SemanticProbeHit,
+    SemanticProbeRequest,
+    SemanticProbeResponse,
+    SemanticProbeSentence,
     TriggerBookItem,
     TriggerDroppedItem,
     TriggerGroups,
@@ -94,7 +109,11 @@ from nekro_agent.services.memory.instance_scope import (
 )
 from nekro_agent.services.user.deps import get_current_active_user
 from nekro_agent.services.user.perm import Role, require_role
-from nekro_agent.services.user.tenant_perm import assert_instance_accessible, get_tenant_scope
+from nekro_agent.services.user.tenant_perm import (
+    accessible_instance_refs,
+    assert_instance_accessible,
+    get_tenant_scope,
+)
 from nekro_agent.services.worldbook import graph_view as wb_graph
 from nekro_agent.services.worldbook import purpose as wb_purpose
 from nekro_agent.services.worldbook import render, safe_regex, st_format
@@ -133,6 +152,24 @@ _TEST_TOKEN = "SESSION_TOKEN"
 
 # 租户对平台方提供的书做写操作时的说明。只读开放的书他看得到，这里说清为什么不能改。
 _READ_ONLY_DETAIL = "这本书由平台方提供，只读：不能修改、删除、导出或追加导入"
+
+# 阈值校准：贴进来的每句最多留多少字。校准比的是「这一句最像哪条」，过长的句子会去跟
+# 好几条条目的不同段落比，得到的相似度反而偏低；300 字已经覆盖一句完整的闲聊或问法。
+_PROBE_SENTENCE_CHARS = 300
+# 每句取前几条候选。3 条就够看出「最像的是不是同一类内容」，再多只是把响应撑大。
+_PROBE_TOP_K = 3
+# 校准的总超时。逐句各算一次嵌入，20 句已经是最坏情况，30 秒还没完就是上游真慢。
+_PROBE_TIMEOUT_SECONDS = 30.0
+# 建议门槛的基础余量：闲聊最高分之上再抬这么一点，避免把边界上的闲聊也带进来。
+PROBE_MARGIN = 0.02
+# 建议门槛的上下限。低于 0.3 基本等于「语义不设门槛」，高于 0.95 几乎什么都不命中。
+PROBE_MIN_THRESHOLD = 0.30
+PROBE_MAX_THRESHOLD = 0.95
+# 租户校准平台方提供的只读书：每个租户每分钟最多几次。嵌入用的是平台方的模型组，一次最多
+# 40 句、每句一次嵌入；进程内计数只为挡住误操作与脚本反复刷，重启清零。
+_PROBE_PLATFORM_BOOK_PER_MINUTE = 10
+_PROBE_RATE_WINDOW_SECONDS = 60.0
+_probe_timestamps: dict[int, list[float]] = {}
 
 
 async def _resolve_book_scope(
@@ -552,17 +589,26 @@ async def get_worldbook_graph(
     q: str = "",
     include_inactive: bool = False,
     limit: int = wb_graph.GRAPH_LIMIT_DEFAULT,
+    neighbor_min_score: Optional[float] = None,
     _current_user: DBUser = Depends(get_current_active_user),
 ) -> WorldbookGraphResponse:
-    """书、条目、绑定对象与条目间的关键词引用；只读
+    """书、条目、绑定对象与条目间的关键词引用 / 语义相近；只读
 
     作用域与 `GET /worldbook/books` 同一套；`book_id` 走 `_load_readable_book`，不存在与
     无权同为 404。`q` 与条目列表同义（标题 / 主次关键词 / 正文）；`limit` 是**条目**节点
     的上限（50 ~ 600），书最多画 200 本、条目最多扫 5000 条。注入次数来自最近 3000 行
     提示词明细，在这一层不额外按书过滤。
+
+    `neighbor_min_score` 是界面上选的「相近门槛」（0.3 ~ 0.95），给了就完全按它判语义相近
+    边、不再与书的阈值取较大者。范围在这里显式判而不是交给 `Query(ge=..., le=...)`：本模块
+    的请求校验错误统一被处理器改成 400，而参数取值越界按约定要回 422。
     """
     if _NUL in q:
         raise ValidationError(reason="搜索词里不能有空字符")
+    if neighbor_min_score is not None and not (
+        wb_graph.NEIGHBOR_MIN_SCORE_MIN <= neighbor_min_score <= wb_graph.NEIGHBOR_MIN_SCORE_MAX
+    ):
+        raise NeighborMinScoreRangeError
     scope, instance = await _resolve_book_scope(
         _current_user,
         instance_key=instance_key,
@@ -579,6 +625,7 @@ async def get_worldbook_graph(
         q=q[:200],
         include_inactive=include_inactive,
         limit=limit,
+        neighbor_min_score=neighbor_min_score,
     )
     return WorldbookGraphResponse(
         generated_at=datetime.now(timezone.utc),
@@ -594,6 +641,8 @@ async def get_worldbook_graph(
         books_truncated=graph.books_truncated,
         entries_truncated=graph.entries_truncated,
         references_truncated=graph.references_truncated,
+        neighbors_truncated=graph.neighbors_truncated,
+        neighbors_unavailable=graph.neighbors_unavailable,
     )
 
 
@@ -696,7 +745,7 @@ async def get_book(
     book, read_only = await _load_readable_book(_current_user, book_id)
     counts = await wb_service.book_counts([book.id])
     labels = await wb_service.binding_labels([book])
-    vector_participating, vector_pending = await wb_vectors.participation_counts(book)
+    vector_participating, vector_pending, vector_failed = await wb_vectors.vector_status_counts(book)
     return BookDetail(
         **_book_item(
             book,
@@ -707,6 +756,7 @@ async def get_book(
         ext_keys=sorted(book.ext) if isinstance(book.ext, dict) else [],
         vector_participating=vector_participating,
         vector_pending=vector_pending,
+        vector_failed=vector_failed,
     )
 
 
@@ -762,6 +812,233 @@ async def get_book_budget_check(
     )
 
 
+@router.post(
+    "/books/{book_id}/semantic-probe",
+    summary="语义阈值校准",
+    response_model=SemanticProbeResponse,
+)
+@require_role(Role.Admin)
+async def probe_semantic_threshold(
+    book_id: int,
+    req: SemanticProbeRequest,
+    _current_user: DBUser = Depends(get_current_active_user),
+) -> SemanticProbeResponse:
+    """给几句闲聊和几句该命中的话，算出这本书的语义分数落在哪，并建议一个新门槛
+
+    只读：不写书、不改条目、不等同步。用 `_load_readable_book` 而不是可写那一条：平台方
+    提供给租户的只读书正是最需要校准的那一类（租户改不了门槛，但可以照着结果去找平台方）。
+
+    分数**逐句**算、且**不按门槛过滤**：校准要看的就是「低于当前门槛的那一档到底多少分」，
+    先按门槛筛掉就什么都看不见了。
+    """
+    off_topic = [text for text in (_probe_sentence(item) for item in req.off_topic) if text]
+    on_topic = [text for text in (_probe_sentence(item) for item in req.on_topic) if text]
+    if not off_topic:
+        raise ValidationError(reason="至少给一句无关的闲聊")
+
+    book, read_only = await _load_readable_book(_current_user, book_id)
+    participating, pending, failed = await wb_vectors.vector_status_counts(book)
+    if participating == 0:
+        raise ValidationError(reason="这本书没有参与语义触发的条目")
+    if read_only:
+        _assert_probe_rate(_current_user)
+    entries = await wb_service.active_entries_for_books([book.id])
+    comments = {int(entry.id): entry.comment or "" for entry in entries}
+    requester = await _probe_requester(_current_user, book, read_only=read_only)
+    if read_only:
+        # 平台方的书被租户校准：用量记在租户实例上，这里再留一行，平台方能追到是谁点的。
+        logger.info(
+            f"租户校准平台方提供的世界书: book_id={book.id}, user_id={_current_user.id}, "
+            f"tenant_id={get_tenant_scope(_current_user)}, sentences={len(off_topic) + len(on_topic)}",
+        )
+
+    try:
+        scores = await asyncio.wait_for(
+            wb_vectors.probe_scores(
+                book,
+                entries,
+                [*off_topic, *on_topic],
+                top_k=_PROBE_TOP_K,
+                requester=requester,
+            ),
+            timeout=_PROBE_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as error:
+        raise SemanticProbeTimeoutError from error
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:  # noqa: BLE001 - 上游故障统一换成一句给人看的话
+        # 原始内容只进日志：异常里可能带着上游地址、密钥片段或模型名，不该回给浏览器。
+        logger.warning(f"世界书阈值校准失败: {type(error).__name__}: {error}")
+        raise SemanticProbeUnavailableError from error
+
+    off_rows = _probe_rows(off_topic, scores[: len(off_topic)], comments)
+    on_rows = _probe_rows(on_topic, scores[len(off_topic) :], comments)
+    off_max = _best_of(off_rows)
+    on_min = _worst_of(on_rows)
+    suggested = _suggest_threshold(off_max, on_min, has_on_topic=bool(on_rows))
+    return SemanticProbeResponse(
+        off_topic=off_rows,
+        on_topic=on_rows,
+        current_threshold=float(book.vector_threshold),
+        off_topic_max=off_max,
+        on_topic_min=on_min,
+        suggested_threshold=suggested,
+        separable=None if off_max is None or on_min is None else on_min > off_max,
+        gap_too_narrow=_gap_too_narrow(off_max, on_min, suggested),
+        participating=participating,
+        pending=pending,
+        failed=failed,
+    )
+
+
+def _assert_probe_rate(user: DBUser) -> None:
+    """租户校准平台方的只读书：同一租户一分钟内最多 `_PROBE_PLATFORM_BOOK_PER_MINUTE` 次
+
+    按租户计而不是按账号：多建几个成员账号不该绕得过去。平台方不走这里（他的书不是只读）。
+    """
+    tenant_id = get_tenant_scope(user)
+    if tenant_id is None:
+        return
+    now = time.monotonic()
+    recent = [stamp for stamp in _probe_timestamps.get(tenant_id, []) if now - stamp < _PROBE_RATE_WINDOW_SECONDS]
+    if len(recent) >= _PROBE_PLATFORM_BOOK_PER_MINUTE:
+        _probe_timestamps[tenant_id] = recent
+        raise ValidationError(
+            reason=(
+                f"校准太频繁了：平台方提供的书每分钟最多校准 {_PROBE_PLATFORM_BOOK_PER_MINUTE} 次，"
+                "请一分钟后再试"
+            ),
+        )
+    recent.append(now)
+    _probe_timestamps[tenant_id] = recent
+
+
+async def _probe_requester(user: DBUser, book: DBWbBook, *, read_only: bool) -> Optional[tuple[str, str]]:
+    """校准时嵌入用量记在谁头上
+
+    书有归属实例时记在书上（与触发测试、运行时注入一致）。平台方给全局人设建的书没有归属
+    实例：平台方自己校准时记平台方；租户校准时（只读）记在这个租户的实例上，否则这笔花销
+    落进平台方名下，租户的用量页看不到，平台方也追不到是谁点的。人设是某个实例私有的，
+    就记在那个实例上；全局人设对租户名下所有实例都可见，取按（适配器, 实例）排序的第一个，
+    让同一租户每次落在同一处。
+    """
+    if book.adapter_key or book.instance_key:
+        return (book.adapter_key, book.instance_key)
+    if not read_only or get_tenant_scope(user) is None:
+        return None
+    refs = sorted(await accessible_instance_refs(user))
+    if not refs:
+        return None
+    preset = await DBPreset.get_or_none(id=book.preset_id) if book.preset_id > 0 else None
+    owner = str(getattr(preset, "owner_instance_key", "") or "")
+    for ref in refs:
+        if owner and owner != GLOBAL_PRESET_OWNER and ref[1] == owner:
+            return ref
+    return refs[0]
+
+
+def _probe_sentence(text: str) -> str:
+    """校准里的一句话：去空白、丢掉空的、超长的截断"""
+    return str(text or "").strip()[:_PROBE_SENTENCE_CHARS]
+
+
+def _best_of(rows: list[SemanticProbeSentence]) -> Optional[float]:
+    """一组句子里最像的那条条目的分数；一条候选都没有时为 None"""
+    values = [row.best for row in rows if row.best is not None]
+    return max(values) if values else None
+
+
+def _worst_of(rows: list[SemanticProbeSentence]) -> Optional[float]:
+    """一组句子里最不像的那句的分数（地板）；没有候选的句子不参与"""
+    values = [row.best for row in rows if row.best is not None]
+    return min(values) if values else None
+
+
+def _probe_rows(
+    texts: list[str],
+    scores: list[list[tuple[int, float]]],
+    comments: dict[int, str],
+) -> list[SemanticProbeSentence]:
+    """把检索结果拼成响应里的句子行；候选为空时 `best` 留 None"""
+    rows: list[SemanticProbeSentence] = []
+    for text, hits in zip(texts, scores, strict=False):
+        rows.append(
+            SemanticProbeSentence(
+                text=text,
+                best=hits[0][1] if hits else None,
+                top=[
+                    # 标题与触发测试同源（`entry.comment`）：两处显示同一条条目时名字要一样。
+                    SemanticProbeHit(entry_id=entry_id, comment=comments.get(entry_id, ""), score=score)
+                    for entry_id, score in hits
+                ],
+            ),
+        )
+    return rows
+
+
+def _suggest_threshold(
+    off_max: Optional[float],
+    on_min: Optional[float],
+    *,
+    has_on_topic: bool,
+) -> Optional[float]:
+    """按两类分数建议一个新门槛
+
+    - 没有填相关问法：只能把门槛抬到闲聊最高分之上一点，再高的部分没有依据；
+    - 分得开（相关的地板高于闲聊的天花板）：取两者中点，至少比闲聊高 0.01，免得
+      中点贴着天花板、把边界上的闲聊也放进来；但**不越过相关问法的地板**（命中判据是
+      「分数不低于门槛」），向上取两位越过了就退到地板向下取两位，仍要高于闲聊；两者都
+      放不进间隙时照旧给挡住闲聊的值，由 :func:`_gap_too_narrow` 标出来；
+    - 分不开：抬到闲聊最高分之上一点。抬也没用（相关问法本来就更低），这里给的是
+      「至少先别被闲聊误触发」的值，页面会另外提示改用关键词。
+
+    某一类句子一句分数都没拿到时返回 None：没有可供参照的那一档，算出来的值只是编的。
+    """
+    if off_max is None or (has_on_topic and on_min is None):
+        return None
+    if on_min is None or on_min <= off_max:
+        return _clamp_threshold(_ceil2(off_max + PROBE_MARGIN))
+    preferred = _clamp_threshold(_ceil2(max(off_max + 0.01, (off_max + on_min) / 2)))
+    if off_max < preferred <= on_min:
+        return preferred
+    # 间隙不到一两档：门槛贴着相关问法的地板放，闲聊仍在门槛之下。
+    fallback = _clamp_threshold(_floor2(on_min))
+    if off_max < fallback <= on_min:
+        return fallback
+    return preferred
+
+
+def _gap_too_narrow(off_max: Optional[float], on_min: Optional[float], suggested: Optional[float]) -> bool:
+    """分得开，但建议值放不进「闲聊天花板 < 门槛 <= 相关问法地板」这个区间
+
+    两档之间放不下一个两位小数的门槛，或者 0.30 ~ 0.95 的上下限把建议值推出了间隙（分数
+    整体偏低的嵌入模型）。这时建议值挡得住闲聊，就会把最弱的那句相关问法也挡掉。
+    """
+    if off_max is None or on_min is None or suggested is None or on_min <= off_max:
+        return False
+    return not (off_max < suggested <= on_min)
+
+
+def _ceil2(value: float) -> float:
+    """向上取两位：宁可略高一点也不要把边界上的闲聊放进来
+
+    先抹掉浮点误差再取整：0.53 + 0.02 乘 100 是 55.00000000000001，直接向上取整会多抬
+    一档变成 0.56。
+    """
+    return math.ceil(round(value * 100, 6)) / 100
+
+
+def _floor2(value: float) -> float:
+    """向下取两位（同样先抹掉浮点误差）"""
+    return math.floor(round(value * 100, 6)) / 100
+
+
+def _clamp_threshold(value: float) -> float:
+    """夹到建议门槛的上下限之内"""
+    return min(PROBE_MAX_THRESHOLD, max(PROBE_MIN_THRESHOLD, value))
+
+
 @router.put("/books/{book_id}", summary="修改世界书设置", response_model=BookDetail)
 @require_role(Role.Admin)
 async def update_book(
@@ -774,12 +1051,13 @@ async def update_book(
     await wb_service.update_book(book, req, username=_current_user.username)
     counts = await wb_service.book_counts([book.id])
     labels = await wb_service.binding_labels([book])
-    vector_participating, vector_pending = await wb_vectors.participation_counts(book)
+    vector_participating, vector_pending, vector_failed = await wb_vectors.vector_status_counts(book)
     return BookDetail(
         **_book_item(book, counts.get(book.id, (0, 0)), labels.get(book.id, ("", "", False))).model_dump(),
         ext_keys=sorted(book.ext) if isinstance(book.ext, dict) else [],
         vector_participating=vector_participating,
         vector_pending=vector_pending,
+        vector_failed=vector_failed,
     )
 
 

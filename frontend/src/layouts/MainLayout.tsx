@@ -27,7 +27,7 @@ import {
   ChevronLeft as ChevronLeftIcon,
   MenuBook as MenuBookIcon,
   Business as BusinessIcon,
-  Public as PublicIcon,
+  AdminPanelSettings as AdminPanelSettingsIcon,
 } from '@mui/icons-material'
 import { SimpleTooltip } from '../components/common/ThemedTooltip'
 import { useQueryClient } from '@tanstack/react-query'
@@ -82,6 +82,7 @@ let initialVersionPromise: Promise<VersionInfo> | null = null
 function TenantIdentityBadge({ tenancy }: { tenancy: TenancyVisibility }) {
   const theme = useTheme()
   const { t } = useTranslation('tenant')
+  const isSmall = useMediaQuery(theme.breakpoints.down('sm'))
 
   if (!tenancy.isTenancyVisible) {
     return null
@@ -97,23 +98,32 @@ function TenantIdentityBadge({ tenancy }: { tenancy: TenancyVisibility }) {
       }`
     : t('identity.platformTooltip')
 
+  // 手机宽度顶栏放不下文字标签：只留一个圆形图标，身份名挪进提示里。
+  // 不收缩（flexShrink: 0）：被旁边的实例切换器挤压时，原来文字会被压成「Pla」并叠到图标上，
+  // 让标题那一格去让位。平台身份用盾牌图标，不和旁边「全局视图」的地球图标撞在一起。
   return (
-    <SimpleTooltip title={tooltip}>
+    <SimpleTooltip title={isSmall ? `${label} · ${tooltip}` : tooltip}>
       <Chip
         size="small"
-        icon={isTenant ? <BusinessIcon sx={{ fontSize: 14 }} /> : <PublicIcon sx={{ fontSize: 14 }} />}
-        label={label}
-        aria-label={t('identity.ariaLabel')}
+        icon={isTenant ? <BusinessIcon sx={{ fontSize: 14 }} /> : <AdminPanelSettingsIcon sx={{ fontSize: 14 }} />}
+        label={isSmall ? undefined : label}
+        aria-label={isSmall ? `${t('identity.ariaLabel')}: ${label}` : t('identity.ariaLabel')}
         sx={{
-          maxWidth: { xs: 96, sm: 180 },
+          flexShrink: 0,
+          maxWidth: { xs: 22, sm: 180 },
+          width: { xs: 22, sm: 'auto' },
           height: 22,
-          mr: { xs: 0, sm: 0.5 },
+          mr: 0.5,
           fontWeight: 700,
           color: theme.palette.common.white,
           backgroundColor: isTenant
             ? alpha(theme.palette.secondary.main, 0.9)
             : alpha(theme.palette.common.white, 0.18),
-          '& .MuiChip-icon': { color: theme.palette.common.white },
+          '& .MuiChip-icon': {
+            color: theme.palette.common.white,
+            ...(isSmall ? { margin: 0 } : {}),
+          },
+          ...(isSmall ? { '& .MuiChip-label': { display: 'none' } } : {}),
         }}
       />
     </SimpleTooltip>
@@ -795,13 +805,14 @@ function MainLayoutContent() {
           <IconActionButton
             edge="start"
             onClick={() => setDrawerOpen(!drawerOpen)}
-            sx={{ mr: 2, color: 'white' }}
+            sx={{ mr: { xs: 1, sm: 2 }, color: 'white' }}
             aria-label={drawerOpen ? t('aria.collapseSidebar', { ns: 'layout-MainLayout' }) : t('aria.expandSidebar', { ns: 'layout-MainLayout' })}
           >
             {drawerOpen && isMobile ? <ChevronLeftIcon /> : <MenuIcon />}
           </IconActionButton>
-          <Box className="flex items-center gap-2 flex-grow select-none overflow-hidden">
-            {getCurrentPage()?.icon}
+          {/* 手机宽度右侧按钮多，标题一格会被挤到只剩首字母：那里不放页面图标，文档与 GitHub 两个外链也收起 */}
+          <Box className="flex items-center gap-2 flex-grow select-none overflow-hidden" sx={{ minWidth: 0 }}>
+            <Box sx={{ display: { xs: 'none', sm: 'flex' }, alignItems: 'center' }}>{getCurrentPage()?.icon}</Box>
             <Typography
               variant="h6"
               noWrap
@@ -833,7 +844,7 @@ function MainLayoutContent() {
           {/* 实例作用域切换器（单实例部署下不渲染） */}
           <InstanceScopeSwitcher />
 
-          <ThemeToggleButton sx={{ color: 'white' }} />
+          <ThemeToggleButton size={isSmall ? 'small' : 'medium'} sx={{ color: 'white' }} />
 
           {/* 语言切换按钮 */}
           <LocaleToggleButton mode="compact" sx={{ color: 'white' }} />
@@ -842,6 +853,7 @@ function MainLayoutContent() {
             size={isSmall ? 'small' : 'medium'}
             onClick={() => window.open('https://doc.nekro.ai', '_blank')}
             sx={{
+              display: { xs: 'none', sm: 'inline-flex' },
               color: 'white',
               transition: 'transform 0.3s ease, opacity 0.2s ease',
               '&:hover': {
@@ -864,6 +876,7 @@ function MainLayoutContent() {
             onClick={() => window.open('https://github.com/KroMiose/nekro-agent', '_blank')}
             className="normal-case"
             sx={(theme) => ({
+              display: { xs: 'none', sm: 'inline-flex' },
               mr: { xs: 0, sm: 0.5 },
               ml: { xs: 0.5, sm: 0.5 },
               minWidth: 0,
@@ -924,6 +937,9 @@ function MainLayoutContent() {
           open={drawerOpen}
           onClose={() => setDrawerOpen(false)}
           sx={{
+            // 主题把临时抽屉统一提到 modal 层级（盖过顶栏）；主导航抽屉在手机上也是临时抽屉，
+            // 但要留在顶栏下面，让顶栏的收起按钮一直能点，所以这里显式保留 drawer 层级
+            zIndex: theme => theme.zIndex.drawer,
             '& .MuiDrawer-paper': {
               boxSizing: 'border-box',
               width: drawerWidth,

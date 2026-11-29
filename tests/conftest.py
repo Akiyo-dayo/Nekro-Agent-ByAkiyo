@@ -376,6 +376,31 @@ def _fresh_rpc_decode_budget() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _fresh_onebot_auto_registrations() -> Iterator[None]:
+    """「本进程刚为某个号自动登记的待认领行」记在进程内存里：各用例共用同几个账号与 `ob{QQ}` 标识，上一条用例经
+    `resolve_instance_key` 登记的那一行，会让下一条用例里手工种下的同名行被内置 NapCat 登录回写当成「这次登录产生的」
+    而自动并入。登记之后排的后台跟进任务也不该带进下一条用例。"""
+    from nekro_agent.adapters.onebot_v11.core import instance as onebot_instance
+
+    onebot_instance._recent_auto_registrations.clear()  # noqa: SLF001
+    yield
+    onebot_instance._recent_auto_registrations.clear()  # noqa: SLF001
+    for task in list(onebot_instance._follow_up_tasks):  # noqa: SLF001
+        task.cancel()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_affection_stage_changes() -> Iterator[None]:
+    """「模型写分刚跨过阶段」的登记按好感键记在进程内存里：各用例共用同几个键，上一条用例里的一次跨阶段
+    不该让下一条用例的好感块多出一行 `stage_changed:`。"""
+    from nekro_agent.services.affection import store as affection_store
+
+    affection_store.reset_recent_stage_changes()
+    yield
+    affection_store.reset_recent_stage_changes()
+
+
+@pytest.fixture(autouse=True)
 def _fresh_embedding_health(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """嵌入健康状态按模型组记在进程内存里：各用例共用同几个测试组名，上一条用例的失败串不该带进下一条，
     更不该在跑用例时凑够次数、真的往外发一条提醒或去查库定归属。要验提醒与归属的用例自己换

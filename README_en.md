@@ -5,7 +5,7 @@
 > **This is an unofficial derivative edition.** It is modified from [KroMiose/nekro-agent](https://github.com/KroMiose/nekro-agent) (NekroAgent) and has no affiliation with, or endorsement from, the NekroAgent maintainers.
 > **Built on the NekroAgent project** — upstream project: <https://github.com/KroMiose/nekro-agent>.
 >
-> - Version: **0.4.7** (this edition's own version number; the upstream version it is based on is `2.4.0`, so plugins written for 2.4.0 install and run here. A few upstream features were adapted to this edition's multi-tenant rules or are not enabled yet, for example web chat MCP gives no key to workspaces; see [`CHANGELOG.md`](./CHANGELOG.md))
+> - Version: **0.4.8** (this edition's own version number; the upstream version it is based on is `2.4.0`, so plugins written for 2.4.0 install and run here. A few upstream features were adapted to this edition's multi-tenant rules or are not enabled yet, for example web chat MCP gives no key to workspaces; see [`CHANGELOG.md`](./CHANGELOG.md))
 > - License: the upstream [Nekro Agent Open Source License V1.1](./LICENSE) (modified from Apache License 2.0); see "License" below and [`NOTICE`](./NOTICE)
 > - Changes: [`CHANGELOG.md`](./CHANGELOG.md)
 
@@ -25,6 +25,7 @@ This derivative edition adds capabilities for running several bots in one proces
 - **Usage metering**: one ledger row per upstream LLM request, aggregated by instance / tenant / model group, viewable at `/console/usage`.
 - **Hardening**: model-group API keys encrypted at rest; startup audit of JWT keys and the admin password, with old tokens invalidated when the password changes; log and upstream-error redaction; sandbox and CC-workspace network isolation; optional `docker.sock` hardening ([`docs/docker-guard.md`](./docs/docker-guard.md)).
 - **Video reading and analysis** (built-in plugin, off by default): lets the AI read videos from the chat, sandbox files or links; see "Video Analysis plugin" below.
+- **Web browsing** (built-in plugin, off by default): lets the AI open web pages in the code sandbox, take screenshots and look at them, and also click, fill in and turn pages, submitting web forms when the requester asks; the screenshots of a long page are sent as one forwarded chat record; see "Web Browser plugin" below.
 - **Also**: a favourability soft reply gate, Chinese tokenization for memory and the knowledge base, NapCat container ownership and orphan reclaim, regression tests against a real PostgreSQL, and CI.
 
 ## Quick deployment (Docker)
@@ -61,7 +62,7 @@ Images are published to the GitHub Container Registry (GHCR), built and pushed b
 
 Tags:
 
-- **version number** (e.g. `0.4.7`) and `latest`: built when a `v*.*.*` tag is pushed, suitable for production;
+- **version number** (e.g. `0.4.8`) and `latest`: built when a `v*.*.*` tag is pushed, suitable for production;
 - `preview` / `preview-<short commit SHA>`: built on every `main` update, includes the latest changes, suitable for testing.
 
 ```bash
@@ -84,10 +85,22 @@ The built-in plugin "Video Analysis" lets the AI watch videos: it samples frames
 - **Off by default.** Enable it on the plugin page and pick a model group with vision (`VIDEO_MODEL_GROUP`; when empty, the channel's primary and then fallback group are tried).
 - **Needs `ffmpeg` / `ffprobe`.** The Docker image includes them; without Docker, install them yourself. Without them a call to the plugin fails; nothing else is affected.
 - **Audio transcription is off by default**: the audio leaves your host when it is on, and a tenant instance cannot turn it on while it is off globally.
-- **Conservative limits with hard ceilings**: 64 MB, 10 minutes, 16 frames, 768 px long edge, 8 frames per request, 100 seconds in total; 2 concurrent jobs process-wide and 1 per instance. An instance can tighten the limits but not loosen them (one exception: frames per request, because smaller batches mean more requests, so an instance can only raise it). The total time is capped at the sandbox timeout minus 10 seconds.
+- **Conservative limits with hard ceilings**: 64 MB, 10 minutes, 16 frames, 768 px long edge, 8 frames per request, 100 seconds in total; 2 concurrent jobs process-wide and 1 per instance. An instance can tighten the limits but not loosen them (one exception: frames per request, because smaller batches mean more requests, so an instance can only raise it). Analysis runs in the background, so the total time is not bounded by the sandbox timeout; its hard ceiling is 600 seconds.
 - **Video content is untrusted**: link downloads go through the existing outbound protection (every redirect is checked, and the connected peer is checked again), `ffmpeg` reads only local plain video containers in an isolated working directory with memory limits, and text from the video or the models is sanitized and handed to the main model marked as untrusted, never as a system message.
 - **Video downloads do not use a proxy**: the HTTP client that downloads video links ignores `HTTP_PROXY` / `HTTPS_PROXY` and similar variables and always connects directly (through a proxy the connected peer is the proxy, which the outbound protection cannot check). If the host can only reach the internet through a proxy, video links in the chat will fail to download; put the video in the sandbox shared directory and analyze that instead.
 - With the plugin on, OneBot video messages are no longer dropped: the model sees `[Video: message:<id>]` and the link is fetched only when the video is analyzed; a recalled video cannot be analyzed. With the plugin off nothing changes: a lone video in a group is dropped, and a lone video in a private chat is still recorded but no longer triggers an empty reply.
+
+## Web Browser plugin (off by default)
+
+The code sandbox image ships a headless browser (Playwright's headless-shell Chromium plus CJK fonts), and code written by the model can call `from nekro_browser import snapshot, record_gif` to capture web pages or record HTML as a GIF. The built-in plugin "Web Browser" tells the model about this and lets it see the screenshots. In short:
+
+- **Off by default.** Enable it on the plugin page. **It needs the newer sandbox image with the browser**: pull `ghcr.io/akiyo-dayo/nekro-agent-byakiyo-sandbox` again, or build it yourself from this repository's `sandbox/dockerfile`; with an older image the model gets an ImportError and is told to tell the user that the feature is not available.
+- **Seeing screenshots**: when the model group declares vision, screenshots go straight into the next request (at most 3 at a time, 1600 px long edge, 1 MB each); otherwise the vision model group set in the plugin's `VISION_MODEL` describes them as text.
+- **It can click, fill in forms and turn pages**: the model opens a multi-step session with `open_session` / `resume_session` and clicks, types, selects and scrolls by the numbers drawn on the screenshot. The session's cookies and localStorage are kept in the sandbox shared directory and replayed when the next run resumes the session (valid for 30 minutes); a one-off `snapshot` still starts a fresh browser. No logging in, no passwords or verification codes, no uploads or downloads, no bypassing bot checks. Page titles, addresses, text and the text in screenshots are treated as external content.
+- **It submits forms on third-party sites**: write requests in the browser (form posts, XHR and the like) are blocked by default, and only the one submit the host allows gets through. With the default `SUBMIT_MODE = intent`, when the requester explicitly addressed the bot this round (@, private chat or by name), the form belongs to the same site as a link that requester sent within the last 30 minutes, and neither the button nor the fields look like a payment or an order, **the bot submits without a confirmation code** and posts a one-line notice in the chat. In every other case (the bot was not addressed in a group, a cross-site form, anything that looks like a payment) the host sends the fields and address to the requester and waits for that person to reply with a one-time code. Once the requester calls it off (for example "cancel"), nothing is submitted and no code is sent until that person asks again (a bare "ok" or "thanks" does not count). Set `SUBMIT_MODE = confirm` to require the code every time; set `SUBMIT_REQUESTS_PER_HOUR` (per channel per hour, default 5) to 0 to disable submitting entirely (browse, click and fill only).
+- **Same outbound path as the sandbox**: the browser runs inside the sandbox container behind the sandbox's existing network isolation, so no new outbound path is added; when isolation was not applied for a run, the browser refuses to start.
+- **Long pages** are cut into screen-sized pieces, at most 8. For three or more, the model uses the basic plugin's new `send_msg_forward` to send them as one forwarded chat record (only OneBot supports this so far; other platforms get them one by one).
+- The sandbox's default memory limit is 512 MB. Very heavy pages may exceed it; try a few sites you care about after enabling the plugin.
 
 ## Telemetry and cloud services (on by default)
 

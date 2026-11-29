@@ -388,6 +388,7 @@ export default function ChatChannelDetail({ chatKey, currentTab, onTabChange, on
                   adapterKey={channel.adapter_key}
                   instanceKey={channel.instance_key}
                   view={memoryView}
+                  memoryConsolidation={channel.memory_consolidation}
                 />
               </Card>
             )}

@@ -45,6 +45,8 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional
 
+from nekro_agent.tools.text_sanitize import strip_nul
+
 from .name_vars import rewrite_name_vars
 from .safe_regex import validate_regex_key
 
@@ -267,6 +269,9 @@ def _load_json(data: bytes) -> Any:
     """读 JSON 并检查大小与嵌套深度；所有拒绝都抛 :class:`WorldFileRejected`
 
     含 BOM 的文件按 `utf-8-sig` 解：酒馆导出的文件在 Windows 上偶尔带 BOM，为它报「不是 UTF-8」没意义。
+
+    深度检查之后返回前先把对象里的 NUL 静默剔掉：PG 的 text / varchar / jsonb 都不收 NUL，
+    文件里带一个就会让整本书导入失败，而 NUL 在世界书文字里没有任何意义。
     """
     if len(data) > MAX_FILE_BYTES:
         raise WorldFileRejected(f"文件超过 {MAX_FILE_BYTES // (1024 * 1024)} MiB，整份未导入")
@@ -283,7 +288,7 @@ def _load_json(data: bytes) -> Any:
     except ValueError as exc:
         raise WorldFileRejected(f"不是合法的 JSON：{exc}") from exc
     _ensure_depth_within_limit(parsed)
-    return parsed
+    return strip_nul(parsed)
 
 
 def parse_world_file(data: bytes) -> ParsedWorld:

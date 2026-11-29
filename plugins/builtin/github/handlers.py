@@ -1,12 +1,18 @@
 import hashlib
 import hmac
-import json
-from typing import Dict
+import time
+from typing import ClassVar, Dict, Optional
 
 from nekro_agent.api import core
 from nekro_agent.api.schemas import AgentCtx
-from nekro_agent.core.logger import logger
-from nekro_agent.tools.untrusted_content import UntrustedToolResult, echo_inline, sanitize_block_text, sanitize_inline_text
+from nekro_agent.schemas.errors import AppError
+from nekro_agent.schemas.i18n import I18nDict, i18n_text
+from nekro_agent.tools.untrusted_content import (
+    UntrustedToolResult,
+    echo_inline,
+    sanitize_block_text,
+    sanitize_inline_text,
+)
 
 from .models import ChatSubscriptions
 from .plugin import config, plugin, store
@@ -14,6 +20,90 @@ from .pr_message import MAX_TITLE_CHARS, build_pull_request_event_summary, rende
 
 # 一条事件正文的上限：各段预览本来就截到 200 字左右，这里只兜底
 MAX_EVENT_BODY_CHARS = 4000
+
+# GitHub 签名头（核心 webhook 路由交来的头名一律是小写）
+GITHUB_SIGNATURE_HEADER = "x-hub-signature-256"
+
+
+class GitHubWebhookSignatureError(AppError):
+    """配置了 WEBHOOK_SECRET，但请求缺少签名或签名不符
+
+    就地定义而不放进 `schemas/errors.py`，理由同 `plugins/builtin/emotion.py:PlatformReadonlyError`：
+    全局异常处理器按 `AppError` 捕获，落在哪个模块不影响响应结构。
+    """
+
+    http_status: ClassVar[int] = 401
+    i18n_message: ClassVar[I18nDict] = i18n_text(
+        zh_CN=(
+            "GitHub Webhook 签名校验失败：请求缺少 X-Hub-Signature-256 头，或签名与插件配置的 WEBHOOK_SECRET 不一致。"
+            "请确认 GitHub 仓库 Webhook 设置里的 Secret 与插件配置完全相同"
+        ),
+        en_US=(
+            "GitHub webhook signature verification failed: the X-Hub-Signature-256 header is missing or does not "
+            "match the plugin's WEBHOOK_SECRET. Make sure the Secret in the repository webhook settings matches "
+            "the plugin configuration"
+        ),
+    )
+
+
+class GitHubWebhookSecretMissingError(AppError):
+    """插件没配 WEBHOOK_SECRET：一律拒收
+
+    没有密钥时分不清推送是不是 GitHub 发的，知道地址的人就能伪造事件让 Bot 开一轮，
+    所以要求先配密钥再用。
+    """
+
+    http_status: ClassVar[int] = 403
+    i18n_message: ClassVar[I18nDict] = i18n_text(
+        zh_CN=(
+            "GitHub Webhook 未配置密钥，已拒收：没有密钥时无法确认推送来自 GitHub。"
+            "请在 GitHub 仓库 Webhook 设置里填一个 Secret，并把同样的内容填到插件配置 WEBHOOK_SECRET"
+        ),
+        en_US=(
+            "GitHub webhook rejected because no secret is configured: without one the plugin cannot tell that a "
+            "delivery came from GitHub. Set a Secret in the repository webhook settings and put the same value in "
+            "the plugin's WEBHOOK_SECRET"
+        ),
+    )
+
+
+# 没配密钥时的告警多久最多记一行：知道地址的人反复推送也不刷日志
+_MISSING_SECRET_LOG_INTERVAL_SECONDS = 600.0
+_missing_secret_logged_at: Optional[float] = None
+
+
+def _warn_missing_secret() -> None:
+    global _missing_secret_logged_at
+    now = time.monotonic()
+    if _missing_secret_logged_at is not None and now - _missing_secret_logged_at < _MISSING_SECRET_LOG_INTERVAL_SECONDS:
+        return
+    _missing_secret_logged_at = now
+    core.logger.warning(
+        "GitHub webhook 收到推送但插件没配 WEBHOOK_SECRET，已拒收；请在仓库 Webhook 设置与插件配置里填同一个 Secret"
+    )
+
+
+def _get_header(headers: Dict[str, str], name: str) -> Optional[str]:
+    """按不区分大小写的方式取请求头（路由交来的键是小写，这里兜底兼容其他调用方）"""
+    target = name.lower()
+    for key, value in headers.items():
+        if key.lower() == target:
+            return value
+    return None
+
+
+def verify_github_signature(secret: str, raw_body: bytes, signature_header: Optional[str]) -> bool:
+    """按 GitHub 规范校验 X-Hub-Signature-256
+
+    签名是 `sha256=` 加上以 secret 为键、对**原始请求体字节**算出的 HMAC-SHA256 十六进制摘要。
+    必须对原始字节算：对解析后的 body 重新 `json.dumps` 得到的字节（分隔符、转义、键序）
+    与 GitHub 发出的不同，永远对不上。比较用 `hmac.compare_digest` 做常量时间比较；
+    两边先转成字节，避免头里出现非 ASCII 字符时 `compare_digest` 抛 TypeError。
+    """
+    if not secret or not signature_header:
+        return False
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected.encode("ascii"), signature_header.strip().encode("utf-8", "replace"))
 
 
 @plugin.mount_webhook_method(endpoint="github", name="处理GitHub webhook事件")
@@ -31,41 +121,23 @@ async def handle_github_webhook(_ctx: AgentCtx) -> None:
     core.logger.debug(f"GitHub webhook原始请求: headers={headers}")
     core.logger.debug(f"GitHub webhook原始请求体: body类型={type(body)}, 内容={body}")
 
+    # 必须配 WEBHOOK_SECRET 并验签：没配就拒收（分不清推送是不是 GitHub 发的），
+    # 验不过直接抛错让路由回 401。运维能在 GitHub 的投递记录里看到失败，而不是静默丢弃后仍报成功。
+    if not config.WEBHOOK_SECRET:
+        _warn_missing_secret()
+        raise GitHubWebhookSecretMissingError(detail="WEBHOOK_SECRET not configured")
+    signature_header = _get_header(headers, GITHUB_SIGNATURE_HEADER)
+    if not signature_header:
+        core.logger.warning("GitHub webhook 请求缺少 X-Hub-Signature-256 头，但插件配置了 WEBHOOK_SECRET，拒绝请求")
+        raise GitHubWebhookSignatureError(detail="missing X-Hub-Signature-256")
+    if not verify_github_signature(config.WEBHOOK_SECRET, _ctx.webhook_request.raw_body, signature_header):
+        core.logger.warning("GitHub webhook 签名与 WEBHOOK_SECRET 不匹配，拒绝请求；请检查 GitHub 仓库与插件两边的 Secret 是否一致")
+        raise GitHubWebhookSignatureError(detail="X-Hub-Signature-256 mismatch")
+    core.logger.info("GitHub webhook签名验证成功")
+
     try:
-        # 如果配置了webhook密钥，验证签名
-        if config.WEBHOOK_SECRET and headers:
-            # 获取GitHub的签名头
-            signature_header = headers.get("X-Hub-Signature-256")
-            core.logger.debug(
-                f"GitHub签名头: {signature_header}, WEBHOOK_SECRET配置: {'已设置' if config.WEBHOOK_SECRET else '未设置'}",
-            )
-
-            if signature_header:
-                # 重新获取请求体进行验证
-                try:
-                    # 计算签名
-                    hash_object = hmac.new(
-                        key=config.WEBHOOK_SECRET.encode("utf-8"),
-                        msg=json.dumps(body).encode("utf-8"),
-                        digestmod=hashlib.sha256,
-                    )
-                    expected_signature = "sha256=" + hash_object.hexdigest()
-
-                    # 使用安全比较方法
-                    if not hmac.compare_digest(expected_signature, signature_header):
-                        core.logger.warning(f"GitHub 签名不匹配: 预期 {expected_signature}, 实际 {signature_header}")
-                        core.logger.warning("GitHub webhook 验证失败，请检查 WEBHOOK_SECRET 配置")
-                        return
-                    core.logger.info("GitHub webhook签名验证成功")
-                except Exception as e:
-                    core.logger.error(f"验证GitHub签名时出错: {e}")
-                    return
-            else:
-                core.logger.warning("未找到X-Hub-Signature-256头，但配置了WEBHOOK_SECRET，拒绝请求")
-                return
-
-        # 从body中获取事件类型
-        event_type = headers.get("x-github-event")
+        # 从请求头中获取事件类型
+        event_type = _get_header(headers, "x-github-event")
         core.logger.debug(f"GitHub webhook事件类型: {event_type}, 请求头: {headers}")
 
         # 如果没有event_type，直接打印错误信息

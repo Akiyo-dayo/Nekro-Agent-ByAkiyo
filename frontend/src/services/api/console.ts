@@ -371,6 +371,15 @@ export interface LoginQrCodeResponse {
    * 因此它只能用来「多说一句」，不能反过来当作「登录失败」的判据。
    */
   bound_account_id: string
+  /**
+   * 容器自己报告的当前登录账号；空串 = 还没登录。
+   *
+   * 「登录成功」只认它（或 `bound_account_id`）：之前靠「二维码出现过、随后消失」推断，
+   * 容器刚重启还没出码、二维码过期时都会误报已登录。旧后端没有这个字段，按空串处理。
+   */
+  logged_in_account_id?: string
+  /** NapCat 报告二维码已过期 / 扫码流程已停，需要点「刷新二维码」 */
+  qrcode_expired?: boolean
 }
 
 /** 总后台首页概览 */

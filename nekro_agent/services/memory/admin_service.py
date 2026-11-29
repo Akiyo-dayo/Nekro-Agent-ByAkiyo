@@ -16,14 +16,16 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
 from tortoise.expressions import Q, Subquery
 from tortoise.functions import Count, Max
 from tortoise.queryset import QuerySet
+from tortoise.timezone import now as db_now
 from tortoise.transactions import in_transaction
 
 from nekro_agent.core.logger import get_sub_logger
@@ -180,11 +182,34 @@ class QuarantineEntry:
     blocked_round_hits: int
     cognitive_type: Optional[str] = None
     knowledge_type: Optional[str] = None
+    # 行上的实例：路由据此判这一行是不是只靠工作区放行的，不出现在响应里
+    adapter_key: str = ""
+    instance_key: str = ""
 
 
 _SORTS = frozenset({"create_time", "update_time", "blocked_round_hits"})
+# 段落另认「事件时间」。事件表没有这一列（它有的是起止时间），所以事件列表不认；
+# 空值排在哪头照数据库默认，不做特殊处理。
+_PARAGRAPH_SORTS = _SORTS | {"event_time"}
+# 实体与关系的列表只按两种时间排：它们没有「被拦次数」这一列。
+_SIMPLE_SORTS = frozenset({"create_time", "update_time"})
 _ORDERS = frozenset({"asc", "desc"})
 _MAX_KEYWORD_LENGTH = 64
+
+# 实体与关系只有「正常 / 失活」两态：没有隔离，也没有维护清理留下的标记。
+_SIMPLE_STATUSES = frozenset({"active", "inactive", "all"})
+
+# 主键列是 32 位有符号整数：JSON 列里记着的编号超过它时，带进 `IN (...)` 会在 PostgreSQL 上溢出。
+_INT32_MAX = 2**31 - 1
+
+# 事件详情里最多列多少条成员段落。
+_EPISODE_MEMBER_LIMIT = 50
+
+# 筛选项里最多给多少个工作区。
+_WORKSPACE_OPTION_LIMIT = 500
+
+# 「这一行对当前身份可见吗」的判定，由路由按当前身份给：服务层拿不到用户身份。
+RowVisible = Callable[[Any], Awaitable[bool]]
 
 
 def _validate_status(status: str) -> str:
@@ -193,11 +218,20 @@ def _validate_status(status: str) -> str:
     return status
 
 
-def _validate_sort_order(sort: str, order: str) -> None:
-    if sort not in _SORTS:
+def _validate_sort_order(sort: str, order: str, allowed: frozenset[str] = _SORTS) -> None:
+    if sort not in allowed:
         raise ValidationError(reason=f"不支持的排序字段: {sort}")
     if order not in _ORDERS:
         raise ValidationError(reason=f"不支持的排序方向: {order}")
+
+
+def _simple_status_q(status: str) -> Q:
+    """实体与关系列表的状态条件；`all` 不加条件。"""
+    if status not in _SIMPLE_STATUSES:
+        raise ValidationError(reason=f"未知的状态筛选: {status}")
+    if status == "all":
+        return Q()
+    return Q(is_inactive=status == "inactive")
 
 
 def _validate_page(page: int, page_size: int) -> int:
@@ -323,8 +357,8 @@ async def list_paragraphs(
     page: int = 1,
     page_size: int = 20,
 ) -> tuple[int, list[DBMemParagraph]]:
-    """段落列表，返回 `(总数, 当前页)`。"""
-    _validate_sort_order(sort, order)
+    """段落列表，返回 `(总数, 当前页)`。`sort` 比事件列表多认一个 `event_time`。"""
+    _validate_sort_order(sort, order, _PARAGRAPH_SORTS)
     size = _validate_page(page, page_size)
     filters = ParagraphListFilters(
         status=status,
@@ -389,6 +423,122 @@ async def list_episodes(
     return total, list(items)
 
 
+def _person_filter_is_empty(f: AdminFilter, label: str) -> bool:
+    """按人筛选只挂在段落上；别的表给了空集合按「恒空」、给了非空集合直接拒绝（与事件列表一致）"""
+    if f.person_accounts is None:
+        return False
+    if not f.person_accounts:
+        return True
+    raise ValidationError(reason=f"{label}不支持按人筛选")
+
+
+async def list_entities(
+    scope: AdminMemoryScope,
+    f: AdminFilter,
+    *,
+    status: str = "active",
+    q: Optional[str] = None,
+    sort: str = "create_time",
+    order: str = "desc",
+    page: int = 1,
+    page_size: int = 20,
+) -> tuple[int, list[DBMemEntity]]:
+    """实体列表，返回 `(总数, 当前页)`。关键词按原始名与规范名包含。"""
+    _validate_sort_order(sort, order, _SIMPLE_SORTS)
+    status_condition = _simple_status_q(status)
+    size = _validate_page(page, page_size)
+    if _person_filter_is_empty(f, "实体"):
+        return 0, []
+
+    queryset = scope.apply(DBMemEntity.all(), MemTable.ENTITY, f).filter(status_condition)
+    if q is not None and q.strip():
+        keyword = q.strip()[:_MAX_KEYWORD_LENGTH]
+        queryset = queryset.filter(Q(name__icontains=keyword) | Q(canonical_name__icontains=keyword))
+
+    total = await queryset.count()
+    items = await queryset.order_by(_order_by(sort, order)).offset((page - 1) * size).limit(size)
+    return total, list(items)
+
+
+async def list_relations(
+    scope: AdminMemoryScope,
+    f: AdminFilter,
+    *,
+    status: str = "active",
+    q: Optional[str] = None,
+    sort: str = "create_time",
+    order: str = "desc",
+    page: int = 1,
+    page_size: int = 20,
+) -> tuple[int, list[DBMemRelation]]:
+    """关系列表，返回 `(总数, 当前页)`。关键词按谓词包含。
+
+    主语 / 宾语实体的名字不在这里配：它们是别的行，可见性要按当前身份逐行判，
+    由路由用 :func:`visible_entity_names` 一次批量取。
+    """
+    _validate_sort_order(sort, order, _SIMPLE_SORTS)
+    status_condition = _simple_status_q(status)
+    size = _validate_page(page, page_size)
+    if _person_filter_is_empty(f, "关系"):
+        return 0, []
+
+    queryset = scope.apply(DBMemRelation.all(), MemTable.RELATION, f).filter(status_condition)
+    if q is not None and q.strip():
+        keyword = q.strip()[:_MAX_KEYWORD_LENGTH]
+        queryset = queryset.filter(predicate__icontains=keyword)
+
+    total = await queryset.count()
+    items = await queryset.order_by(_order_by(sort, order)).offset((page - 1) * size).limit(size)
+    return total, list(items)
+
+
+async def memory_stats(scope: AdminMemoryScope, f: AdminFilter) -> dict[str, int]:
+    """请求范围内的七个计数：正常状态的段落（及其中情景 / 语义两类）、事件、实体、关系，与近 7 天的强化记录
+
+    四张记忆表都从 `scope.apply` 取数，「正常状态」是 `is_inactive=False`。
+
+    强化记录表没有实例对、人设、来源频道这几列（只有一个 `workspace_id`），范围算不到它头上，
+    所以按**目标**算：记录指着的段落 / 关系在范围内（`target_type` + `target_id` 对上范围内那张表
+    的主键子查询）才计。目标行不看状态——记录说的是「这 7 天里强化过几次」，目标后来失活了，
+    那几次也还是发生过。指着实体的记录不计：没有任何写入方会写这种记录。
+
+    开销：四张表六条 `COUNT`，加两条带主键子查询的 `COUNT`（强化记录各按目标类型半连接一次）。
+    """
+    if _person_filter_is_empty(f, "统计"):
+        return {
+            "paragraph_count": 0,
+            "episodic_count": 0,
+            "semantic_count": 0,
+            "episode_count": 0,
+            "entity_count": 0,
+            "relation_count": 0,
+            "reinforcement_count_7d": 0,
+        }
+
+    paragraphs = scope.apply(DBMemParagraph.all(), MemTable.PARAGRAPH, f)
+    relations = scope.apply(DBMemRelation.all(), MemTable.RELATION, f)
+    active_paragraphs = paragraphs.filter(is_inactive=False)
+
+    cutoff = db_now() - timedelta(days=7)
+    reinforcement_count = 0
+    for target_type, targets in ((TargetType.PARAGRAPH, paragraphs), (TargetType.RELATION, relations)):
+        reinforcement_count += await DBMemReinforcementLog.filter(
+            target_type=target_type,
+            target_id__in=Subquery(targets.values("id")),
+            create_time__gte=cutoff,
+        ).count()
+
+    return {
+        "paragraph_count": await active_paragraphs.count(),
+        "episodic_count": await active_paragraphs.filter(cognitive_type=CognitiveType.EPISODIC).count(),
+        "semantic_count": await active_paragraphs.filter(cognitive_type=CognitiveType.SEMANTIC).count(),
+        "episode_count": await scope.apply(DBMemEpisode.all(), MemTable.EPISODE, f).filter(is_inactive=False).count(),
+        "entity_count": await scope.apply(DBMemEntity.all(), MemTable.ENTITY, f).filter(is_inactive=False).count(),
+        "relation_count": await relations.filter(is_inactive=False).count(),
+        "reinforcement_count_7d": reinforcement_count,
+    }
+
+
 async def list_quarantine(
     scope: AdminMemoryScope,
     f: AdminFilter,
@@ -434,6 +584,8 @@ async def list_quarantine(
             blocked_round_hits=row.blocked_round_hits,
             cognitive_type=row.cognitive_type.value if row.cognitive_type is not None else None,
             knowledge_type=row.knowledge_type.value if row.knowledge_type is not None else None,
+            adapter_key=row.adapter_key,
+            instance_key=row.instance_key,
         )
         for row in paragraphs
         if row.quarantined_at is not None
@@ -447,6 +599,8 @@ async def list_quarantine(
             quarantined_at=row.quarantined_at,
             quarantine_reason=row.quarantine_reason,
             blocked_round_hits=row.blocked_round_hits,
+            adapter_key=row.adapter_key,
+            instance_key=row.instance_key,
         )
         for row in episodes
         if row.quarantined_at is not None
@@ -483,6 +637,7 @@ async def build_paragraph_detail(
     row: DBMemParagraph,
     *,
     episode_visible: Callable[[DBMemEpisode], Awaitable[bool]],
+    with_people: bool = True,
 ) -> dict[str, Any]:
     """段落详情：模型字典 + 状态、涉及的人、来源频道、所属 episode、强化次数。
 
@@ -497,11 +652,17 @@ async def build_paragraph_detail(
     from nekro_agent.services.memory.person_labels import label_paragraph_persons
     from nekro_agent.services.memory.persons import load_person_accounts
 
-    accounts = await load_person_accounts([row.id])
-    persons = [label.as_dict() for label in (await label_paragraph_persons([row], accounts))[row.id]]
+    # 「涉及的人」的显示名取自这一行的实例的好感记录与来源频道的发言，来源频道名取自频道表：
+    # 这些都默认「这一行的实例是当前身份的」。行只是因为所在工作区归当前身份才可见时
+    # （`with_people=False`），这个前提不成立，一样都不查——查了就是把别的租户的账号、
+    # 昵称、称呼、频道名带出来。
+    persons: list[dict[str, Any]] = []
+    if with_people:
+        accounts = await load_person_accounts([row.id])
+        persons = [label.as_dict() for label in (await label_paragraph_persons([row], accounts))[row.id]]
 
     channel_name = ""
-    if row.origin_chat_key:
+    if with_people and row.origin_chat_key:
         channel = await DBChatChannel.filter(Q(chat_key=row.origin_chat_key)).order_by("id").first()
         if channel is not None:
             channel_name = channel.channel_name or ""
@@ -519,7 +680,7 @@ async def build_paragraph_detail(
         target_id=row.id,
     ).count()
 
-    return row.to_dict() | {
+    payload = row.to_dict() | {
         "status": paragraph_status(row),
         "is_sensitive": row.is_sensitive,
         "persons": persons,
@@ -527,18 +688,140 @@ async def build_paragraph_detail(
         "episode": episode,
         "reinforcement_count": reinforcement_count,
     }
+    weight = effective_weight_of(row)
+    if weight is not None:
+        payload["effective_weight"] = weight
+    return payload
 
 
-async def trace_paragraph(row: DBMemParagraph) -> Any:
-    """管理端的追溯：全量视角、不脱敏，直接复用召回侧的锚点逻辑。"""
+def effective_weight_of(row: DBMemParagraph | DBMemRelation) -> Optional[float]:
+    """读时衰减后的有效权重，用模型上现成的算法；算不出来返回 `None`（调用方略去这一项）
+
+    算不出来只有一种已知情形：行上的半衰期是 0（除零）。它不该让整条详情报错。
+    """
+    try:
+        return float(row.compute_effective_weight(time.time()))
+    except (ArithmeticError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def _int_ids(raw: Any) -> list[int]:
+    """把 JSON 列里记的一串编号收成去重的正整数；不是列表、不是编号的一律丢掉"""
+    if not isinstance(raw, list):
+        return []
+    result: list[int] = []
+    for value in raw:
+        number: Optional[int] = None
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            number = value
+        elif isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 10:
+            number = int(value)
+        if number is not None and 0 < number <= _INT32_MAX:
+            result.append(number)
+    return list(dict.fromkeys(result))
+
+
+async def visible_entity_names(entity_ids: Iterable[int], *, visible: RowVisible) -> dict[int, str]:
+    """一批实体的规范名：一次批量取回，再逐行问 `visible`；行不在或看不见的不进结果
+
+    给关系的主语 / 宾语配名字用。关系可见不等于它指着的实体可见（脏数据里两者可以分属两个
+    租户），所以实体行自己再判一次。`visible` 是必填参数，调用方不会忘。
+    """
+    ids = _int_ids(list(entity_ids))
+    names: dict[int, str] = {}
+    for chunk in _chunks(ids):
+        for entity in await DBMemEntity.filter(id__in=chunk).order_by("id"):
+            if await visible(entity):
+                names[entity.id] = entity.canonical_name
+    return names
+
+
+async def relation_detail_extras(row: DBMemRelation, *, visible: RowVisible) -> dict[str, Any]:
+    """关系详情在模型字典之外多给的几项：主语 / 宾语名与有效权重
+
+    名字的规则与关系列表一致：实体行不在、或当前身份看不见时是空串。
+    """
+    names = await visible_entity_names([row.subject_entity_id, row.object_entity_id], visible=visible)
+    extras: dict[str, Any] = {
+        "subject_name": names.get(row.subject_entity_id, ""),
+        "object_name": names.get(row.object_entity_id, ""),
+    }
+    weight = effective_weight_of(row)
+    if weight is not None:
+        extras["effective_weight"] = weight
+    return extras
+
+
+async def episode_detail_extras(row: DBMemEpisode, *, visible: RowVisible) -> dict[str, Any]:
+    """事件详情在模型字典之外多给的两项：参与实体与成员段落
+
+    两者都是「别的行」：事件可见不等于它记着的实体、段落可见，所以逐行问 `visible`，
+    看不见的直接不列。成员段落按事件时间排，最多 `_EPISODE_MEMBER_LIMIT` 条——上限数的是
+    看得见的条数，不是取回来的条数。
+    """
+    participants: list[dict[str, Any]] = []
+    for chunk in _chunks(_int_ids(row.participant_entity_ids)):
+        for entity in await DBMemEntity.filter(id__in=chunk).order_by("id"):
+            if await visible(entity):
+                participants.append(
+                    {"id": entity.id, "name": entity.canonical_name, "entity_type": entity.entity_type.value},
+                )
+
+    members: list[dict[str, Any]] = []
+    member_ids = _int_ids(row.paragraph_ids)[:_BATCH_SIZE]
+    if member_ids:
+        for paragraph in await DBMemParagraph.filter(id__in=member_ids).order_by("event_time", "id"):
+            if len(members) >= _EPISODE_MEMBER_LIMIT:
+                break
+            if not await visible(paragraph):
+                continue
+            members.append(
+                {
+                    "id": paragraph.id,
+                    "summary": paragraph.summary or paragraph.content[:72],
+                    "cognitive_type": paragraph.cognitive_type.value,
+                    "event_time": paragraph.event_time.isoformat() if paragraph.event_time else None,
+                },
+            )
+    return {"participant_entities": participants, "paragraphs": members}
+
+
+async def trace_paragraph(row: DBMemParagraph, *, origin_visible: bool = True) -> Any:
+    """管理端的追溯：全量视角、不脱敏，直接复用召回侧的锚点逻辑。
+
+    锚点消息给全文（`preview_chars=None`）：管理员追溯就是为了看原话；给模型用的工具出口
+    走同一个函数的默认值，仍只有前 200 字。
+
+    `origin_visible` 为假时（来源频道不归当前身份），按跨频道同一个形状返回：不查消息表，
+    来源频道、锚点与锚点时间都置空，`cross_channel` 为真。原话与发言人昵称是按来源频道去
+    聊天记录表里取的，频道不是自己的，取到的就是别人的。
+    """
     from nekro_agent.services.memory.instance_scope import MemoryScope
-    from nekro_agent.services.memory.query_service import MemoryObjectType, trace_workspace_memory_origin
+    from nekro_agent.services.memory.query_service import (
+        MemoryObjectType,
+        MemoryOriginTraceResponse,
+        trace_workspace_memory_origin,
+    )
+
+    if not origin_visible:
+        return MemoryOriginTraceResponse(
+            workspace_id=row.workspace_id,
+            memory_type=MemoryObjectType.PARAGRAPH.value,
+            memory_id=row.id,
+            origin_kind=row.origin_kind.value,
+            origin_ref=row.origin_ref,
+            cross_channel=True,
+            messages=[],
+        )
 
     return await trace_workspace_memory_origin(
         row.workspace_id,
         MemoryObjectType.PARAGRAPH,
         row.id,
         scope=MemoryScope.unrestricted(),
+        preview_chars=None,
     )
 
 
@@ -589,7 +872,11 @@ async def edit_paragraph(
 ) -> DBMemParagraph:
     """编辑段落。正常状态同步向量；隔离 / 删除状态只改数据库，放回时会重嵌。"""
     from nekro_agent.services.memory.embedding_service import embed_text
-    from nekro_agent.services.memory.persons import build_paragraph_payload, replace_paragraph_persons
+    from nekro_agent.services.memory.persons import (
+        build_paragraph_payload,
+        load_person_accounts,
+        replace_paragraph_persons,
+    )
     from nekro_agent.services.memory.qdrant_manager import memory_qdrant_manager
 
     content_updated = False
@@ -606,8 +893,13 @@ async def edit_paragraph(
 
     normalized_persons: Optional[list[str]] = None
     if person_accounts is not None:
-        normalized_persons = await _validated_person_accounts(row, person_accounts)
-        await replace_paragraph_persons(row.id, normalized_persons)
+        # 名单与现有的一样就当没改人：校验只防「新挂上一个人」，而来源频道被永久删除、聊天记录
+        # 被清空之后，原样带回来的名单也过不了校验，只改错字的保存会被整个拒绝
+        requested = sorted({account.strip() for account in person_accounts if account and account.strip()})
+        current = (await load_person_accounts([row.id])).get(row.id, [])
+        if requested != current:
+            normalized_persons = await _validated_person_accounts(row, person_accounts)
+            await replace_paragraph_persons(row.id, normalized_persons)
 
     row.last_manual_action = "edit"
     row.last_manual_action_at = datetime.now(timezone.utc)
@@ -1416,12 +1708,16 @@ async def purge_instance_domain_memory(adapter_key: str, instance_key: str) -> d
 
 @dataclass
 class BulkResult:
-    """批量操作的结果；`cascade` 只在真删时有值。"""
+    """批量操作的结果；`cascade` 只在真删时有值。
+
+    `matched_ids` 只给路由层写操作日志用（真删之后库里就查不到是哪些行了），不随响应出去。
+    """
 
     matched: int
     affected: int = 0
     failed_ids: list[int] = field(default_factory=list)
     cascade: Optional[HardDeleteReport] = None
+    matched_ids: list[int] = field(default_factory=list)
 
 
 _BULK_ACTIONS = frozenset({"delete", "hard_delete", "quarantine", "restore", "freeze", "unfreeze"})
@@ -1523,7 +1819,7 @@ async def bulk_paragraphs(
 
     if dry_run:
         cascade = await preview_hard_delete_paragraphs(matched_ids) if action == "hard_delete" else None
-        return BulkResult(matched=matched, affected=0, failed_ids=[], cascade=cascade)
+        return BulkResult(matched=matched, affected=0, failed_ids=[], cascade=cascade, matched_ids=matched_ids)
 
     if expected_count is None or expected_count != matched:
         raise ConflictError(
@@ -1533,7 +1829,7 @@ async def bulk_paragraphs(
 
     if action == "hard_delete":
         cascade = await hard_delete_paragraphs(matched_ids)
-        return BulkResult(matched=matched, affected=cascade.paragraphs, failed_ids=[], cascade=cascade)
+        return BulkResult(matched=matched, affected=cascade.paragraphs, failed_ids=[], cascade=cascade, matched_ids=matched_ids)
 
     if action == "restore":
         affected = 0
@@ -1547,19 +1843,19 @@ async def bulk_paragraphs(
                 failed_ids.append(row.id)
                 continue
             affected += 1
-        return BulkResult(matched=matched, affected=affected, failed_ids=failed_ids, cascade=None)
+        return BulkResult(matched=matched, affected=affected, failed_ids=failed_ids, cascade=None, matched_ids=matched_ids)
 
     if action == "quarantine":
         changed = await quarantine_paragraphs(matched_ids)
-        return BulkResult(matched=matched, affected=len(changed), failed_ids=[], cascade=None)
+        return BulkResult(matched=matched, affected=len(changed), failed_ids=[], cascade=None, matched_ids=matched_ids)
 
     if action == "delete":
         affected = await _bulk_soft_delete(matched_ids)
-        return BulkResult(matched=matched, affected=affected, failed_ids=[], cascade=None)
+        return BulkResult(matched=matched, affected=affected, failed_ids=[], cascade=None, matched_ids=matched_ids)
 
     frozen = action == "freeze"
     affected = await _bulk_set_frozen(matched_ids, frozen=frozen)
-    return BulkResult(matched=matched, affected=affected, failed_ids=[], cascade=None)
+    return BulkResult(matched=matched, affected=affected, failed_ids=[], cascade=None, matched_ids=matched_ids)
 
 
 # ---------------------------------------------------------------------------
@@ -1597,10 +1893,14 @@ async def scope_options(user: DBUser, scope: AdminMemoryScope) -> dict[str, list
         for row in visible_instances
     ]
 
-    if scope.pairs is None:
-        channel_queryset = DBChatChannel.all()
-    else:
+    if scope.pairs is not None:
         channel_queryset = DBChatChannel.filter(instance_refs_filter(scope.pairs))
+    elif scope.workspace_id is not None:
+        # 按工作区授权的范围：能选的频道就是绑在这个工作区上的那些。这里不能落到下面的
+        # 「全部频道」——那是平台方全量才有的选项。
+        channel_queryset = DBChatChannel.filter(workspace_id=scope.workspace_id)
+    else:
+        channel_queryset = DBChatChannel.all()
     channel_rows = await channel_queryset.order_by("-update_time").limit(500)
     channels = [
         {
@@ -1612,8 +1912,15 @@ async def scope_options(user: DBUser, scope: AdminMemoryScope) -> dict[str, list
     ]
 
     # DISTINCT 交给数据库：平台方全量视图下段落表可能有几十万行，逐行取回再去重太重。
+    # 人设名是按主键从人设表取的，不判人设对谁可见。租户按工作区授权时，范围里可能有
+    # 行上实例是别人的存量行：人设只从自己实例的行里收集，别人的人设名不带出来。
+    preset_scope = scope
+    if get_tenant_scope(user) is not None and scope.pairs is None:
+        preset_scope = AdminMemoryScope.for_pairs(await accessible_instance_refs(user))
+        if scope.workspace_id is not None:
+            preset_scope = preset_scope.within_workspace(scope.workspace_id)
     preset_id_rows = (
-        await scope.apply(DBMemParagraph.all(), MemTable.PARAGRAPH, AdminFilter())
+        await preset_scope.apply(DBMemParagraph.all(), MemTable.PARAGRAPH, AdminFilter())
         .distinct()
         .values_list("preset_id", flat=True)
     )
@@ -1631,6 +1938,32 @@ async def scope_options(user: DBUser, scope: AdminMemoryScope) -> dict[str, list
             presets.append({"preset_id": preset_id, "name": names.get(preset_id, f"已删除的人设 #{preset_id}")})
 
     return {"instances": instances, "channels": channels, "presets": presets}
+
+
+async def workspace_options(user: DBUser, scope: AdminMemoryScope) -> list[dict[str, Any]]:
+    """筛选栏的「工作区」选项：编号与名字，按编号升序，最多 `_WORKSPACE_OPTION_LIMIT` 个
+
+    平台方给全部工作区；租户给自己可访问的那些（`accessible_workspace_ids`，与工作区列表页
+    同一个函数——混用工作区、平台方的工作区都不在里面）。
+
+    **不随当前选中的工作区收窄**：这张单子是给下拉框换着选用的，选了一个之后还得能直接换到
+    另一个；它只取决于「这个身份能看哪些工作区」，所以 `scope` 在这里不参与。
+
+    单独成函数而不并进 :func:`scope_options`：世界书页也用那个函数，它没有工作区这一维。
+    """
+    from nekro_agent.models.db_workspace import DBWorkspace
+    from nekro_agent.services.workspace.tenant_scope import accessible_workspace_ids
+
+    del scope
+    allowed = await accessible_workspace_ids(user)
+    if allowed is None:
+        queryset = DBWorkspace.all()
+    elif not allowed:
+        return []
+    else:
+        queryset = DBWorkspace.filter(id__in=allowed[:_WORKSPACE_OPTION_LIMIT])
+    rows = await queryset.order_by("id").limit(_WORKSPACE_OPTION_LIMIT)
+    return [{"workspace_id": row.id, "name": row.name} for row in rows]
 
 
 async def resolve_person_filter(
@@ -1683,6 +2016,46 @@ class MemoryPersonEntry:
     call_name: str
     # `display_name` 从哪来：`chat`（来源频道里的发言）/ `affection`（好感记录）/ 空串（没查到）
     name_source: str = ""
+    # 这一行的人出现在哪些实例上，按 `(adapter_key, instance_key)` 去重排序；最多 8 个
+    instances: tuple[tuple[str, str], ...] = ()
+
+
+async def _person_instances(
+    scope: AdminMemoryScope,
+    f: AdminFilter,
+    filters: ParagraphListFilters,
+    accounts: set[str],
+) -> dict[str, tuple[tuple[str, str], ...]]:
+    """这一页的人分别出现在哪些实例上，按 `(adapter_key, instance_key)` 去重排序
+
+    两次查询覆盖整页，不按人逐个查：一页最多几十个人，逐个查就是几十次往返。范围与筛选
+    仍走 `_filtered_paragraphs`，因此租户看不到的实例永远不会从这条路径漏出来。
+
+    只收两段标识都非空的实例对：组域段落与单实例适配器的这两列是空串，都不是一个能
+    在顶栏选中的具体实例。一个人最多留 8 个实例，够前端列菜单了。
+    """
+    if not accounts:
+        return {}
+    paragraph_ids = _filtered_paragraphs(scope, f, filters).values("id")
+    links = await DBMemParagraphPerson.filter(
+        paragraph_id__in=Subquery(paragraph_ids),
+        account__in=sorted(accounts),
+    ).values("account", "paragraph_id")
+    if not links:
+        return {}
+    paragraphs = await DBMemParagraph.filter(id__in={int(link["paragraph_id"]) for link in links}).values(
+        "id",
+        "adapter_key",
+        "instance_key",
+    )
+    domain_of = {int(row["id"]): (str(row["adapter_key"] or ""), str(row["instance_key"] or "")) for row in paragraphs}
+    collected: dict[str, set[tuple[str, str]]] = {}
+    for link in links:
+        domain = domain_of.get(int(link["paragraph_id"]))
+        if domain is None or not all(domain):
+            continue
+        collected.setdefault(str(link["account"]), set()).add(domain)
+    return {account: tuple(sorted(domains))[:8] for account, domains in collected.items()}
 
 
 async def list_memory_persons(
@@ -1751,6 +2124,12 @@ async def list_memory_persons(
     total = len(entries)
     window = entries[(page - 1) * size : page * size]
 
+    instances_of_account = await _person_instances(
+        scope,
+        f,
+        filters,
+        {account for entry in window for account in entry[1]},
+    )
     representatives = await DBMemParagraph.filter(id__in=[entry[3] for entry in window])
     by_id = {row.id: row for row in representatives}
     # 两个人的「最近一段」可能是同一段（两人对话里很常见）：同一段下的账号要并在一起，
@@ -1774,6 +2153,10 @@ async def list_memory_persons(
                 display_name=label.display_name if label is not None else "",
                 call_name=label.call_name if label is not None else "",
                 name_source=label.name_source if label is not None else "",
+                # 一行可能并了几个账号（同名的人），出现的实例要取并集，不能只看代表账号
+                instances=tuple(
+                    sorted({domain for account in accounts for domain in instances_of_account.get(account, ())})
+                )[:8],
             ),
         )
     return total, result

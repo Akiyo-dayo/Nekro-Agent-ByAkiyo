@@ -7,7 +7,6 @@ from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
-from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -19,7 +18,6 @@ from nekro_agent.core.exception_handlers import register_exception_handlers
 from nekro_agent.core.logger import logger
 from nekro_agent.core.os_env import OsEnv
 from nekro_agent.schemas.user import UserLogin, UserToken
-from nekro_agent.services.user.util import user_login
 from nekro_agent.tools.common_util import get_app_version
 
 from .adapters import router as adapters_router
@@ -60,9 +58,11 @@ from .space_cleanup import router as space_cleanup_router
 from .ssh_gateway import router as ssh_gateway_router
 from .tavern import router as tavern_router
 from .timers import router as timers_router
+from .user import client_ip_of, guarded_login
 from .user import router as user_router
 from .user_manager import router as user_manager_router
 from .webhook import router as webhook_router
+from .webui_static import WebUIStaticFiles
 from .workspace_kb import router as workspace_kb_router
 from .workspaces import router as workspaces_router
 from .worldbook import router as worldbook_router
@@ -212,10 +212,15 @@ def mount_api_routes(app: FastAPI):
         return {"ok": True}
 
     @api.post("/token", response_model=UserToken, tags=["User"], summary="OpenAPI OAuth2 授权")
-    async def _(form_data: OAuth2PasswordRequestForm = Depends()) -> UserToken:
-        """登陆获取token"""
-        return await user_login(
+    async def _(request: Request, form_data: OAuth2PasswordRequestForm = Depends()) -> UserToken:
+        """登陆获取token
+
+        与 `/api/user/login` 共用 `guarded_login` 的失败计数与限速，不能直接调 `user_login`：
+        否则这里就成了绕开锁定、无限猜口令的旁路。
+        """
+        return await guarded_login(
             UserLogin(username=form_data.username, password=form_data.password),
+            client_ip_of(request),
         )
 
     if Args.DOCS or OsEnv.ENABLE_OPENAPI_DOCS:
@@ -268,7 +273,7 @@ def mount_api_routes(app: FastAPI):
     # 🎯 正确的静态文件挂载方案：/webui + 根路径重定向
     static_dir = Path(OsEnv.STATIC_DIR)
     if static_dir.exists():
-        app.mount("/webui", StaticFiles(directory=str(static_dir), html=True), name="webui")
+        app.mount("/webui", WebUIStaticFiles(directory=str(static_dir), html=True), name="webui")
         logger.info(f"✅ 前端静态文件已挂载到 /webui 路径: {static_dir}")
 
         @app.get("/", include_in_schema=False)

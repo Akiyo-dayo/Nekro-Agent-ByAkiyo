@@ -271,6 +271,22 @@ class BaseAdapter(ABC, Generic[TConfig]):
         """
         raise NotImplementedError
 
+    def supports_forward_segments(self) -> bool:
+        """适配器能不能把多段图文打包成一条合并转发（聊天记录）发出。默认不能。"""
+        return False
+
+    def supports_video_segments(self) -> bool:
+        """适配器能不能直接处理 `PlatformSendSegmentType.VIDEO`（以可播放视频发送）。默认不能
+
+        不能的适配器不会收到 VIDEO 段：通用消息服务在交给 `forward_message` 之前统一换成 FILE。
+        声明能的适配器自己负责发不出视频时的退路（例如退回按文件发）。
+        """
+        return False
+
+    async def forward_message_as_forward(self, request: PlatformSendRequest) -> PlatformSendResponse:
+        """把请求里的消息段打包成一条合并转发发出。只有 `supports_forward_segments()` 为真的适配器实现。"""
+        raise NotImplementedError("该适配器不支持合并转发")
+
     @abstractmethod
     async def get_self_info(self, chat_key: Optional[str] = None) -> PlatformUser:
         """获取自身信息
@@ -475,10 +491,11 @@ class BaseAdapter(ABC, Generic[TConfig]):
         is_advanced_user: bool = False,
     ) -> Optional[List["CommandResponse"]]:
         """执行命令并消费流式输出 - 自动检查适配器级开关"""
-        from nekro_agent.services.command.registry import command_registry
+        from nekro_agent.core.config import config
         from nekro_agent.services.command.output import (
             materialize_command_response,
         )
+        from nekro_agent.services.command.registry import command_registry
         from nekro_agent.services.command.schemas import (
             CommandExecutionContext,
             CommandRequest,
@@ -487,13 +504,14 @@ class BaseAdapter(ABC, Generic[TConfig]):
         )
         from nekro_agent.services.command.wait_manager import wait_manager
 
-        if not self.config.COMMAND_ENABLED:
+        # 两道开关：系统配置里的「全局命令开关」管所有适配器，适配器配置里的「启用命令系统」只管自己。
+        # 全局那道之前没有任何地方读，界面上关了也照样处理命令
+        if not config.COMMAND_ENABLED or not self.config.COMMAND_ENABLED:
             return None
 
         # 用户发送新命令时自动取消挂起的 wait
         wait_manager.cancel(chat_key, user_id)
 
-        from nekro_agent.core.config import config
         from nekro_agent.schemas.i18n import SupportedLang
 
         context = CommandExecutionContext(

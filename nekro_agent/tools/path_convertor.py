@@ -8,6 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
+from nekro_agent.core import os_env
 from nekro_agent.core.logger import logger
 from nekro_agent.core.os_env import SANDBOX_SHARED_HOST_DIR, USER_UPLOAD_DIR
 
@@ -327,6 +328,57 @@ def convert_to_host_path(
         base_dir = shared_dir / str(container_key)
         return assert_path_within(base_dir, base_dir / relative_path)
     raise ValueError(f"Invalid path location: {location}, make sure your path is valid shared path or upload path")
+
+
+def resolve_channel_upload_host_path(
+    host_path: str | Path,
+    chat_key: str,
+    uploads_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """宿主绝对路径落在**这个频道自己的**上传目录里时返回它的真实路径，否则返回 None
+
+    命令输出（`CommandOutputSegment.file_path`）与插件直接调 `nekro_agent.api.message.send_image` /
+    `send_file` 时，交来的常是宿主上的绝对路径（例如插件把图写到 `<上传目录>/<频道>/<插件名>/x.png`，
+    命令输出物化后也落在 `<上传目录>/<频道>/` 下）。发送链路原先一律按沙盒路径换算，这类路径会被
+    拼成 `<上传目录>/<频道>/<频道>/...`，必然找不到，用户收到「Invalid file path」。
+
+    只认这个频道的上传目录：它本来就以只读方式挂进这个频道的沙盒（`/app/uploads`），沙盒代码经
+    沙盒路径能发出的也就是这些文件，认它的宿主写法不会多给沙盒任何东西。别的频道的上传目录、
+    上传目录之外、带 `..` 段的、经符号链接解析到本频道上传目录之外的，一律返回 None，
+    调用方照旧按沙盒路径换算（`convert_to_host_path`）。
+
+    判据：
+    - 必须是绝对路径，且不带 `..` 段（`..` 前面那一级若是链接，字面规整与系统打开走的不是同一处）；
+    - 字面写法（`abspath`）落在本频道上传目录的字面写法或真实路径之下；
+    - `resolve(strict=True)` 之后的真实路径落在本频道上传目录的真实路径之下（挡住指向外面的链接）。
+
+    Args:
+        host_path: 调用方给的路径
+        chat_key: 要发往的频道
+        uploads_dir: 上传根目录；不传时调用时读 `os_env.USER_UPLOAD_DIR`
+
+    Returns:
+        Optional[Path]: 解析后的真实路径；不满足以上任一条时返回 None
+    """
+    raw = str(host_path)
+    candidate = Path(raw)
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    uploads_root = str(uploads_dir) if uploads_dir is not None else str(os_env.USER_UPLOAD_DIR)
+    root_raw = str(Path(uploads_root) / sanitize_chat_key_for_path(chat_key))
+    literal_root = Path(os.path.abspath(root_raw))
+    real_root = Path(os.path.realpath(root_raw))
+    literal = Path(os.path.abspath(raw))
+    if not (literal.is_relative_to(literal_root) or literal.is_relative_to(real_root)):
+        return None
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if resolved == real_root or not resolved.is_relative_to(real_root):
+        logger.warning(f"拒绝按宿主路径发送: {raw} 解析后不在本频道的上传目录里")
+        return None
+    return resolved
 
 
 def is_url_path(path: str) -> bool:

@@ -48,6 +48,7 @@ from nekro_agent.api.plugin import ConfigBase, ExtraField, NekroPlugin, SandboxM
 from nekro_agent.api.schemas import AgentCtx
 from nekro_agent.models.db_chat_channel import DBChatChannel
 from nekro_agent.schemas.chat_message import ChatType
+from nekro_agent.services import persona_stage
 from nekro_agent.services.command.base import CommandPermission
 from nekro_agent.services.command.ctl import CmdCtl
 from nekro_agent.services.command.schemas import (
@@ -57,7 +58,6 @@ from nekro_agent.services.command.schemas import (
     CommandResponse,
 )
 from nekro_agent.services.imagecard import fonts_available
-from nekro_agent.services.plugin.scope_guard import CHANNEL_NOT_FOUND
 from nekro_agent.services.imagecard.affection_rank import (
     MAX_ENTRIES,
     RankView,
@@ -65,6 +65,7 @@ from nekro_agent.services.imagecard.affection_rank import (
     collect_rank_entries,
     render_rank_card,
 )
+from nekro_agent.services.plugin.scope_guard import CHANNEL_NOT_FOUND
 
 plugin = NekroPlugin(
     name="好感度排行榜",
@@ -324,7 +325,12 @@ async def send_affection_rank(_ctx: AgentCtx, chat_key: str, highlight_user_id: 
 
 @plugin.mount_collect_methods()
 async def collect_available_methods(_ctx: AgentCtx) -> List[object]:
-    """私聊里没有榜单可言，不要把这个方法暴露给模型"""
+    """私聊里没有榜单可言，不要把这个方法暴露给模型
+
+    客串说话的那一轮也不给：榜单按频道的主演排，客串调用会把主演的好感当成她的（一期不做按说话人排）。
+    """
+    if persona_stage.is_cameo_round(_ctx):
+        return []
     channel_type: Optional[str] = _ctx.channel_type
     if channel_type != ChatType.GROUP.value and not config.ALLOW_PRIVATE_CHAT:
         return []

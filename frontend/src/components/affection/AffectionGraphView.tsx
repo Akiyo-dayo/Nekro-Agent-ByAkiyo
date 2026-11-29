@@ -5,12 +5,12 @@ import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import CloseRoundedIcon from '@mui/icons-material/CloseRounded'
 import OpenInNewIcon from '@mui/icons-material/OpenInNew'
-import PersonOutlineIcon from '@mui/icons-material/PersonOutline'
 import ActionButton from '../common/ActionButton'
 import IconActionButton from '../common/IconActionButton'
 import QueryErrorState from '../common/QueryErrorState'
 import StatusChip from '../common/StatusChip'
-import PersonCardDrawer from '../person/PersonCardDrawer'
+import PersonCardButton from '../person/PersonCardButton'
+import { metaInstances, metaStrings } from '../memory/graphNodes'
 import AtlasEmptyState from '../memory/atlas/AtlasEmptyState'
 import AtlasGraph from '../memory/atlas/AtlasGraph'
 import AtlasLegend, { type AtlasLegendEdge } from '../memory/atlas/AtlasLegend'
@@ -51,7 +51,7 @@ import { NEGATIVE_STAGES, affectionStageColor, createAffectionAtlasConfig } from
 
 interface AffectionGraphViewProps {
   scopeParam?: string
-  /** 适配器：人物卡要适配器 + 实例 + 账号三样齐全才给入口 */
+  /** 适配器：与实例一起构成人物卡的默认作用域；全局视图下这两项为空 */
   adapterKey?: string
   isScopeReady: boolean
   search: string
@@ -114,10 +114,8 @@ export default function AffectionGraphView({
   const [density, setDensity] = useState<InformationDensity>('medium')
   const [focusCluster, setFocusCluster] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [cardAccount, setCardAccount] = useState<string | null>(null)
   const viewport = useAtlasViewport()
   const { zoom } = viewport
-  const canOpenPersonCard = Boolean(adapterKey && scopeParam)
 
   const stageColor = useMemo(() => (value: AffectionStageValue) => affectionStageColor(theme, value), [theme])
 
@@ -279,8 +277,8 @@ export default function AffectionGraphView({
           stageColor={stageColor}
           onOpenDetail={onOpenDetail}
           onSelect={setSelectedId}
-          canOpenPersonCard={canOpenPersonCard}
-          onOpenPersonCard={setCardAccount}
+          scopeAdapterKey={adapterKey}
+          scopeInstanceKey={scopeParam}
         />
       </Box>
     </Box>
@@ -383,15 +381,6 @@ export default function AffectionGraphView({
           {panel}
         </Drawer>
       )}
-      {canOpenPersonCard && (
-        <PersonCardDrawer
-          open={cardAccount !== null}
-          onClose={() => setCardAccount(null)}
-          adapterKey={adapterKey ?? ''}
-          instanceKey={scopeParam ?? ''}
-          account={cardAccount ?? ''}
-        />
-      )}
     </Box>
   )
 }
@@ -403,8 +392,8 @@ interface NodeDetailProps {
   stageColor: (stage: AffectionStageValue) => string
   onOpenDetail: (recordId: number) => void
   onSelect: (nodeId: string) => void
-  canOpenPersonCard: boolean
-  onOpenPersonCard: (account: string) => void
+  scopeAdapterKey?: string
+  scopeInstanceKey?: string
 }
 
 /** 右侧面板的正文：按节点种类给不同的内容（类型标签与关闭在面板头上） */
@@ -415,12 +404,11 @@ function NodeDetail({
   stageColor,
   onOpenDetail,
   onSelect,
-  canOpenPersonCard,
-  onOpenPersonCard,
+  scopeAdapterKey,
+  scopeInstanceKey,
 }: NodeDetailProps) {
   const theme = useTheme()
   const { t } = useTranslation('affection')
-  const { t: tPerson } = useTranslation('person')
   const edges = graph?.edges ?? []
   const neighbours = (kind: string) =>
     edges
@@ -472,19 +460,16 @@ function NodeDetail({
           <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace' }}>
             {metaString(node.metadata, 'account')}
           </Typography>
-          {canOpenPersonCard && (
-            <Box sx={{ mt: 0.5 }}>
-              <ActionButton
-                tone="ghost"
-                size="small"
-                startIcon={<PersonOutlineIcon />}
-                onClick={() => onOpenPersonCard(metaString(node.metadata, 'account'))}
-                disabled={!metaString(node.metadata, 'account')}
-              >
-                {tPerson('open')}
-              </ActionButton>
-            </Box>
-          )}
+          <Box sx={{ mt: 0.5 }}>
+            <PersonCardButton
+              account={metaString(node.metadata, 'account')}
+              scopeAdapterKey={scopeAdapterKey}
+              scopeInstanceKey={scopeInstanceKey}
+              instances={metaInstances(node.metadata, 'instances')}
+              instancelessAdapters={metaStrings(node.metadata, 'instanceless_adapters')}
+              variant="button"
+            />
+          </Box>
         </Box>
         <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 1 }}>
           {fieldBox(t('graph.panel.lastSeen'), formatTime(metaString(node.metadata, 'last_interact_at'), none))}

@@ -33,6 +33,7 @@ import {
   type WorldbookScopeParams,
 } from '../../services/api/worldbook'
 import { BORDER_RADIUS, SCROLLBAR_VARIANTS } from '../../theme/variants'
+import { ATLAS_COLORS, getAtlasMutedEdgeColor } from '../../theme/themeConfig'
 
 /**
  * 世界书图谱
@@ -49,6 +50,10 @@ const GRAPH_LIMIT = 240
 const PANEL_WIDTH = 360
 const SEARCH_DEBOUNCE_MS = 300
 const VIEW_MODE: AtlasViewMode = 'episode'
+// 「相近门槛」的可选值。空串表示按书的门槛（默认）：每本书各自的 `vector_threshold`
+// 与全局下限取较大者，语义边只在书已经认可的那一档上画。选了具体值就完全按它算，
+// 用来回答「门槛降下来会连成什么样」。
+const NEIGHBOR_SCORE_OPTIONS = ['0.45', '0.50', '0.55', '0.60', '0.65', '0.70', '0.75', '0.80']
 
 interface GraphTabProps {
   scope: WorldbookScopeParams
@@ -66,6 +71,7 @@ export default function GraphTab({ scope, isScopeReady }: GraphTabProps) {
   const [debouncedSearch, setDebouncedSearch] = useState('')
   const [bookId, setBookId] = useState<number | null>(null)
   const [includeInactive, setIncludeInactive] = useState(false)
+  const [neighborScore, setNeighborScore] = useState('')
   const [density, setDensity] = useState<InformationDensity>('medium')
   const [focusCluster, setFocusCluster] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -116,6 +122,7 @@ export default function GraphTab({ scope, isScopeReady }: GraphTabProps) {
       bookId,
       debouncedSearch,
       includeInactive,
+      neighborScore,
     ],
     queryFn: () =>
       worldbookApi.getGraph({
@@ -124,6 +131,7 @@ export default function GraphTab({ scope, isScopeReady }: GraphTabProps) {
         q: debouncedSearch || undefined,
         include_inactive: includeInactive,
         limit: GRAPH_LIMIT,
+        neighbor_min_score: neighborScore ? Number(neighborScore) : undefined,
       }),
     enabled: isScopeReady,
     retry: false,
@@ -195,6 +203,15 @@ export default function GraphTab({ scope, isScopeReady }: GraphTabProps) {
         color: theme.palette.text.secondary,
       })
     }
+    if (present.has('semantic_neighbor')) {
+      result.push({
+        key: 'semantic_neighbor',
+        label: t('graph.edges.semanticNeighbor'),
+        dash: '2 4',
+        // 与画布上的语义相近边同色（worldbookAtlasConfig 里用的是 context 再淡一档）
+        color: getAtlasMutedEdgeColor(ATLAS_COLORS.context),
+      })
+    }
     return result
   }, [config, graph, t, theme])
 
@@ -210,10 +227,13 @@ export default function GraphTab({ scope, isScopeReady }: GraphTabProps) {
       )
     }
     if (graph.references_truncated) notices.push(t('graph.legend.referencesTruncated'))
+    if (graph.neighbors_truncated) notices.push(t('graph.legend.neighborsTruncated'))
+    if (graph.neighbors_unavailable) notices.push(t('graph.legend.neighborsUnavailable'))
     return notices.length > 0 ? notices.join(' ') : null
   }, [graph, t])
 
-  const hasFilters = bookId !== null || debouncedSearch.length > 0 || includeInactive
+  const hasFilters =
+    bookId !== null || debouncedSearch.length > 0 || includeInactive || neighborScore !== ''
   const hasBooks = (graph?.books_total ?? 0) > 0
   const emptyState = graphQuery.isError ? (
     isNotFoundError(graphQuery.error) ? (
@@ -243,6 +263,7 @@ export default function GraphTab({ scope, isScopeReady }: GraphTabProps) {
               setDebouncedSearch('')
               setBookId(null)
               setIncludeInactive(false)
+              setNeighborScore('')
               setSelectedId(null)
               setFocusCluster(null)
             }}
@@ -333,6 +354,32 @@ export default function GraphTab({ scope, isScopeReady }: GraphTabProps) {
           placeholder={t('graph.searchPlaceholder')}
           sx={{ width: { xs: '100%', sm: 260 } }}
         />
+        <TextField
+          select
+          size="small"
+          label={t('graph.neighborScore.label')}
+          value={neighborScore}
+          onChange={event => {
+            setNeighborScore(event.target.value)
+            setSelectedId(null)
+          }}
+          SelectProps={{
+            displayEmpty: true,
+            renderValue: value =>
+              value === '' ? t('graph.neighborScore.byBook') : String(value),
+          }}
+          // 空值也显示「按书的门槛」：标签必须常缩起，否则会压在这几个字上（outlined 的缺口
+          // 由 TextField 按 shrink 同步）
+          InputLabelProps={{ shrink: true }}
+          sx={{ minWidth: { xs: '100%', sm: 180 } }}
+        >
+          <MenuItem value="">{t('graph.neighborScore.byBook')}</MenuItem>
+          {NEIGHBOR_SCORE_OPTIONS.map(value => (
+            <MenuItem key={value} value={value}>
+              {value}
+            </MenuItem>
+          ))}
+        </TextField>
         <Box sx={{ ml: 'auto' }}>
           <AtlasToolbar
             viewMode={VIEW_MODE}

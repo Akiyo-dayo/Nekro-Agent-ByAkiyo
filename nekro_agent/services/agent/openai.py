@@ -37,7 +37,7 @@ from nekro_agent.services import embedding_health
 from nekro_agent.services.usage.context import current_usage_context
 from nekro_agent.services.usage.ledger import compute_token_cost, record_llm_usage
 
-from . import gemini_native
+from . import claude_native, gemini_native
 from .creator import OpenAIChatMessage
 from .upstream_redaction import (
     collect_llm_secret_values,
@@ -99,7 +99,8 @@ class EmptyLLMResponseError(ValueError):
 # 「这条回复被上游挡下来了」的 finish_reason 取值集合。
 #
 # 取值来自 Gemini 的 `FinishReason` 枚举（`PROHIBITED_CONTENT` / `SAFETY` / `RECITATION` /
-# `BLOCKLIST` / `SPII` / `IMAGE_SAFETY`）与 OpenAI 自己的 `content_filter`。现场 733 份
+# `BLOCKLIST` / `SPII` / `IMAGE_SAFETY`）、OpenAI 自己的 `content_filter`，以及 Anthropic
+# Messages 接口的 `stop_reason=refusal`（Claude 原生分支读出来的就是它）。现场 733 份
 # `prompts_error/*.json` 里 `prohibited_content` 有 26 条，全部伴随 `content=None`——
 # 也就是说安全拦截**当前**是走「正文为空」这一支的，用户只会看到一句「一个字都没返回」，
 # 而真实原因（换个说法就能过）一个字都传达不出去。
@@ -112,6 +113,7 @@ CONTENT_BLOCKED_FINISH_REASONS: FrozenSet[str] = frozenset(
         "blocklist",
         "spii",
         "image_safety",
+        "refusal",
     },
 )
 
@@ -946,29 +948,57 @@ def _same_text(left: Any, right: Any) -> bool:
     return str(left or "").strip() == str(right or "").strip()
 
 
-def _resolve_is_gemini(api_format: Optional[str], base_url: Any, model: Any, api_key: Any) -> bool:
-    """这次聊天请求走不走 Gemini 原生
+def _failure_origin_label(model: Any) -> str:
+    """请求失败那条 ERROR 首行里的「谁发的」：场景、频道、模型组、模型
 
-    调用方传了 `api_format` 就照它：只有 `gemini`（不分大小写、去空白）走原生，其他任何值都走 OpenAI 兼容。
+    好感评估、记忆沉淀、上下文规划这些后台场景都走同一个函数，失败时首行只有异常类型与文案的话，
+    多个频道、多个场景同时出错就只能靠时间戳去和调用方的告警对号。归属声明本来就在 contextvar 里
+    （`usage_scope`），这里只是读出来写进首行；没声明时场景是 unattributed。
+    """
+    usage = current_usage_context()
+    parts = [f"场景={usage.scene.value}"]
+    if usage.chat_key:
+        parts.append(f"频道={usage.chat_key}")
+    if usage.model_group_name:
+        parts.append(f"模型组={usage.model_group_name}")
+    if model:
+        parts.append(f"模型={model}")
+    return "（" + ", ".join(parts) + "）"
+
+
+_KNOWN_API_FORMATS: FrozenSet[str] = frozenset({"openai", "gemini", "anthropic"})
+
+
+def _resolve_api_format(api_format: Optional[str], base_url: Any, model: Any, api_key: Any) -> str:
+    """这次聊天请求走哪种接口格式：`"openai"` / `"gemini"` / `"anthropic"`
+
+    调用方传了 `api_format` 就照它：`gemini` / `anthropic`（不分大小写、去空白）分别走对应的
+    原生分支，其他任何值（包括不认识的写法）都走 OpenAI 兼容。
 
     没传时（第三方插件直接调本函数，不知道有这个参数）按连接参数找运行时视图里的模型组：
-    地址、模型名、Key 三项都对得上、并且声明了 Gemini 原生的聊天组才走原生，其余一律 OpenAI 兼容。
-    这样插件拿到一个 Gemini 原生的组照常能用；没切格式的组，请求与改造前逐字节相同。
+    地址、模型名、Key 三项都对得上、并且声明了原生格式的聊天组，就返回那个组的格式；其余一律
+    OpenAI 兼容。这样插件拿到一个原生格式的组照常能用；没切格式的组，请求与改造前逐字节相同。
     """
     if api_format is not None:
-        return str(api_format).strip().lower() == "gemini"
+        candidate = str(api_format).strip().lower()
+        return candidate if candidate in _KNOWN_API_FORMATS else "openai"
     try:
         groups = list(config.MODEL_GROUPS.values())
     except Exception:  # noqa: BLE001 - 判不出来就按默认格式
-        return False
-    return any(
-        getattr(group, "API_FORMAT", "openai") == "gemini"
-        and getattr(group, "MODEL_TYPE", "chat") == "chat"
-        and _same_text(group.BASE_URL, base_url)
-        and _same_text(group.CHAT_MODEL, model)
-        and _same_text(group.API_KEY, api_key)
-        for group in groups
-    )
+        return "openai"
+    for group in groups:
+        group_format = str(getattr(group, "API_FORMAT", "openai") or "").strip().lower()
+        if group_format not in ("gemini", "anthropic"):
+            continue
+        if getattr(group, "MODEL_TYPE", "chat") != "chat":
+            continue
+        if (
+            _same_text(group.BASE_URL, base_url)
+            and _same_text(group.CHAT_MODEL, model)
+            and _same_text(group.API_KEY, api_key)
+        ):
+            return group_format
+    return "openai"
 
 
 def _extract_model_ids(payload: Dict[str, Any]) -> List[str]:
@@ -1062,9 +1092,10 @@ async def gen_openai_chat_response(
 
     _start_time: float = time.time()
 
-    # 接口格式：写了 gemini 才走原生分支；openai / "OpenAI " / 任何不认识的值都逐字走原来的
-    # OpenAI 代码，请求参数一个都不变。没传时按连接参数找声明了 Gemini 原生的组（见 `_resolve_is_gemini`）。
-    is_gemini = _resolve_is_gemini(api_format, base_url, model, api_key)
+    # 接口格式：写了 gemini / anthropic 才走对应的原生分支；openai / "OpenAI " / 任何不认识的值
+    # 都逐字走原来的 OpenAI 代码，请求参数一个都不变。没传时按连接参数找声明了原生格式的组
+    # （见 `_resolve_api_format`）。
+    resolved_format = _resolve_api_format(api_format, base_url, model, api_key)
 
     # messages 处理
     messages = [msg.to_dict() if isinstance(msg, OpenAIChatMessage) else msg for msg in messages]
@@ -1226,7 +1257,7 @@ async def gen_openai_chat_response(
                 write_timeout=wait_timeout,
                 tenant_egress=_resolve_tenant_egress(tenant_egress, base_url, api_key, proxy_url),
             )
-        if is_gemini:
+        if resolved_format == "gemini":
             gemini_url = gemini_native.gemini_model_endpoint(base_url, model, stream=stream_mode)
             gemini_request_headers = gemini_native.gemini_headers(api_key)
             gemini_body = gemini_native.gemini_request_body(
@@ -1357,6 +1388,123 @@ async def gen_openai_chat_response(
                         raise LLMMalformedToolCallError(stream_mode=False)  # noqa: TRY301
                     raise EmptyLLMResponseError(
                         f"非流式响应内容为空，供应商未返回可用消息。原始响应: {gemini_payload}",
+                    )  # noqa: TRY301
+        elif resolved_format == "anthropic":
+            claude_url = claude_native.claude_messages_endpoint(base_url)
+            claude_request_headers = claude_native.claude_headers(api_key)
+            claude_body = claude_native.claude_request_body(
+                messages,
+                model=model,
+                max_tokens=max_tokens,
+                stop_words=stop_words,
+                extra_body=extra_body,
+                stream=stream_mode,
+            )
+            if stream_mode:
+                claude_stream_value = claude_native.ClaudeStreamAccumulator()
+                # 首 Token 时限从**发出请求**算起：进流与拿首个事件共用同一个截止时刻
+                claude_stream_ctx = http_client.stream(
+                    "POST",
+                    claude_url,
+                    json=claude_body,
+                    headers=claude_request_headers,
+                )
+                claude_response = await _before_first_token_deadline(claude_stream_ctx.__aenter__())
+                try:
+                    if claude_response.is_error:
+                        await claude_native.raise_claude_http_error(claude_response)
+                    claude_events = claude_native.iter_claude_sse_events(claude_response).__aiter__()
+
+                    async def _wait_first_claude_event() -> Dict[str, Any]:
+                        try:
+                            return await claude_events.__anext__()
+                        except StopAsyncIteration as exc:
+                            # 与另外两条分支同一个判据点：一个事件都没有也算「2xx 但空流」
+                            raise EmptyLLMResponseError(
+                                "流式响应在返回首个数据块前已结束，API 供应商返回了空流",
+                            ) from exc
+
+                    pending_claude_event: Optional[Dict[str, Any]] = await _before_first_token_deadline(
+                        _wait_first_claude_event(),
+                    )
+                    while pending_claude_event is not None:
+                        claude_event = pending_claude_event
+                        pending_claude_event = None
+                        event_text, event_thought = claude_stream_value.update(claude_event)
+                        token_consumption = claude_stream_value.token_total
+                        token_input = claude_stream_value.token_input
+                        token_input_cached = claude_stream_value.token_input_cached
+                        token_output = claude_stream_value.token_output
+                        if claude_stream_value.finish_reason:
+                            finish_reason = claude_stream_value.finish_reason
+                        if (event_text or event_thought) and not first_token_time:
+                            first_token_time = time.time()
+                        if event_thought:
+                            thought_chain += event_thought
+                        if event_text:
+                            output += event_text
+                            if chunk_callback and await chunk_callback(
+                                OpenAIStreamChunk(
+                                    chunk_text=event_text,
+                                    thought_chain=event_thought,
+                                    token_consumption=token_consumption,
+                                    token_input=token_input,
+                                    token_output=token_output,
+                                ),
+                            ):
+                                break
+                        try:
+                            pending_claude_event = await claude_events.__anext__()
+                        except StopAsyncIteration:
+                            pending_claude_event = None
+                finally:
+                    await claude_stream_ctx.__aexit__(None, None, None)
+
+                # 闸门顺序与另外两条分支完全一致：先判被拦，再救回纯思考，最后判空
+                if finish_reason in CONTENT_BLOCKED_FINISH_REASONS:
+                    raise LLMContentBlockedError(finish_reason, stream_mode=True)  # noqa: TRY301
+                output = _salvage_reasoning_only_output(
+                    output,
+                    thought_chain,
+                    model=model,
+                    field_name=thought_chain_field_name,
+                )
+                if not output:
+                    raise EmptyLLMResponseError("流式响应未返回任何有效内容（正文与思考通道均为空）")  # noqa: TRY301
+            else:
+                claude_response = await http_client.post(
+                    claude_url,
+                    json=claude_body,
+                    headers=claude_request_headers,
+                )
+                if claude_response.is_error:
+                    await claude_native.raise_claude_http_error(claude_response)
+                claude_payload = claude_response.json()
+                if not isinstance(claude_payload, dict):
+                    raise ValueError("Claude 原生响应格式无效")  # noqa: TRY301
+
+                # usage 同样在任何一道闸门之前读出来：被拦与判空的那两类也已经计过费
+                claude_usage_value = claude_native.claude_usage(claude_payload.get("usage"))
+                token_consumption = claude_usage_value.token_total
+                token_input = claude_usage_value.token_input
+                token_input_cached = claude_usage_value.token_input_cached
+                token_output = claude_usage_value.token_output
+
+                finish_reason = claude_native.claude_finish_reason(claude_payload.get("stop_reason"))
+                if finish_reason in CONTENT_BLOCKED_FINISH_REASONS:
+                    raise LLMContentBlockedError(finish_reason, stream_mode=False)  # noqa: TRY301
+
+                claude_text, claude_thought = claude_native.claude_text_and_thought(claude_payload)
+                thought_chain = claude_thought
+                output = _salvage_reasoning_only_output(
+                    claude_text,
+                    thought_chain,
+                    model=model,
+                    field_name=thought_chain_field_name,
+                )
+                if not output:
+                    raise EmptyLLMResponseError(
+                        f"非流式响应内容为空，供应商未返回可用消息。原始响应: {claude_payload}",
                     )  # noqa: TRY301
         else:
             client = AsyncOpenAI(
@@ -1496,7 +1644,8 @@ async def gen_openai_chat_response(
         # 实测一次带 `sk-…` 的 401，哨兵在 sink 里出现 4 次，f-string 只占其中 1 次。
         # 改用 stdlib 的 traceback 渲染（不含局部变量）+ 整体脱敏，堆栈信息一行不少。
         logger.error(
-            f"OpenAI请求失败[{type(e).__name__}]: {redact_upstream_text(str(e), secret_values)}\n"
+            f"OpenAI请求失败[{type(e).__name__}]{redact_upstream_text(_failure_origin_label(model), secret_values)}: "
+            f"{redact_upstream_text(str(e), secret_values)}\n"
             f"{format_redacted_traceback(e, secret_values)}",
         )
         response = OpenAIErrResponse.create_from_exception(
@@ -1839,8 +1988,8 @@ async def gen_openai_chat_stream(
             write_timeout=300,
             tenant_egress=_resolve_tenant_egress(tenant_egress, base_url, api_key, proxy_url),
         )
-        is_gemini = _resolve_is_gemini(api_format, base_url, model, api_key)
-        if is_gemini:
+        resolved_format = _resolve_api_format(api_format, base_url, model, api_key)
+        if resolved_format == "gemini":
             gemini_url = gemini_native.gemini_model_endpoint(base_url, model, stream=True)
             gemini_body = gemini_native.gemini_request_body(
                 formatted_messages,
@@ -1902,6 +2051,56 @@ async def gen_openai_chat_stream(
             if not output:
                 if finish_reason == MALFORMED_FUNCTION_CALL_FINISH_REASON:
                     raise LLMMalformedToolCallError(stream_mode=True)  # noqa: TRY301
+                raise EmptyLLMResponseError("流式响应未返回任何有效内容（正文与思考通道均为空）")  # noqa: TRY301
+            status = LLMUsageStatus.SUCCESS
+        elif resolved_format == "anthropic":
+            claude_body = claude_native.claude_request_body(
+                formatted_messages,
+                model=model,
+                max_tokens=max_tokens,
+                stop_words=stop_words,
+                extra_body=extra_body,
+                stream=True,
+            )
+            claude_stream_value = claude_native.ClaudeStreamAccumulator()
+            claude_stream_ctx = http_client.stream(
+                "POST",
+                claude_native.claude_messages_endpoint(base_url),
+                json=claude_body,
+                headers=claude_native.claude_headers(api_key),
+            )
+            claude_response = await claude_stream_ctx.__aenter__()
+            try:
+                if claude_response.is_error:
+                    await claude_native.raise_claude_http_error(claude_response)
+                async for event in claude_native.iter_claude_sse_events(claude_response):
+                    event_text, event_thought = claude_stream_value.update(event)
+                    token_consumption = claude_stream_value.token_total
+                    token_input = claude_stream_value.token_input
+                    token_input_cached = claude_stream_value.token_input_cached
+                    token_output = claude_stream_value.token_output
+                    if claude_stream_value.finish_reason:
+                        finish_reason = claude_stream_value.finish_reason
+                    thought_chain += event_thought
+                    if event_text:
+                        output += event_text
+                        yield event_text
+            finally:
+                await claude_stream_ctx.__aexit__(None, None, None)
+
+            # 与另外两条分支同序：先判被拦，再救回纯思考，最后判空
+            if finish_reason in CONTENT_BLOCKED_FINISH_REASONS:
+                raise LLMContentBlockedError(finish_reason, stream_mode=True)  # noqa: TRY301
+            salvaged = _salvage_reasoning_only_output(
+                output,
+                thought_chain,
+                model=model,
+                field_name="reasoning_content",
+            )
+            if salvaged and not output:
+                output = salvaged
+                yield salvaged
+            if not output:
                 raise EmptyLLMResponseError("流式响应未返回任何有效内容（正文与思考通道均为空）")  # noqa: TRY301
             status = LLMUsageStatus.SUCCESS
         else:

@@ -1763,6 +1763,8 @@
       "uploadFailed": "上传失败：{{message}}",
       "reindexSuccess": "文件索引已进入重建流程",
       "reindexFailed": "重建失败：{{message}}",
+      "updateSuccess": "文件信息已更新",
+      "updateFailed": "更新文件信息失败：{{message}}",
       "bulkReindexSelectedSuccess": "已批量提交 {{count}} 个文件的重建索引任务",
       "bulkReindexSelectedPartial": "批量重建索引完成：已提交 {{queued}} 个，失败 {{failed}} 个",
       "deleteSuccess": "文件已删除",

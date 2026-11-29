@@ -34,20 +34,23 @@ import {
   filtersFromSearchParams,
   filtersToQuarantineQuery,
   filtersToSearchParams,
+  isWorkspaceAuthorizedScope,
+  keepSearchParams,
   parsePageSize,
   type MemoryFilterState,
 } from '../../components/memory/filters'
 import { useMemoryScopeOptions } from '../../components/memory/useMemoryScopeOptions'
+import { useIdentity } from '../../hooks/useIdentity'
 import { useNotification } from '../../hooks/useNotification'
 import { isNotFoundError } from '../../services/api/axios'
 import {
   memoryApi,
-  type MemoryScopeParams,
   type MemoryType,
   type QuarantineListItem,
 } from '../../services/api/memory'
 import { memoryErrorMessage } from '../../components/memory/errorMessage'
 import { CHIP_VARIANTS } from '../../theme/variants'
+import type { MemoryTabProps } from './types'
 
 /**
  * 「隔离区」标签
@@ -58,11 +61,6 @@ import { CHIP_VARIANTS } from '../../theme/variants'
  * 筛选只保留频道、人设与分区：隔离区是段落与事件合并后的视图，按人、按类型筛
  * 只会让其中一侧永远为空。
  */
-
-interface QuarantineTabProps {
-  scope: MemoryScopeParams
-  isScopeReady: boolean
-}
 
 const FIELDS: Array<keyof MemoryFilterState> = [...MEMORY_TAB_FILTER_FIELDS.quarantine]
 
@@ -88,22 +86,39 @@ interface ActionMenuState {
   row: QuarantineListItem
 }
 
-export default function QuarantineTab({ scope, isScopeReady }: QuarantineTabProps) {
+export default function QuarantineTab({
+  scope,
+  isScopeReady,
+  hiddenFields,
+  keepParams,
+  emptyNote,
+}: MemoryTabProps) {
   const theme = useTheme()
   const notification = useNotification()
   const queryClient = useQueryClient()
   const { t } = useTranslation('memory')
   const { t: tCommon } = useTranslation('common')
   const [searchParams, setSearchParams] = useSearchParams()
+  const { isTenantScoped } = useIdentity()
 
   const filters = useMemo(() => filtersFromSearchParams(searchParams), [searchParams])
   const pageSize = parsePageSize(searchParams.get('pageSize'))
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null)
+  // 菜单是给哪一行开的与它开没开分开存：菜单项按行收放，收起的过渡里不该先变一下
   const [actionMenu, setActionMenu] = useState<ActionMenuState | null>(null)
+  const [actionMenuOpen, setActionMenuOpen] = useState(false)
   const [detailTarget, setDetailTarget] = useState<{
     memoryType: MemoryType
     id: number
   } | null>(null)
+
+  // 行菜单里的彻底删除要先用批量接口预览连带条数，而租户按工作区授权时那个接口不接受它，
+  // 这一行的实例又不在列表行上（没法换个范围去预览）。这种范围下行上不给这个入口：
+  // 点开这一行，单条对话框里照常能彻底删除自己实例的记忆
+  const canHardDeleteFromRow = !(isTenantScoped && isWorkspaceAuthorizedScope(scope))
+  // 行带 `limited`（只靠所在工作区放行）时后端不接受放回与彻底删除，这两样不摆出来；软删照旧
+  const menuRowLimited = Boolean(actionMenu?.row.limited)
+  const showHardDeleteInMenu = canHardDeleteFromRow && !menuRowLimited
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ['memory'] })
@@ -117,7 +132,7 @@ export default function QuarantineTab({ scope, isScopeReady }: QuarantineTabProp
     if (nextPageSize !== DEFAULT_MEMORY_PAGE_SIZE) {
       params.set('pageSize', String(nextPageSize))
     }
-    setSearchParams(params, { replace: true })
+    setSearchParams(keepSearchParams(params, searchParams, keepParams), { replace: true })
   }
 
   const listQuery = useQuery({
@@ -278,17 +293,19 @@ export default function QuarantineTab({ scope, isScopeReady }: QuarantineTabProp
           justifyContent="flex-end"
           alignItems="center"
         >
-          <ActionButton
-            tone="ghost"
-            size="small"
-            disabled={restoreMutation.isPending}
-            onClick={event => {
-              event.stopPropagation()
-              restoreMutation.mutate(row)
-            }}
-          >
-            {t('actions.restore')}
-          </ActionButton>
+          {!row.limited && (
+            <ActionButton
+              tone="ghost"
+              size="small"
+              disabled={restoreMutation.isPending}
+              onClick={event => {
+                event.stopPropagation()
+                restoreMutation.mutate(row)
+              }}
+            >
+              {t('actions.restore')}
+            </ActionButton>
+          )}
           <IconActionButton
             tone="subtle"
             size="small"
@@ -296,6 +313,7 @@ export default function QuarantineTab({ scope, isScopeReady }: QuarantineTabProp
             onClick={event => {
               event.stopPropagation()
               setActionMenu({ anchorEl: event.currentTarget, row })
+              setActionMenuOpen(true)
             }}
           >
             <MoreHorizRoundedIcon fontSize="small" />
@@ -312,6 +330,7 @@ export default function QuarantineTab({ scope, isScopeReady }: QuarantineTabProp
         onChange={next => writeQuery({ ...next, page: 1 })}
         fields={FIELDS}
         scope={scope}
+        hiddenFields={hiddenFields}
       />
 
       <ServerDataTable<QuarantineListItem>
@@ -334,7 +353,18 @@ export default function QuarantineTab({ scope, isScopeReady }: QuarantineTabProp
           )
         }
         emptyTitle={t('empty.quarantineTitle')}
-        emptyHint={t('empty.quarantineHint')}
+        emptyHint={
+          emptyNote ? (
+            <>
+              {t('empty.quarantineHint')}
+              <Box component="span" sx={{ display: 'block', mt: 0.5 }}>
+                {emptyNote}
+              </Box>
+            </>
+          ) : (
+            t('empty.quarantineHint')
+          )
+        }
         onRowClick={row =>
           setDetailTarget({ memoryType: memoryTypeOf(row.memory_type), id: row.id })
         }
@@ -343,15 +373,15 @@ export default function QuarantineTab({ scope, isScopeReady }: QuarantineTabProp
 
       <Menu
         anchorEl={actionMenu?.anchorEl ?? null}
-        open={Boolean(actionMenu)}
-        onClose={() => setActionMenu(null)}
+        open={actionMenuOpen}
+        onClose={() => setActionMenuOpen(false)}
         anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
         transformOrigin={{ vertical: 'top', horizontal: 'right' }}
       >
         <MenuItem
           onClick={() => {
             const row = actionMenu?.row
-            setActionMenu(null)
+            setActionMenuOpen(false)
             if (!row) return
             setDeleteTarget({
               memoryType: memoryTypeOf(row.memory_type),
@@ -362,24 +392,26 @@ export default function QuarantineTab({ scope, isScopeReady }: QuarantineTabProp
         >
           <Typography variant="body2">{t('actions.delete')}</Typography>
         </MenuItem>
-        <Divider sx={{ my: 0.5 }} />
-        <MenuItem
-          sx={{ color: 'error.main' }}
-          onClick={() => {
-            const row = actionMenu?.row
-            setActionMenu(null)
-            if (!row) return
-            setDeleteTarget({
-              memoryType: memoryTypeOf(row.memory_type),
-              id: row.id,
-              hard: true,
-            })
-          }}
-        >
-          <Typography variant="body2" color="inherit">
-            {t('actions.hardDelete')}
-          </Typography>
-        </MenuItem>
+        {showHardDeleteInMenu && <Divider sx={{ my: 0.5 }} />}
+        {showHardDeleteInMenu && (
+          <MenuItem
+            sx={{ color: 'error.main' }}
+            onClick={() => {
+              const row = actionMenu?.row
+              setActionMenuOpen(false)
+              if (!row) return
+              setDeleteTarget({
+                memoryType: memoryTypeOf(row.memory_type),
+                id: row.id,
+                hard: true,
+              })
+            }}
+          >
+            <Typography variant="body2" color="inherit">
+              {t('actions.hardDelete')}
+            </Typography>
+          </MenuItem>
+        )}
       </Menu>
 
       <MemoryItemDialog

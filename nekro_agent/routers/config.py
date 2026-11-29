@@ -158,7 +158,7 @@ class FetchModelsRequest(BaseModel):
     base_url: str
     api_key: str
     proxy_url: Optional[str] = None
-    api_format: Literal["openai", "gemini"] = "openai"
+    api_format: Literal["openai", "gemini", "anthropic"] = "openai"
 
 
 class FetchModelsResponse(BaseModel):
@@ -210,7 +210,7 @@ class ModelGroupInlineTestRequest(BaseModel):
     presence_penalty: Optional[float] = None
     frequency_penalty: Optional[float] = None
     extra_body: Optional[str] = None
-    api_format: Literal["openai", "gemini"] = "openai"
+    api_format: Literal["openai", "gemini", "anthropic"] = "openai"
 
 
 class ModelGroupTestResponse(BaseModel):
@@ -449,12 +449,19 @@ PLATFORM_ONLY_SYSTEM_CONFIG_KEYS = frozenset(
         "EMAIL_MAX_ACCOUNTS_PER_INSTANCE",
         "EMAIL_OUTBOX_INTERVAL_SECONDS",
         "EMAIL_FESTIVAL_MAIL_ENABLED",
-        # 世界书预算迁移的记录逐层写着「实例 <适配器>/<实例>」「频道 <会话标识>」，会话标识里有
-        # QQ 号：租户读到就是别的租户的实例与群聊 / 私聊清单。迁移标记跟着一起只给平台方
-        "WORLDBOOK_BUDGET_MIGRATION_NOTICE",
-        "WORLDBOOK_BUDGET_MIGRATED",
-        # 向量激活回填标记与迁移标记同档：由系统维护、平台方专属，租户既不该改也不该看到。
+        # 向量激活回填标记：由系统维护、平台方专属，租户既不该改也不该看到。
         "WORLDBOOK_VECTOR_BACKFILLED",
+        # 旧版世界书预算迁移标记：只为回滚到旧版时不重跑迁移而保留，同样由系统维护、平台方专属。
+        "WORLDBOOK_BUDGET_MIGRATED",
+        # 旧的运行状态邮件七项是平台方自己的状态邮件：发信服务器、账号与授权码是平台方的，
+        # 收件人是平台方自己的邮箱。开关、收件人、服务器、端口这几项掩码挡不住，租户不该读到，更不该改。
+        "MAIL_ENABLED",
+        "MAIL_USERNAME",
+        "MAIL_PASSWORD",
+        "MAIL_TARGET",
+        "MAIL_HOSTNAME",
+        "MAIL_PORT",
+        "MAIL_STARTTLS",
     },
 )
 
@@ -739,7 +746,7 @@ async def _assert_tenant_layer_swap_may_not_raise(user: DBUser, config_key: str,
     不会更高，这一判不会拦到。它挡的是两份不一致的时候：例如平台方用 `/set` 改了内存却没落盘，
     租户用 `/reload` 把磁盘上那份「开」读回来，或者用 `/save` 把平台方没打算落盘的「开」写下去。
 
-    整数项（如每轮字数上限）同一套逻辑，只是比较的是数值：搬运后的生效值不得超过搬运前的。
+    整数项（如世界书预算的百分比）同一套逻辑，只是比较的是数值：搬运后的生效值不得超过搬运前的。
     """
     if not _is_tenant_view(user):
         return
@@ -1337,46 +1344,6 @@ async def get_worldbook_budget_basis(
     )
 
 
-class WorldbookBudgetNotice(BaseModel):
-    """世界书预算迁移的一次性提示：逐层的迁移记录；空表示不显示"""
-
-    lines: List[str] = []
-
-
-@router.get(
-    "/worldbook-budget-notice",
-    summary="世界书预算迁移的一次性提示",
-    response_model=WorldbookBudgetNotice,
-)
-@require_role(Role.Admin)
-async def get_worldbook_budget_notice(
-    _current_user: DBUser = Depends(get_current_active_user),
-) -> WorldbookBudgetNotice:
-    """只给平台方看：迁移改的是全局与各层的配置，租户只看得到自己那一层的结果，记录里还有别的租户的频道"""
-    if _is_tenant_view(_current_user):
-        return WorldbookBudgetNotice()
-    return WorldbookBudgetNotice(lines=list(config.WORLDBOOK_BUDGET_MIGRATION_NOTICE or []))
-
-
-@router.post(
-    "/worldbook-budget-notice/ack",
-    summary="世界书预算迁移提示：知道了",
-    response_model=ActionResponse,
-)
-@require_role(Role.Admin)
-async def ack_worldbook_budget_notice(
-    _current_user: DBUser = Depends(get_current_active_user),
-    _owner: DBUser = Depends(require_platform_owner()),
-) -> ActionResponse:
-    """清空迁移记录并落盘，之后不再显示；只有平台方能点"""
-    from nekro_agent.core.config import save_config
-
-    if config.WORLDBOOK_BUDGET_MIGRATION_NOTICE:
-        config.WORLDBOOK_BUDGET_MIGRATION_NOTICE = []
-        save_config()
-    return ActionResponse(ok=True)
-
-
 def _output_filter_rule_texts(adapter_key: str, instance_key: str) -> tuple[str, str]:
     """某实例生效的过滤词与正则（实例 > 适配器 > 全局）
 
@@ -1949,6 +1916,7 @@ async def fetch_model_groups_models(
     本端点由后端代替浏览器发起请求，因此租户提交的地址等价于"让 NA 服务器替我打这个地址"，
     必须先过公网校验，否则填 `http://127.0.0.1:8021/x` 就能拿 NA 自己的身份探内网。
     """
+    from nekro_agent.services.agent.claude_native import list_claude_models
     from nekro_agent.services.agent.gemini_native import list_gemini_models
     from nekro_agent.services.agent.openai import list_openai_models
 
@@ -1961,6 +1929,13 @@ async def fetch_model_groups_models(
     try:
         if body.api_format == "gemini":
             models = await list_gemini_models(
+                base_url=body.base_url,
+                api_key=body.api_key,
+                proxy_url=body.proxy_url,
+                tenant_egress=not is_platform_owner(resolve_console_identity(_current_user)),
+            )
+        elif body.api_format == "anthropic":
+            models = await list_claude_models(
                 base_url=body.base_url,
                 api_key=body.api_key,
                 proxy_url=body.proxy_url,

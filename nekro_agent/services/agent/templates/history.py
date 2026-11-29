@@ -3,8 +3,9 @@ import datetime
 import json
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import AbstractSet, Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from lunar_python import Lunar
 from pydantic import ValidationError
@@ -20,9 +21,10 @@ from nekro_agent.schemas.chat_message import (
     TOOL_RESULT_SENDER_ID,
     ChatMessageSegmentImage,
 )
+from nekro_agent.services import persona_stage
 from nekro_agent.services.affection.suppression import is_narrative_suppressed
 from nekro_agent.services.identity_scope import ChannelLike, resolve_preset_id
-from nekro_agent.services.memory import prompt_rounds, round_recall
+from nekro_agent.services.memory import prompt_rounds, recall_prefetch, round_recall
 from nekro_agent.services.memory.channel_summary import get_latest_summary
 from nekro_agent.services.memory.feature_flags import (
     is_domain_scope_enabled,
@@ -42,6 +44,7 @@ from nekro_agent.services.memory.recall_contract import (
 )
 from nekro_agent.services.skill_scope import is_within
 from nekro_agent.services.tavern import runtime as tavern_runtime
+from nekro_agent.services.tavern.rp_layout import wrap_post_history
 from nekro_agent.services.worldbook import render as wb_render
 from nekro_agent.services.worldbook import runtime as wb_runtime
 from nekro_agent.tools.common_util import compress_image
@@ -53,6 +56,7 @@ from nekro_agent.tools.path_convertor import (
 from nekro_agent.tools.tenant_egress import is_tenant_owned_group
 from nekro_agent.tools.untrusted_content import sanitize_block_text, wrap_untrusted_block
 
+from .. import stage_clock
 from ..creator import ContentSegment, OpenAIChatMessage
 from ..model_capability import supports_vision
 from ..upstream_redaction import collect_llm_secret_values, redact_upstream_text
@@ -492,6 +496,545 @@ async def _inject_channel_summary(channel: ChannelLike, one_time_code: str) -> s
         return _record_summary_state(one_time_code, state="none")
 
 
+@dataclass
+class _MemoryRecallGate:
+    """记忆注入前置判定的结果
+
+    `skip_state` 非空时本轮不注入，调用方按它记账；否则其余字段是本轮生效的设置。
+    正式一轮与记忆预取走同一个判定，判据只有一份。
+    """
+
+    workspace_id: Optional[int]
+    skip_state: str = ""
+    resolved_max_items: int = 0
+    cooldown_rounds: int = 0
+    max_length: int = 0
+    chat_key: str = ""
+
+
+async def _memory_recall_gate(
+    workspace_id: Optional[int],
+    channel: ChannelLike,
+    max_memories: int,
+    max_length: Optional[int],
+) -> _MemoryRecallGate:
+    """记忆注入的前置判定：开关、工作区、频道配置与「上一轮被拦」"""
+    if not is_domain_scope_enabled():
+        # 闸关：改造前的三道前置判定逐字保留，顺序也不动。
+        if workspace_id is None:
+            logger.debug("跳过记忆注入: 当前频道未绑定工作区")
+            return _MemoryRecallGate(workspace_id, skip_state="disabled")
+        if not is_memory_system_enabled():
+            logger.debug("跳过记忆注入: 记忆系统总开关关闭")
+            return _MemoryRecallGate(workspace_id, skip_state="disabled")
+        resolved_max_items = max_memories
+        cooldown_rounds = 0
+    else:
+        # 闸开：频道自己的聊天记忆开关是唯一判据，不再看工作区；分区 0 是域行。
+        if not await is_memory_enabled_for_channel(channel):
+            logger.debug("跳过记忆注入: 当前频道未开启聊天记忆")
+            return _MemoryRecallGate(workspace_id, skip_state="disabled")
+        workspace_id = channel.workspace_id or 0
+        try:
+            channel_config = await channel.get_effective_config()
+        except Exception as e:
+            logger.warning(
+                f"读取频道记忆注入配置失败，本轮跳过注入: chat_key={getattr(channel, 'chat_key', '')}, error={e}"
+            )
+            return _MemoryRecallGate(workspace_id, skip_state="error")
+        resolved_max_items = int(getattr(channel_config, "MEMORY_CONTEXT_MAX_ITEMS", max_memories))
+        # 冷却轮数按频道生效值读；闸关时不读这一项。
+        cooldown_rounds = max(
+            0, int(getattr(channel_config, "MEMORY_RECALL_COOLDOWN_ROUNDS", config.MEMORY_RECALL_COOLDOWN_ROUNDS))
+        )
+        if max_length is None:
+            max_length = int(getattr(channel_config, "MEMORY_CONTEXT_MAX_LENGTH", config.MEMORY_CONTEXT_MAX_LENGTH))
+    # 这个标记由 `run_agent._run_agent_with_affection_suppression` 记与摘，好感块与记忆块
+    # 共用同一判据：上一轮被审核拦下 / 被供应商拒答，下一轮先不注入记忆块，免得同一段
+    # 上下文再次触发拦截。放在生成检索计划之前，连规划模型那次调用一起省掉。
+    # `ChannelLike` 协议里没有 `chat_key`，测试替身没给就不做这项检查——抑制只是预防措施，
+    # 读路径 fail-open。
+    chat_key = getattr(channel, "chat_key", "")
+    if chat_key and is_narrative_suppressed(chat_key, config.AI_CHAT_CONTEXT_EXPIRE_SECONDS):
+        logger.debug(f"主对话上一轮在这个频道被拦，本轮不注入记忆块: chat_key={chat_key}")
+        return _MemoryRecallGate(workspace_id, skip_state="suppressed")
+    if max_length is None:
+        max_length = config.MEMORY_CONTEXT_MAX_LENGTH
+    return _MemoryRecallGate(
+        workspace_id,
+        resolved_max_items=resolved_max_items,
+        cooldown_rounds=cooldown_rounds,
+        max_length=max_length,
+        chat_key=chat_key,
+    )
+
+
+@dataclass
+class _MemoryRecallSetup:
+    """规划之前就能定下来的检索设置：隔离范围、排序形状、筛选模型组与候选条数"""
+
+    scope: Any
+    domain_ranking: bool
+    judge_model_group: str
+    retrieval_limit: int
+
+
+async def _memory_recall_setup(
+    gate: _MemoryRecallGate,
+    channel: ChannelLike,
+    preset_id: Optional[int] = None,
+) -> _MemoryRecallSetup:
+    from nekro_agent.services.memory.instance_scope import resolve_memory_scope
+    from nekro_agent.services.memory.recall_judge import JUDGE_POOL
+
+    # 冷却开着时候选要多取一倍：被冷却掉的位置由后面的候选补上，不然一轮下来块里
+    # 会比 max_items 少一截。关掉冷却时条数与改造前逐字相同。
+    retrieval_limit = gate.resolved_max_items * 2 if gate.cooldown_rounds > 0 else gate.resolved_max_items
+
+    # 一个工作区可绑定多个频道，仅按 workspace_id 隔离会让**别的域**的私密记忆被注入本频道的
+    # 提示词；人设维则挡住"换了个人设还记得前一个人格的恩怨情仇"。
+    # `preset_id` 只在客串说话的那一轮传（来自 `persona_stage`）：从客串自己的分区召回，范围随之不同，
+    # 按主演分区算好的记忆预取因此签名对不上、被丢弃。
+    if preset_id is None:
+        scope = await resolve_memory_scope(channel)
+    else:
+        scope = await resolve_memory_scope(channel, preset_id=preset_id)
+
+    # 闸开时按相似度优先排序、问句放宽冷却旁路（见 `recall_focus`）；闸关逐字走改造前的路径。
+    domain_ranking = is_domain_scope_enabled()
+    # 筛选只在闸开且模型组非空时开；假配置没有这个属性时按关着处理。
+    judge_model_group = (
+        str(getattr(config, "MEMORY_RECALL_JUDGE_MODEL_GROUP", "") or "").strip() if domain_ranking else ""
+    )
+    if judge_model_group:
+        # 筛选开时先放宽候选池，让低于默认注入下限、但仍过检索准入的条目也有机会被留下。
+        retrieval_limit = max(retrieval_limit, JUDGE_POOL)
+    return _MemoryRecallSetup(
+        scope=scope,
+        domain_ranking=domain_ranking,
+        judge_model_group=judge_model_group,
+        retrieval_limit=retrieval_limit,
+    )
+
+
+def _recall_signature(gate: _MemoryRecallGate, setup: _MemoryRecallSetup) -> tuple[Any, ...]:
+    """决定「规划 + 检索 + 筛选」输入的全部设置；预取结果只在与本轮一致时才用"""
+    return (
+        gate.workspace_id,
+        gate.resolved_max_items,
+        gate.cooldown_rounds,
+        gate.max_length,
+        gate.chat_key,
+        setup.scope,
+        setup.domain_ranking,
+        setup.judge_model_group,
+        setup.retrieval_limit,
+    )
+
+
+def _cooldown_bypass_for_plan(recall_plan: MemoryRecallPlan, domain_ranking: bool) -> float:
+    cooldown_bypass_similarity = float(config.MEMORY_RECALL_COOLDOWN_BYPASS_SIMILARITY)
+    if domain_ranking and recall_plan.queries:
+        from nekro_agent.services.memory.recall_focus import cooldown_bypass_similarity as _bypass_for
+        from nekro_agent.services.memory.recall_focus import is_question
+
+        cooldown_bypass_similarity = _bypass_for(
+            cooldown_bypass_similarity,
+            question=is_question(recall_plan.queries[0].focus_text),
+        )
+    return cooldown_bypass_similarity
+
+
+@dataclass
+class _RecallRetrieval:
+    """一份检索计划的检索结果与汇总出来的焦点（编排记忆块时用）"""
+
+    recall_queries: list[Any]
+    deduped_memories: dict[tuple[str, int], Any]
+    focus_points: list[str]
+    context_texts: list[str]
+    focus_text: str
+    target_memory_types: list[MemoryTypeHint]
+    target_knowledge_types: list[MemoryKnowledgeHint]
+
+
+async def _retrieve_for_plan(
+    recall_plan: MemoryRecallPlan,
+    *,
+    gate: _MemoryRecallGate,
+    setup: _MemoryRecallSetup,
+    channel: ChannelLike,
+) -> _RecallRetrieval:
+    """按检索计划整批检索、按条目去重并汇总焦点；不依赖本轮令牌"""
+    from nekro_agent.services.memory.retriever import (
+        BatchRecallRequest,
+        MemoryRecallQuery,
+        retrieve_memories_batch,
+    )
+
+    workspace_id = gate.workspace_id
+    aggregated_focus_points: list[str] = []
+    aggregated_context_texts: list[str] = []
+    aggregated_focus_text = ""
+    aggregated_target_memory_types: list[MemoryTypeHint] = []
+    aggregated_target_knowledge_types: list[MemoryKnowledgeHint] = []
+    deduped_memories: dict[tuple[str, int], Any] = {}
+
+    logger.debug(
+        f"开始记忆注入检索: workspace={workspace_id}, queries={len(recall_plan.queries)}, "
+        f"max_memories={gate.resolved_max_items}, max_length={gate.max_length}",
+    )
+
+    recall_queries: list[MemoryRecallQuery] = [
+        MemoryRecallQuery(
+            query_text=query_spec.query_text,
+            focus_text=query_spec.focus_text,
+            focus_points=query_spec.focus_points,
+            context_texts=query_spec.context_texts,
+            intent_type=recall_plan.intent_type,
+            answer_style=recall_plan.answer_style,
+            prefer_memory_types=query_spec.target_memory_types or recall_plan.prefer_memory_types,
+            prefer_knowledge_types=query_spec.target_knowledge_types or recall_plan.prefer_knowledge_types,
+            avoid_knowledge_types=recall_plan.avoid_knowledge_types,
+            entity_hints=recall_plan.entity_hints,
+            time_from=query_spec.time_from,
+            time_to=query_spec.time_to,
+        )
+        for query_spec in recall_plan.queries
+    ]
+    # 一条 query = 一次 embedding + 一次 Qdrant 查询 + 若干读库，彼此完全独立。
+    # 串行执行会把这些等待时间原样叠加到主对话链路上，所以整批并发；检索时不强化，
+    # 注入了哪些记在本轮记录里，主对话成功返回后由 `commit_round_recall` 补记一次，
+    # 见 `retrieve_memories_batch` 的 docstring。
+    memories_per_query = await retrieve_memories_batch(
+        workspace_id=workspace_id,
+        requests=[
+            BatchRecallRequest(
+                query=recall_query.query_text,
+                limit=setup.retrieval_limit,
+                time_from=recall_query.time_from,
+                time_to=recall_query.time_to,
+            )
+            for recall_query in recall_queries
+        ],
+        scope=setup.scope,
+        record_access=False,
+        requester=(getattr(channel, "adapter_key", ""), getattr(channel, "instance_key", "")),
+        # 好感里程碑已经在好感块里出现过一次，记忆块再出现一次就是同一件事说两遍；
+        # 而 `memory_tools` 走的是另一条路（`retrieve_memories`），不传这个排除，
+        # 用户问「我们是怎么熟起来的」时照样搜得到。
+        exclude_origin_kinds=(OriginKind.AFFECTION,),
+    )
+    stage_clock.mark("记忆检索")
+
+    for index, (query_spec, recall_query, memories) in enumerate(
+        zip(recall_plan.queries, recall_queries, memories_per_query, strict=True),
+        1,
+    ):
+        logger.debug(
+            f"执行记忆注入检索[{index}/{len(recall_plan.queries)}]: "
+            f"query={_preview_text(recall_query.query_text)}, "
+            f"focus={_preview_text(recall_query.focus_text)}, "
+            f"points={len(recall_query.focus_points)}, contexts={len(recall_query.context_texts)}, "
+            f"time_from={recall_query.time_from.isoformat() if recall_query.time_from else None}, "
+            f"time_to={recall_query.time_to.isoformat() if recall_query.time_to else None}",
+        )
+        if not aggregated_focus_text and recall_query.focus_text.strip():
+            aggregated_focus_text = recall_query.focus_text
+        for point in recall_query.focus_points:
+            normalized_point = point.strip()
+            if normalized_point and normalized_point not in aggregated_focus_points:
+                aggregated_focus_points.append(normalized_point)
+        for text in recall_query.context_texts:
+            normalized_text = text.strip()
+            if normalized_text and normalized_text not in aggregated_context_texts:
+                aggregated_context_texts.append(normalized_text)
+        for memory_type in recall_query.prefer_memory_types or []:
+            if memory_type not in aggregated_target_memory_types:
+                aggregated_target_memory_types.append(memory_type)
+        for knowledge_type in recall_query.prefer_knowledge_types or []:
+            if knowledge_type not in aggregated_target_knowledge_types:
+                aggregated_target_knowledge_types.append(knowledge_type)
+
+        if query_spec.importance > 0 and query_spec.importance != 1.0:
+            for memory in memories:
+                memory.effective_weight *= max(0.2, min(2.0, query_spec.importance))
+        logger.debug(
+            f"记忆注入检索结果[{index}/{len(recall_plan.queries)}]: workspace={workspace_id}, results={len(memories)}",
+        )
+        for memory in memories:
+            dedupe_key = (memory.source_type, memory.target_id)
+            existing = deduped_memories.get(dedupe_key)
+            if existing is None or memory.effective_weight > existing.effective_weight:
+                deduped_memories[dedupe_key] = memory
+
+    return _RecallRetrieval(
+        recall_queries=recall_queries,
+        deduped_memories=deduped_memories,
+        focus_points=aggregated_focus_points,
+        context_texts=aggregated_context_texts,
+        focus_text=aggregated_focus_text,
+        target_memory_types=aggregated_target_memory_types,
+        target_knowledge_types=aggregated_target_knowledge_types,
+    )
+
+
+def _judge_wide_candidates(deduped_memories: dict[tuple[str, int], Any]) -> list[Any]:
+    """交给筛选模型之前的候选：只按相似度放宽排一遍、不砍尾巴"""
+    from nekro_agent.services.memory.recall_focus import rank_for_injection
+
+    return rank_for_injection(
+        list(deduped_memories.values()),
+        min_similarity=float(config.MEMORY_RETRIEVAL_MIN_SIMILARITY),
+        relative_band=1.0,
+    )
+
+
+def _judge_conversation(first_query: MemoryRecallQuerySpec) -> list[str]:
+    conversation = list(first_query.context_texts) or [first_query.focus_text]
+    focus_text = first_query.focus_text.strip()
+    if focus_text:
+        # 规划给的上下文是「焦点句、被引用的那句、再从新到旧」：倒过来让旧的在前，
+        # 眼下这句放最后一行，模型读到的就是一段顺着时间往下走的对话。
+        conversation = [line for line in reversed(conversation) if line.strip() != focus_text]
+        conversation.append(first_query.focus_text)
+    return conversation
+
+
+def _judge_candidate_text(memory: Any) -> str:
+    return (memory.content or memory.summary or "").strip()
+
+
+@dataclass
+class _JudgeOutcome:
+    """预取时问过筛选模型的一次结果，连同当时交给它的全部输入
+
+    正式一轮算出的候选（键、顺序、文字）与对话和这里逐项相同才直接用，否则当场再问。
+    """
+
+    model_group: str
+    conversation: list[str]
+    candidate_keys: list[tuple[str, int]]
+    candidate_texts: list[str]
+    verdict_indices: Optional[list[int]]
+    elapsed_ms: float
+
+    def reuse(
+        self,
+        model_group: str,
+        conversation: list[str],
+        candidates: Sequence[Any],
+        texts: list[str],
+        *,
+        dropped_keys: AbstractSet[Tuple[str, int]] = frozenset(),
+    ) -> Tuple[bool, Optional[list[int]]]:
+        """这次结论能不能用在正式一轮的候选上；能用时返回按正式一轮候选重新编号的下标
+
+        `dropped_keys` 是预取之后回库核对时剔掉的（已删除、隔离或软删）：预取时问过的候选去掉
+        它们之后与正式一轮逐项相同，就照样用那次的结论，只把下标对到剩下的候选上。除此之外
+        候选（键、顺序、文字）或对话有任何不同都不能用，当场再问。
+        """
+        if self.model_group != model_group or self.conversation != conversation:
+            return False, None
+        positions = [index for index, key in enumerate(self.candidate_keys) if key not in dropped_keys]
+        if [self.candidate_keys[index] for index in positions] != [
+            (memory.source_type, memory.target_id) for memory in candidates
+        ] or [self.candidate_texts[index] for index in positions] != texts:
+            return False, None
+        if self.verdict_indices is None:
+            return True, None
+        renumbered = {old: new for new, old in enumerate(positions)}
+        return True, [renumbered[index] for index in self.verdict_indices if index in renumbered]
+
+
+async def _run_judge(
+    *,
+    model_group: str,
+    conversation: list[str],
+    candidates: Sequence[Any],
+    channel: ChannelLike,
+    chat_key: str,
+) -> tuple[Optional[list[int]], float, list[str]]:
+    from nekro_agent.services.memory.recall_judge import judge_candidates
+
+    texts = [_judge_candidate_text(memory) for memory in candidates]
+    started_at = time.perf_counter()
+    verdict_indices = await judge_candidates(
+        model_group_name=model_group,
+        conversation=conversation,
+        candidates=texts,
+        requester=(
+            getattr(channel, "adapter_key", ""),
+            getattr(channel, "instance_key", ""),
+        ),
+        chat_key=chat_key,
+    )
+    return verdict_indices, (time.perf_counter() - started_at) * 1000, texts
+
+
+@dataclass
+class MemoryPrefetch:
+    """一次记忆预取的结果：不含任何本轮令牌相关的状态"""
+
+    signature: tuple[Any, ...]
+    recall_plan: MemoryRecallPlan
+    retrieval: Optional[_RecallRetrieval]
+    judge: Optional[_JudgeOutcome]
+
+
+@dataclass
+class PrefetchInputs:
+    """预取开跑时读到的输入；`fingerprint` 是最近消息的指纹，正式一轮按它判断能不能用"""
+
+    channel: Any
+    gate: _MemoryRecallGate
+    recent_messages: List[DBChatMessage]
+    fingerprint: tuple[Any, ...]
+
+
+def _messages_fingerprint(messages: Sequence[Any]) -> tuple[Any, ...]:
+    """最近消息里会影响检索规划的字段；两次读到的消息指纹相同，规划的输入就相同"""
+    return tuple(
+        (
+            getattr(message, "id", None),
+            getattr(message, "message_id", None),
+            str(getattr(message, "sender_id", "")),
+            getattr(message, "sender_name", None),
+            getattr(message, "sender_nickname", None),
+            getattr(message, "content_text", None),
+            getattr(message, "ext_data", None),
+            getattr(message, "is_recalled", None),
+            getattr(message, "chat_key", None),
+            getattr(message, "send_timestamp", None),
+        )
+        for message in messages
+    )
+
+
+async def load_prefetch_inputs(chat_key: str, channel: Any = None) -> Optional[PrefetchInputs]:
+    """记忆预取的第一步：读频道、过前置判定、按正式一轮的口径读最近消息
+
+    前置判定不过（记忆关着、频道没开、上一轮被拦等）时返回 `None`，不做任何检索。
+    """
+    if channel is None:
+        channel = await DBChatChannel.get_channel(chat_key=chat_key)
+    gate = await _memory_recall_gate(channel.workspace_id, channel, 8, None)
+    if gate.skip_state:
+        return None
+    channel_config = await channel.get_effective_config()
+    recent_messages = await _load_recent_messages(chat_key, channel, channel_config, None)
+    return PrefetchInputs(
+        channel=channel,
+        gate=gate,
+        recent_messages=recent_messages,
+        fingerprint=_messages_fingerprint(recent_messages),
+    )
+
+
+async def compute_prefetch(
+    inputs: PrefetchInputs,
+    *,
+    on_signature: Optional[Callable[[tuple[Any, ...]], None]] = None,
+) -> MemoryPrefetch:
+    """记忆预取的计算段：规划 → 检索 → 按预估的候选池问一次筛选模型
+
+    与正式一轮共用同一批函数；冷却只做「下一轮会留下哪些」的预估，不推进轮次、不写任何
+    本轮状态。
+
+    `on_signature`：设置签名一算出来（规划之前）就交给它，取用方可以不等规划、检索、筛选
+    跑完就先比签名，对不上立刻丢弃。筛选模型组正在熔断停用时不问模型，正式一轮自己判停用。
+    """
+    from nekro_agent.services.memory.recall_cooldown import peek_cooled_next_round
+    from nekro_agent.services.memory.recall_judge import JUDGE_POOL, is_judge_paused
+
+    gate = inputs.gate
+    channel = inputs.channel
+    setup = await _memory_recall_setup(gate, channel)
+    signature = _recall_signature(gate, setup)
+    if on_signature is not None:
+        on_signature(signature)
+    recall_plan = await _build_memory_recall_plan(inputs.recent_messages)
+    if not recall_plan.queries:
+        return MemoryPrefetch(signature=signature, recall_plan=recall_plan, retrieval=None, judge=None)
+    retrieval = await _retrieve_for_plan(recall_plan, gate=gate, setup=setup, channel=channel)
+
+    judge: Optional[_JudgeOutcome] = None
+    if setup.judge_model_group and not is_judge_paused(setup.judge_model_group, chat_key=gate.chat_key):
+        wide = _judge_wide_candidates(retrieval.deduped_memories)
+        if gate.cooldown_rounds > 0:
+            wide = peek_cooled_next_round(
+                (gate.chat_key, setup.scope.preset_id),
+                wide,
+                rounds=gate.cooldown_rounds,
+                bypass_similarity=_cooldown_bypass_for_plan(recall_plan, setup.domain_ranking),
+            )
+        pool = wide[:JUDGE_POOL]
+        if pool:
+            conversation = _judge_conversation(recall_plan.queries[0])
+            verdict_indices, elapsed_ms, texts = await _run_judge(
+                model_group=setup.judge_model_group,
+                conversation=conversation,
+                candidates=pool,
+                channel=channel,
+                chat_key=gate.chat_key,
+            )
+            judge = _JudgeOutcome(
+                model_group=setup.judge_model_group,
+                conversation=conversation,
+                candidate_keys=[(memory.source_type, memory.target_id) for memory in pool],
+                candidate_texts=texts,
+                verdict_indices=verdict_indices,
+                elapsed_ms=elapsed_ms,
+            )
+    return MemoryPrefetch(signature=signature, recall_plan=recall_plan, retrieval=retrieval, judge=judge)
+
+
+async def _take_prefetched(
+    prefetch: recall_prefetch.PrefetchHandle,
+    recent_messages: List[DBChatMessage],
+    *,
+    gate: _MemoryRecallGate,
+    setup: _MemoryRecallSetup,
+) -> Optional[MemoryPrefetch]:
+    """等预取结果并核对；任何一项对不上或预取失败都返回 `None`，调用方当场计算
+
+    消息指纹与设置签名都在预取规划之前就发布，对不上时不等预取跑完就丢弃。用上与没用上都记
+    一段分段计时（再短也显示）：用上时写明结果出自防抖还是组装时开跑、预取一共跑了多久，
+    与「等了」那段一比就是省下的时间；没用上时写明原因与白等的时间。
+    """
+    started_at = time.perf_counter()
+    expected_signature = _recall_signature(gate, setup)
+    reason = ""
+    result: Any = None
+    try:
+        result = await recall_prefetch.wait_result(
+            prefetch,
+            _messages_fingerprint(recent_messages),
+            signature=expected_signature,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug(f"等待记忆预取失败，本轮当场计算: chat_key={gate.chat_key}, error={e}")
+        reason = recall_prefetch.DISCARD_FAILED
+    else:
+        reason = str(getattr(prefetch, "discard_reason", "") or "")
+        if not reason and not isinstance(result, MemoryPrefetch):
+            reason = recall_prefetch.DISCARD_EMPTY
+        elif not reason and result.signature != expected_signature:
+            logger.debug(f"记忆预取的设置与本轮不一致，丢弃后当场计算: chat_key={gate.chat_key}")
+            reason = recall_prefetch.DISCARD_SETTINGS
+    waited = time.perf_counter() - started_at
+    if reason:
+        stage_clock.mark(f"记忆（预取作废：{reason}，等了 {waited:.2f}s）", always_show=True)
+        return None
+    source = "防抖时开跑" if getattr(prefetch, "result_origin", "") == recall_prefetch.ORIGIN_DEBOUNCE else "组装时开跑"
+    total = getattr(prefetch, "result_seconds", None)
+    detail = f"{source}，预取共 {total:.2f}s" if isinstance(total, (int, float)) else source
+    stage_clock.mark(f"记忆（预取，等了 {waited:.2f}s；{detail}）", always_show=True)
+    return result
+
+
 async def _inject_memory_context(
     workspace_id: int | None,
     recent_messages: List[DBChatMessage],
@@ -500,8 +1043,13 @@ async def _inject_memory_context(
     max_memories: int = 8,
     max_length: int | None = None,
     exclude_keys: Optional[AbstractSet[Tuple[str, int]]] = None,
+    prefetch: Optional[recall_prefetch.PrefetchHandle] = None,
+    memory_preset_id: Optional[int] = None,
 ) -> str:
     """注入记忆上下文
+
+    分两段：规划、检索与筛选是贵的纯计算，不依赖本轮令牌，可以由记忆预取提前算好；冷却、
+    本轮筛选结论、本轮记录与编译是便宜的落账段，只在这里用本轮令牌做。
 
     Args:
         workspace_id: 工作区 ID
@@ -515,89 +1063,52 @@ async def _inject_memory_context(
         exclude_keys: 本轮已经注入过的记忆键。迭代时的增量渲染传它（可以是空集），只补
             还没出现过的；第一次渲染与非增量渲染不传（`None`），一条都不排除。增量渲染
             这次没有可补的条目时不记明细：这一轮的记忆块状态与字数保留第一次渲染的。
+        prefetch: 记忆预取（见 `services/memory/recall_prefetch.py`）。只有第一次渲染会传；
+            消息指纹与设置都与这一轮一致时直接用它算好的规划、检索与筛选结果，否则当场算。
+        memory_preset_id: 只有客串说话的那一轮传：客串的人设 ID（来自 `persona_stage`），召回她自己的分区。
+            这是本轮说话人，不是从外面另给的隔离判据；不传时人设照旧从频道推导。
 
     Returns:
         记忆上下文字符串
     """
-    if not is_domain_scope_enabled():
-        # 闸关：改造前的三道前置判定逐字保留，顺序也不动。
-        if workspace_id is None:
-            logger.debug("跳过记忆注入: 当前频道未绑定工作区")
-            return _record_memory_state(one_time_code, state="disabled", workspace_id=workspace_id)
-        if not is_memory_system_enabled():
-            logger.debug("跳过记忆注入: 记忆系统总开关关闭")
-            return _record_memory_state(one_time_code, state="disabled", workspace_id=workspace_id)
-        resolved_max_items = max_memories
-        cooldown_rounds = 0
-    else:
-        # 闸开：频道自己的聊天记忆开关是唯一判据，不再看工作区；分区 0 是域行。
-        if not await is_memory_enabled_for_channel(channel):
-            logger.debug("跳过记忆注入: 当前频道未开启聊天记忆")
-            return _record_memory_state(one_time_code, state="disabled", workspace_id=workspace_id)
-        workspace_id = channel.workspace_id or 0
-        try:
-            channel_config = await channel.get_effective_config()
-        except Exception as e:
-            logger.warning(f"读取频道记忆注入配置失败，本轮跳过注入: chat_key={getattr(channel, 'chat_key', '')}, error={e}")
-            return _record_memory_state(one_time_code, state="error", workspace_id=workspace_id)
-        resolved_max_items = int(getattr(channel_config, "MEMORY_CONTEXT_MAX_ITEMS", max_memories))
-        # 冷却轮数按频道生效值读；闸关时不读这一项。
-        cooldown_rounds = max(0, int(getattr(channel_config, "MEMORY_RECALL_COOLDOWN_ROUNDS", config.MEMORY_RECALL_COOLDOWN_ROUNDS)))
-        if max_length is None:
-            max_length = int(getattr(channel_config, "MEMORY_CONTEXT_MAX_LENGTH", config.MEMORY_CONTEXT_MAX_LENGTH))
-    # 这个标记由 `run_agent._run_agent_with_affection_suppression` 记与摘，好感块与记忆块
-    # 共用同一判据：上一轮被审核拦下 / 被供应商拒答，下一轮先不注入记忆块，免得同一段
-    # 上下文再次触发拦截。放在生成检索计划之前，连规划模型那次调用一起省掉。
-    # `ChannelLike` 协议里没有 `chat_key`，测试替身没给就不做这项检查——抑制只是预防措施，
-    # 读路径 fail-open。
-    chat_key = getattr(channel, "chat_key", "")
-    if chat_key and is_narrative_suppressed(chat_key, config.AI_CHAT_CONTEXT_EXPIRE_SECONDS):
-        logger.debug(f"主对话上一轮在这个频道被拦，本轮不注入记忆块: chat_key={chat_key}")
-        return _record_memory_state(one_time_code, state="suppressed", workspace_id=workspace_id)
-    if max_length is None:
-        max_length = config.MEMORY_CONTEXT_MAX_LENGTH
+    gate = await _memory_recall_gate(workspace_id, channel, max_memories, max_length)
+    workspace_id = gate.workspace_id
+    if gate.skip_state:
+        return _record_memory_state(one_time_code, state=gate.skip_state, workspace_id=workspace_id)
+    resolved_max_items = gate.resolved_max_items
+    cooldown_rounds = gate.cooldown_rounds
+    max_length = gate.max_length
+    chat_key = gate.chat_key
 
     try:
-        from nekro_agent.services.memory.instance_scope import resolve_memory_scope
         from nekro_agent.services.memory.recall_cooldown import filter_cooled, mark_injected
-        from nekro_agent.services.memory.recall_judge import JUDGE_POOL, judge_candidates
+        from nekro_agent.services.memory.recall_judge import JUDGE_POOL, is_judge_paused
         from nekro_agent.services.memory.retriever import (
-            BatchRecallRequest,
             MemoryRecallQuery,
             compile_memories_for_context,
-            retrieve_memories_batch,
+            filter_live_memories,
         )
         from nekro_agent.services.memory.round_recall import note_injected, stage_round_recall
 
-        # 冷却开着时候选要多取一倍：被冷却掉的位置由后面的候选补上，不然一轮下来块里
-        # 会比 max_items 少一截。关掉冷却时条数与改造前逐字相同。
-        retrieval_limit = resolved_max_items * 2 if cooldown_rounds > 0 else resolved_max_items
-        cooldown_bypass_similarity = float(config.MEMORY_RECALL_COOLDOWN_BYPASS_SIMILARITY)
-
-        # 一个工作区可绑定多个频道，仅按 workspace_id 隔离会让**别的域**的私密记忆被注入本频道的
-        # 提示词；人设维则挡住"换了个人设还记得前一个人格的恩怨情仇"。
-        scope = await resolve_memory_scope(channel)
-
-        # 闸开时按相似度优先排序、问句放宽冷却旁路（见 `recall_focus`）；闸关逐字走改造前的路径。
-        domain_ranking = is_domain_scope_enabled()
-        # 筛选只在闸开且模型组非空时开；假配置没有这个属性时按关着处理。
-        judge_model_group = (
-            str(getattr(config, "MEMORY_RECALL_JUDGE_MODEL_GROUP", "") or "").strip()
-            if domain_ranking
-            else ""
+        setup = (
+            await _memory_recall_setup(gate, channel)
+            if memory_preset_id is None
+            else await _memory_recall_setup(gate, channel, preset_id=memory_preset_id)
         )
-        if judge_model_group:
-            # 筛选开时先放宽候选池，让低于默认注入下限、但仍过检索准入的条目也有机会被留下。
-            retrieval_limit = max(retrieval_limit, JUDGE_POOL)
-        recall_plan = await _build_memory_recall_plan(recent_messages)
-        if domain_ranking and recall_plan.queries:
-            from nekro_agent.services.memory.recall_focus import cooldown_bypass_similarity as _bypass_for
-            from nekro_agent.services.memory.recall_focus import is_question
+        scope = setup.scope
+        domain_ranking = setup.domain_ranking
+        judge_model_group = setup.judge_model_group
 
-            cooldown_bypass_similarity = _bypass_for(
-                cooldown_bypass_similarity,
-                question=is_question(recall_plan.queries[0].focus_text),
-            )
+        prefetched: Optional[MemoryPrefetch] = None
+        if prefetch is not None:
+            prefetched = await _take_prefetched(prefetch, recent_messages, gate=gate, setup=setup)
+        if prefetched is not None:
+            recall_plan = prefetched.recall_plan
+        else:
+            stage_clock.mark("记忆准备")
+            recall_plan = await _build_memory_recall_plan(recent_messages)
+            stage_clock.mark("记忆规划")
+        cooldown_bypass_similarity = _cooldown_bypass_for_plan(recall_plan, domain_ranking)
         if not recall_plan.queries:
             logger.debug(
                 f"跳过记忆注入: 未生成可用检索计划, workspace={workspace_id}, "
@@ -610,100 +1121,23 @@ async def _inject_memory_context(
                 preset_id=scope.preset_id,
             )
 
-        aggregated_focus_points: list[str] = []
-        aggregated_context_texts: list[str] = []
-        aggregated_focus_text = ""
-        aggregated_target_memory_types: list[MemoryTypeHint] = []
-        aggregated_target_knowledge_types: list[MemoryKnowledgeHint] = []
-        deduped_memories: dict[tuple[str, int], Any] = {}
-
-        logger.debug(
-            f"开始记忆注入检索: workspace={workspace_id}, queries={len(recall_plan.queries)}, "
-            f"max_memories={resolved_max_items}, max_length={max_length}",
-        )
-
-        recall_queries: list[MemoryRecallQuery] = [
-            MemoryRecallQuery(
-                query_text=query_spec.query_text,
-                focus_text=query_spec.focus_text,
-                focus_points=query_spec.focus_points,
-                context_texts=query_spec.context_texts,
-                intent_type=recall_plan.intent_type,
-                answer_style=recall_plan.answer_style,
-                prefer_memory_types=query_spec.target_memory_types or recall_plan.prefer_memory_types,
-                prefer_knowledge_types=query_spec.target_knowledge_types or recall_plan.prefer_knowledge_types,
-                avoid_knowledge_types=recall_plan.avoid_knowledge_types,
-                entity_hints=recall_plan.entity_hints,
-                time_from=query_spec.time_from,
-                time_to=query_spec.time_to,
-            )
-            for query_spec in recall_plan.queries
-        ]
-        # 一条 query = 一次 embedding + 一次 Qdrant 查询 + 若干读库，彼此完全独立。
-        # 串行执行会把这些等待时间原样叠加到主对话链路上，所以整批并发；检索时不强化，
-        # 注入了哪些记在本轮记录里，主对话成功返回后由 `commit_round_recall` 补记一次，
-        # 见 `retrieve_memories_batch` 的 docstring。
-        memories_per_query = await retrieve_memories_batch(
-            workspace_id=workspace_id,
-            requests=[
-                BatchRecallRequest(
-                    query=recall_query.query_text,
-                    limit=retrieval_limit,
-                    time_from=recall_query.time_from,
-                    time_to=recall_query.time_to,
-                )
-                for recall_query in recall_queries
-            ],
-            scope=scope,
-            record_access=False,
-            requester=(getattr(channel, "adapter_key", ""), getattr(channel, "instance_key", "")),
-            # 好感里程碑已经在好感块里出现过一次，记忆块再出现一次就是同一件事说两遍；
-            # 而 `memory_tools` 走的是另一条路（`retrieve_memories`），不传这个排除，
-            # 用户问「我们是怎么熟起来的」时照样搜得到。
-            exclude_origin_kinds=(OriginKind.AFFECTION,),
-        )
-
-        for index, (query_spec, recall_query, memories) in enumerate(
-            zip(recall_plan.queries, recall_queries, memories_per_query, strict=True),
-            1,
-        ):
-            logger.debug(
-                f"执行记忆注入检索[{index}/{len(recall_plan.queries)}]: "
-                f"query={_preview_text(recall_query.query_text)}, "
-                f"focus={_preview_text(recall_query.focus_text)}, "
-                f"points={len(recall_query.focus_points)}, contexts={len(recall_query.context_texts)}, "
-                f"time_from={recall_query.time_from.isoformat() if recall_query.time_from else None}, "
-                f"time_to={recall_query.time_to.isoformat() if recall_query.time_to else None}",
-            )
-            if not aggregated_focus_text and recall_query.focus_text.strip():
-                aggregated_focus_text = recall_query.focus_text
-            for point in recall_query.focus_points:
-                normalized_point = point.strip()
-                if normalized_point and normalized_point not in aggregated_focus_points:
-                    aggregated_focus_points.append(normalized_point)
-            for text in recall_query.context_texts:
-                normalized_text = text.strip()
-                if normalized_text and normalized_text not in aggregated_context_texts:
-                    aggregated_context_texts.append(normalized_text)
-            for memory_type in recall_query.prefer_memory_types or []:
-                if memory_type not in aggregated_target_memory_types:
-                    aggregated_target_memory_types.append(memory_type)
-            for knowledge_type in recall_query.prefer_knowledge_types or []:
-                if knowledge_type not in aggregated_target_knowledge_types:
-                    aggregated_target_knowledge_types.append(knowledge_type)
-
-            if query_spec.importance > 0 and query_spec.importance != 1.0:
-                for memory in memories:
-                    memory.effective_weight *= max(0.2, min(2.0, query_spec.importance))
-            logger.debug(
-                f"记忆注入检索结果[{index}/{len(recall_plan.queries)}]: "
-                f"workspace={workspace_id}, results={len(memories)}",
-            )
-            for memory in memories:
-                dedupe_key = (memory.source_type, memory.target_id)
-                existing = deduped_memories.get(dedupe_key)
-                if existing is None or memory.effective_weight > existing.effective_weight:
-                    deduped_memories[dedupe_key] = memory
+        if prefetched is not None and prefetched.retrieval is not None:
+            retrieval = prefetched.retrieval
+        else:
+            retrieval = await _retrieve_for_plan(recall_plan, gate=gate, setup=setup, channel=channel)
+        recall_queries = retrieval.recall_queries
+        deduped_memories = retrieval.deduped_memories
+        dropped_keys: frozenset[Tuple[str, int]] = frozenset()
+        if prefetched is not None and prefetched.retrieval is not None and deduped_memories:
+            # 候选是预取时检索的：之后这段时间里被删除、隔离或软删的，先回库剔掉，再冷却、筛选、
+            # 截到条数上限。空出来的名额由后面的候选补上，与不预取时检索出口直接排除它们一样。
+            # 当场检索的不用再查，检索出口已经按库里的状态过滤过。一次批量查询（每种类型一次）。
+            live_ids = {id(memory) for memory in await filter_live_memories(list(deduped_memories.values()))}
+            dropped_keys = frozenset(key for key, memory in deduped_memories.items() if id(memory) not in live_ids)
+            if dropped_keys:
+                deduped_memories = {
+                    key: memory for key, memory in deduped_memories.items() if key not in dropped_keys
+                }
 
         cooldown_skipped = 0
         judge_detail: Optional[dict[str, Any]] = None
@@ -711,11 +1145,7 @@ async def _inject_memory_context(
             from nekro_agent.services.memory.recall_focus import rank_for_injection
 
             # 先只按相似度放宽排一遍、不砍尾巴：交给模型的就是这批候选。
-            wide = rank_for_injection(
-                list(deduped_memories.values()),
-                min_similarity=float(config.MEMORY_RETRIEVAL_MIN_SIMILARITY),
-                relative_band=1.0,
-            )
+            wide = _judge_wide_candidates(deduped_memories)
             if cooldown_rounds > 0:
                 # 只在这里冷却：`memory_tools` 的主动搜索走的是另一条链路，不受影响。
                 before_cooldown = len(wide)
@@ -749,28 +1179,37 @@ async def _inject_memory_context(
                 ]
                 verdict_indices: list[int] | None = None
                 elapsed_ms = 0.0
+                judge_paused = False
                 if undecided:
-                    first_query = recall_plan.queries[0]
-                    conversation = list(first_query.context_texts) or [first_query.focus_text]
-                    focus_text = first_query.focus_text.strip()
-                    if focus_text:
-                        # 规划给的上下文是「焦点句、被引用的那句、再从新到旧」：倒过来让旧的在前，
-                        # 眼下这句放最后一行，模型读到的就是一段顺着时间往下走的对话。
-                        conversation = [line for line in reversed(conversation) if line.strip() != focus_text]
-                        conversation.append(first_query.focus_text)
-                    started_at = time.perf_counter()
-                    verdict_indices = await judge_candidates(
-                        model_group_name=judge_model_group,
-                        conversation=conversation,
-                        candidates=[
-                            (memory.content or memory.summary or "").strip() for memory in undecided
-                        ],
-                        requester=(
-                            getattr(channel, "adapter_key", ""),
-                            getattr(channel, "instance_key", ""),
-                        ),
+                    conversation = _judge_conversation(recall_plan.queries[0])
+                    speculative = prefetched.judge if prefetched is not None else None
+                    reusable, reused_indices = (
+                        speculative.reuse(
+                            judge_model_group,
+                            conversation,
+                            undecided,
+                            [_judge_candidate_text(memory) for memory in undecided],
+                            dropped_keys=dropped_keys,
+                        )
+                        if speculative is not None
+                        else (False, None)
                     )
-                    elapsed_ms = (time.perf_counter() - started_at) * 1000
+                    if reusable:
+                        # 预取时问过的就是这一批候选（回库剔掉的除外）：直接用那次的结论，不再问第二次。
+                        verdict_indices = reused_indices
+                        elapsed_ms = speculative.elapsed_ms if speculative is not None else 0.0
+                    elif is_judge_paused(judge_model_group, chat_key=chat_key):
+                        # 熔断停用中：不发请求，明细记成 `paused`，与真的调用失败分开
+                        judge_paused = True
+                    else:
+                        verdict_indices, elapsed_ms, _texts = await _run_judge(
+                            model_group=judge_model_group,
+                            conversation=conversation,
+                            candidates=undecided,
+                            channel=channel,
+                            chat_key=chat_key,
+                        )
+                        stage_clock.mark("记忆筛选")
                     if verdict_indices is not None:
                         updates = {
                             (memory.source_type, memory.target_id): index in verdict_indices
@@ -786,7 +1225,7 @@ async def _inject_memory_context(
                         for memory in fallback
                         if verdicts.get((memory.source_type, memory.target_id)) is not False
                     ][:resolved_max_items]
-                    judge_mode = "fallback"
+                    judge_mode = "paused" if judge_paused else "fallback"
                 else:
                     memories = [
                         memory
@@ -854,14 +1293,14 @@ async def _inject_memory_context(
             )
 
         compiled_recall_query = MemoryRecallQuery(
-            query_text="\n".join(aggregated_context_texts) or recall_plan.queries[0].query_text,
-            focus_text=aggregated_focus_text,
-            focus_points=aggregated_focus_points[:6],
-            context_texts=aggregated_context_texts[:8],
+            query_text="\n".join(retrieval.context_texts) or recall_plan.queries[0].query_text,
+            focus_text=retrieval.focus_text,
+            focus_points=retrieval.focus_points[:6],
+            context_texts=retrieval.context_texts[:8],
             intent_type=recall_plan.intent_type,
             answer_style=recall_plan.answer_style,
-            prefer_memory_types=aggregated_target_memory_types[:3] or recall_plan.prefer_memory_types,
-            prefer_knowledge_types=aggregated_target_knowledge_types[:4] or recall_plan.prefer_knowledge_types,
+            prefer_memory_types=retrieval.target_memory_types[:3] or recall_plan.prefer_memory_types,
+            prefer_knowledge_types=retrieval.target_knowledge_types[:4] or recall_plan.prefer_knowledge_types,
             avoid_knowledge_types=recall_plan.avoid_knowledge_types,
             entity_hints=recall_plan.entity_hints,
         )
@@ -946,6 +1385,41 @@ async def _inject_memory_context(
     except Exception as e:
         logger.debug(f"记忆注入失败（可忽略）: workspace={workspace_id}, error={e}")
         return _record_memory_state(one_time_code, state="error", workspace_id=workspace_id)
+
+
+async def _load_recent_messages(
+    chat_key: str,
+    db_chat_channel: Any,
+    config: CoreConfig,
+    record_sta_timestamp: Optional[float],
+) -> List[DBChatMessage]:
+    """按历史渲染的口径读最近消息（时间窗、系统消息过滤、条数上限），从旧到新
+
+    历史渲染与记忆预取共用这一份：两边读到的消息必须是同一个口径，预取的消息指纹才有意义。
+    `record_sta_timestamp` 为 `None` 时按 `AI_CHAT_CONTEXT_EXPIRE_SECONDS` 现算。
+    """
+    if record_sta_timestamp is None:
+        record_sta_timestamp = int(time.time() - config.AI_CHAT_CONTEXT_EXPIRE_SECONDS)
+    recent_chat_messages: List[DBChatMessage] = await (
+        DBChatMessage.filter(
+            send_timestamp__gte=max(record_sta_timestamp, db_chat_channel.conversation_start_time.timestamp()),
+            chat_key=chat_key,
+        )
+        .order_by("-send_timestamp")
+        .limit(config.AI_CHAT_CONTEXT_MAX_LENGTH * 3)
+    )
+    # 过滤掉较早的 System 消息，只保留最近 10 条消息中的前 3 条
+    _to_remove_msgs: List[DBChatMessage] = []
+    keep_system_msg_count = config.AI_SYSTEM_NOTIFY_WINDOW_SIZE
+    for i, msg in enumerate(recent_chat_messages):
+        if msg.is_system:
+            if keep_system_msg_count > 0 and i < config.AI_SYSTEM_NOTIFY_LIMIT:
+                keep_system_msg_count -= 1
+            else:
+                _to_remove_msgs.append(msg)
+    recent_chat_messages = [msg for msg in recent_chat_messages if msg not in _to_remove_msgs]
+    # 反转列表顺序并确保不超过最大长度
+    return recent_chat_messages[::-1][-config.AI_CHAT_CONTEXT_MAX_LENGTH :]
 
 
 @register_template("history.j2", "history_first_start")
@@ -1045,33 +1519,17 @@ async def render_history_data(
     包裹，且同样只在第一次渲染时出现。`rp_depth_blocks` 是预设要求按深度插入的块：与插件块
     同一套规则，同深度时排在酒馆卡深度注入之后、世界书之前。
     """
-    if record_sta_timestamp is None:
-        record_sta_timestamp = int(time.time() - config.AI_CHAT_CONTEXT_EXPIRE_SECONDS)
+    # 记忆预取只给「本轮第一次、按默认时间窗、带全量历史」的那次渲染用：预览不跑召回，
+    # 增量渲染与少带内容重发各走各的分支，调用方自己给了时间窗的也不是预取读的那批消息。
+    use_prefetch = (
+        not dry_run and not incremental and max_messages is None and record_sta_timestamp is None and inject_worldbook
+    )
 
     # 获取当前使用的模型组，如果没有传入则使用默认模型组
     if model_group is None:
         model_group = config.MODEL_GROUPS[config.USE_MODEL_GROUP]
 
-    recent_chat_messages: List[DBChatMessage] = await (
-        DBChatMessage.filter(
-            send_timestamp__gte=max(record_sta_timestamp, db_chat_channel.conversation_start_time.timestamp()),
-            chat_key=chat_key,
-        )
-        .order_by("-send_timestamp")
-        .limit(config.AI_CHAT_CONTEXT_MAX_LENGTH * 3)
-    )
-    # 过滤掉较早的 System 消息，只保留最近 10 条消息中的前 3 条
-    _to_remove_msgs: List[DBChatMessage] = []
-    keep_system_msg_count = config.AI_SYSTEM_NOTIFY_WINDOW_SIZE
-    for i, msg in enumerate(recent_chat_messages):
-        if msg.is_system:
-            if keep_system_msg_count > 0 and i < config.AI_SYSTEM_NOTIFY_LIMIT:
-                keep_system_msg_count -= 1
-            else:
-                _to_remove_msgs.append(msg)
-    recent_chat_messages = [msg for msg in recent_chat_messages if msg not in _to_remove_msgs]
-    # 反转列表顺序并确保不超过最大长度
-    recent_chat_messages = recent_chat_messages[::-1][-config.AI_CHAT_CONTEXT_MAX_LENGTH :]
+    recent_chat_messages = await _load_recent_messages(chat_key, db_chat_channel, config, record_sta_timestamp)
     # 少带内容重发：在时间窗 / 条数截断之后再取最后 `max_messages` 条。放在取图片之前，
     # 保证历史图片也只来自这几条；后面的字符预算只会再往前裁，不会再把它变多。
     if max_messages is not None:
@@ -1215,9 +1673,11 @@ async def render_history_data(
 
     # 摘要在记忆块之前注入。闸关时不调用，保证历史提示词逐字不变；迭代时的增量渲染
     # 也不再注入：摘要只属于本轮第一次渲染的那条历史消息。
+    stage_clock.mark("历史读库与图片")
     channel_summary_context = ""
     if is_domain_scope_enabled() and not incremental:
         channel_summary_context = await _inject_channel_summary(db_chat_channel, one_time_code)
+        stage_clock.mark("频道摘要")
     if channel_summary_context:
         logger.debug(
             f"历史提示词已注入频道摘要块: workspace={db_chat_channel.workspace_id}, "
@@ -1241,13 +1701,32 @@ async def render_history_data(
         # 不检索、不记明细。
         memory_context = ""
     else:
-        memory_context = await _inject_memory_context(
-            workspace_id=db_chat_channel.workspace_id,
-            recent_messages=recent_chat_messages,
-            channel=db_chat_channel,
-            one_time_code=one_time_code,
-            exclude_keys=round_recall.injected_keys(one_time_code) if incremental else None,
-        )
+        # 客串说话的那一轮从她自己的分区召回；主演轮与没开客串时调用形状不变
+        cameo_preset_id = persona_stage.cameo_preset_id(one_time_code)
+        # 取走之后这次渲染负责收尾：用上、对不上、还是根本没走到等它那一步，都要取消。
+        # 没有预取时调用形状与改造前逐字相同（不传 `prefetch`）。
+        # 客串轮不取：登记着的只可能是按主演分区算的，签名注定对不上，等它只是白等；当场取消，按客串分区算。
+        prefetch: Optional[recall_prefetch.PrefetchHandle] = None
+        if use_prefetch and cameo_preset_id is not None:
+            recall_prefetch.cancel(chat_key)
+        elif use_prefetch:
+            prefetch = recall_prefetch.take(chat_key)
+        prefetch_kwargs: Dict[str, Any] = {"prefetch": prefetch} if prefetch is not None else {}
+        if cameo_preset_id is not None:
+            prefetch_kwargs["memory_preset_id"] = cameo_preset_id
+        try:
+            memory_context = await _inject_memory_context(
+                workspace_id=db_chat_channel.workspace_id,
+                recent_messages=recent_chat_messages,
+                channel=db_chat_channel,
+                one_time_code=one_time_code,
+                exclude_keys=round_recall.injected_keys(one_time_code) if incremental else None,
+                **prefetch_kwargs,
+            )
+        finally:
+            if prefetch is not None:
+                prefetch.cancel()
+        stage_clock.mark("记忆收尾")
     if memory_context:
         logger.debug(f"历史提示词已注入记忆块: workspace={db_chat_channel.workspace_id}, length={len(memory_context)}")
         openai_chat_message.add(ContentSegment.text_content(memory_context))
@@ -1297,6 +1776,13 @@ async def render_history_data(
             ref_msg_set.add(db_message.message_id)
             ref_msg_set.add(db_message.ext_data_obj.ref_msg_id)
 
+    # 别的人设借这个账号说过的话加 `by:other_persona`（见 `services/persona_stage.py`）。闸关、没配客串
+    # 名单时这里是 None，调用形状与改造前逐字相同。
+    mark_target = await persona_stage.history_mark_target(db_chat_channel, config, one_time_code)
+    mark_kwargs: Dict[str, Any] = {"speaker_preset_id": mark_target} if mark_target is not None else {}
+    if mark_target is not None and persona_stage.cameo_preset_id(one_time_code) is not None:
+        # 客串轮：说话人不明的 Bot 行一定不是她说的，与客串好感评估同一口径；主演轮不变
+        mark_kwargs["unknown_speaker_is_other"] = True
     chat_history_prompts: List[str] = []
     for db_message in recent_chat_messages:
         chat_history_prompts.append(
@@ -1304,6 +1790,7 @@ async def render_history_data(
                 one_time_code,
                 config,
                 ref_mode=config.AI_ALWAYS_INCLUDE_MSG_ID or db_message.message_id in ref_msg_set,
+                **mark_kwargs,
             ),
         )
 
@@ -1375,11 +1862,7 @@ async def render_history_data(
     elif tavern_round is not None:
         post_history_text = tavern_round.post_history
     if post_history_text:
-        post_history_block = (
-            f"<{one_time_code} | PostHistoryInstructions source:host>\n"
-            f"{post_history_text}\n"
-            f"<{one_time_code} | /PostHistoryInstructions>"
-        )
+        post_history_block = wrap_post_history(one_time_code, post_history_text)
         openai_chat_message.add(ContentSegment.text_content(post_history_block))
         prompt_rounds.note_tavern(one_time_code, post_history_state="sent")
 

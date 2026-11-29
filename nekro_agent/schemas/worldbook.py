@@ -95,11 +95,12 @@ class BookCreateRequest(BaseModel):
         default=False,
         description="扫描时每条消息前带上说话人名字（酒馆的 include_names）：Bot 自己的消息用人设名，群友用昵称",
     )
-    # 语义触发（向量激活）的书级设置；三个数的默认值照酒馆。
+    # 语义触发（向量激活）的书级设置。条数与取几条消息照酒馆；相似度下限不照酒馆的 0.25：
+    # 常见的嵌入模型给无关闲聊的分数也在 0.45 ~ 0.55，0.25 等于没有门槛，每轮都会塞满。
     vector_all: bool = Field(default=False, description="本书全部非常驻条目都参与语义触发")
     vector_query_messages: int = Field(default=2, ge=1, le=10, description="语义查询取最近几条非空消息")
     vector_max_entries: int = Field(default=5, ge=1, le=20, description="本书每轮最多语义命中几条")
-    vector_threshold: float = Field(default=0.25, ge=0, le=1, description="语义相似度下限")
+    vector_threshold: float = Field(default=0.55, ge=0, le=1, description="语义相似度下限")
 
     @field_validator("name")
     @classmethod
@@ -311,7 +312,7 @@ class BookItem(BaseModel):
     vector_all: bool = Field(default=False, description="本书全部非常驻条目都参与语义触发")
     vector_query_messages: int = Field(default=2, description="语义查询取最近几条非空消息")
     vector_max_entries: int = Field(default=5, description="本书每轮最多语义命中几条")
-    vector_threshold: float = Field(default=0.25, description="语义相似度下限")
+    vector_threshold: float = Field(default=0.55, description="语义相似度下限")
     entry_count: int = 0
     quarantined_count: int = 0
     update_time: Optional[datetime] = None
@@ -334,9 +335,10 @@ class BookDetail(BookItem):
     """
 
     ext_keys: list[str] = Field(default_factory=list)
-    # 只读计数：参与语义触发的条目数，以及其中还没有向量的条数。由服务端现算。
+    # 只读计数：参与语义触发的条目数，以及其中还在生成、生成失败的条数。由服务端现算。
     vector_participating: int = Field(default=0, description="参与语义触发的条目数")
-    vector_pending: int = Field(default=0, description="参与语义触发但还没有向量的条目数")
+    vector_pending: int = Field(default=0, description="参与语义触发、还在等着生成向量的条目数（不含生成失败的）")
+    vector_failed: int = Field(default=0, description="向量生成失败、正在退避等待重试的条目数")
 
 
 class InvalidKeyItem(BaseModel):
@@ -434,7 +436,7 @@ class WorldbookGraphNode(BaseModel):
 
 
 class WorldbookGraphEdge(BaseModel):
-    """世界书图谱的一条边：`book_entry` / `book_binding` / `key_reference`"""
+    """世界书图谱的一条边：`book_entry` / `book_binding` / `key_reference` / `semantic_neighbor`"""
 
     id: str
     source: str
@@ -455,6 +457,8 @@ class WorldbookGraphResponse(BaseModel):
     `limit` 条之后真正画出来的数量；两者不等就是被 `limit` 截断。`books_truncated` /
     `entries_truncated` 只表示撞上了服务端 200 本 / 5000 条的扫描上限，
     `references_truncated` 表示关键词引用没算完（超时或撞上 600 条边上限）。
+    `neighbors_truncated` 表示语义相近的连线太多，只画了最相近的一部分；
+    `neighbors_unavailable` 表示向量库连不上 / 语义近邻计算出错或超时，这一部分这次没画。
     """
 
     generated_at: datetime
@@ -470,6 +474,8 @@ class WorldbookGraphResponse(BaseModel):
     books_truncated: bool = False
     entries_truncated: bool = False
     references_truncated: bool = False
+    neighbors_truncated: bool = False
+    neighbors_unavailable: bool = False
 
 
 class QuarantineItem(BaseModel):
@@ -589,6 +595,67 @@ class TriggerTestRequest(BaseModel):
     text: str = Field(default="", max_length=MAX_TRIGGER_TEXT_CHARS)
     use_recent: bool = True
     preset_id: Optional[int] = None
+
+
+class SemanticProbeHit(BaseModel):
+    """校准结果里的一句话与某条条目的相似度
+
+    只给编号与标题，不带正文：校准页面要的是「最像哪条」，正文在书详情里本来就能看，
+    逐条再带一份只会让几十句 × 几十条的响应变大。
+    """
+
+    entry_id: int
+    comment: str = ""
+    score: float
+
+
+class SemanticProbeSentence(BaseModel):
+    """校准结果里的一句话
+
+    `best` 是这一句最像的那条条目的分数；一条候选都没有时为 None（不是 0：0 分是一条
+    确实很不一样的条目，没有候选是「没东西可比」，两者对新门槛的推断完全不同）。
+    """
+
+    text: str
+    best: Optional[float] = None
+    top: list[SemanticProbeHit] = Field(default_factory=list)
+
+
+class SemanticProbeRequest(BaseModel):
+    """阈值校准请求
+
+    两类文本分开给：无关的闲聊代表「不该命中的天花板」，应该命中的问法代表「该命中的地板」，
+    新门槛要落在这两者之间。每类都限 20 句：这个端点要逐句算一次嵌入，再多就不是一次
+    调参而是一次扫描了。
+    """
+
+    off_topic: list[str] = Field(min_length=1, max_length=20)
+    on_topic: list[str] = Field(default_factory=list, max_length=20)
+
+
+class SemanticProbeResponse(BaseModel):
+    """阈值校准结果
+
+    两个 `*_max` / `*_min` 都可能是 None：某一类全部没有候选（书里还没生成向量、或者
+    句子跟谁都不像到能被检索出来）时没有分数可用，此时不给建议值，也不判「分得开」。
+    `separable` 只在两类都有分数时才有意义：相关问法的地板高于闲聊的天花板才算分得开，
+    否则这个嵌入模型对这本书的内容就是分不开，该改用关键词。
+    `gap_too_narrow` 只在分得开时可能为真：两档之间放不下一个两位小数的门槛（或会被
+    0.30 ~ 0.95 的上下限推出间隙），建议值挡得住闲聊就会把最弱的相关问法也挡掉，页面
+    据此提示、不给一键应用。
+    """
+
+    off_topic: list[SemanticProbeSentence] = Field(default_factory=list)
+    on_topic: list[SemanticProbeSentence] = Field(default_factory=list)
+    current_threshold: float = 0.0
+    off_topic_max: Optional[float] = None
+    on_topic_min: Optional[float] = None
+    suggested_threshold: Optional[float] = None
+    separable: Optional[bool] = None
+    gap_too_narrow: bool = False
+    participating: int = 0
+    pending: int = 0
+    failed: int = 0
 
 
 class TriggerBookItem(BaseModel):
@@ -785,6 +852,10 @@ __all__ = [
     "PersonNoteListResponse",
     "QuarantineItem",
     "QuarantineListResponse",
+    "SemanticProbeHit",
+    "SemanticProbeRequest",
+    "SemanticProbeResponse",
+    "SemanticProbeSentence",
     "TriggerBookItem",
     "TriggerDroppedItem",
     "TriggerGroups",

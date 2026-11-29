@@ -98,8 +98,8 @@ services:
     #   - tools/docker_util.py:restart_self          → 后台「重启系统」
     #   - sandbox/network_guard.py:resolve_self_container → 取自身镜像起 iptables 临时容器；
     #                                                  认不出就退化成告警，网络隔离静默失效
-    #   - console/container_manager.py:_resolve_nekro_network → 探测自身所在网络；认不出就回落到
-    #                                                  硬编码的 `nekro_network`，NapCat 接错网络
+    #   - console/container_manager.py:_resolve_nekro_network → 探测自身所在网络；认不出就建不了
+    #                                                  内置 NapCat（报错写明原因，不再回落到写死的网络名）
     # 少了这三行，硬化部署一开就把这三条一起打断。标签值不参与判定（只认 `nekro.` 前缀），
     # 写成作用域值只是为了将来能把归属门收紧到「按部署匹配」。
     labels:

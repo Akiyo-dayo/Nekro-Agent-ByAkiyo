@@ -9,12 +9,14 @@ import {
   FormControlLabel,
   Stack,
   Switch,
+  Tooltip,
   Typography,
   useTheme,
 } from '@mui/material'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import CableIcon from '@mui/icons-material/Cable'
+import GroupsIcon from '@mui/icons-material/Groups'
 import LinkOffIcon from '@mui/icons-material/LinkOff'
 import RestartAltIcon from '@mui/icons-material/RestartAlt'
 import ActionButton from '../../../components/common/ActionButton'
@@ -110,6 +112,16 @@ export default function QbobPanel({ instanceKey }: QbobPanelProps) {
     onError: (error: Error) => notification.error(error.message),
   })
 
+  const refreshGroupsMutation = useMutation({
+    mutationFn: () => consoleQbobApi.refreshGroupState(instanceKey),
+    onSuccess: result => {
+      // 后端给出刷新了几个群、几个已满足条件；没有时退回通用提示
+      notification.success(result.message || t('qbob.panel.groupStateRefreshed'))
+      void queryClient.invalidateQueries({ queryKey: botQueryKey })
+    },
+    onError: (error: Error) => notification.error(error.message),
+  })
+
   const detachMutation = useMutation({
     mutationFn: () => consoleQbobApi.detach(instanceKey),
     onSuccess: result => {
@@ -184,7 +196,11 @@ export default function QbobPanel({ instanceKey }: QbobPanelProps) {
   )
 
   const busy =
-    optionsMutation.isPending || reloadMutation.isPending || rewireMutation.isPending || detachMutation.isPending
+    optionsMutation.isPending ||
+    reloadMutation.isPending ||
+    rewireMutation.isPending ||
+    refreshGroupsMutation.isPending ||
+    detachMutation.isPending
 
   return (
     <Stack spacing={2}>
@@ -225,6 +241,21 @@ export default function QbobPanel({ instanceKey }: QbobPanelProps) {
                   >
                     {t('qbob.panel.rewire')}
                   </ActionButton>
+                ) : null}
+                {isPlatformOwner ? (
+                  <Tooltip title={t('qbob.panel.refreshGroupStateHint')}>
+                    <span>
+                      <ActionButton
+                        tone="secondary"
+                        size="small"
+                        startIcon={<GroupsIcon />}
+                        disabled={busy || !bot.found}
+                        onClick={() => refreshGroupsMutation.mutate()}
+                      >
+                        {t('qbob.panel.refreshGroupState')}
+                      </ActionButton>
+                    </span>
+                  </Tooltip>
                 ) : null}
                 {isPlatformOwner ? (
                   <ActionButton
@@ -295,6 +326,11 @@ export default function QbobPanel({ instanceKey }: QbobPanelProps) {
       <Typography variant="caption" color="text.secondary">
         {t('qbob.groupHint')}
       </Typography>
+      {isPlatformOwner ? (
+        <Typography variant="caption" color="text.secondary">
+          {t('qbob.panel.refreshGroupStateHint')}
+        </Typography>
+      ) : null}
       {isPlatformOwner ? (
         <Typography variant="caption" color="text.secondary">
           {t('qbob.panel.advancedHint')}

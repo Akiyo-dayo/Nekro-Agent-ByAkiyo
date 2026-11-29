@@ -19,7 +19,7 @@ export interface OpsAuditItem {
   created_at: string
   /** 关闭时间（ISO）；未关闭为 null */
   finished_at: string | null
-  /** 来源：agent / na_ops */
+  /** 来源：agent / na_ops / admin_tool（管理类工具） */
   source: string
   /** 授权上的运维人员，逗号连接 */
   operator: string

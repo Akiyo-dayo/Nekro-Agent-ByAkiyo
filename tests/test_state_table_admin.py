@@ -199,6 +199,37 @@ class TestPeople:
         assert by_uid["items"] == []
         assert sorted(item["id"] for item in platform["items"]) == sorted([rows["own"].id, rows["grouped"].id])
 
+    async def test_with_data_carries_values_and_preset_names(self, db: SimpleNamespace) -> None:
+        rows = await _people(db)
+        no_preset = await DBStatePerson.create(
+            adapter_key=ADAPTER,
+            instance_key=INSTANCE,
+            platform_userid="u4",
+            preset_id=0,
+            data={"无": 1},
+        )
+
+        async with await _client(_scope()) as client:
+            default = (await client.get("/people")).json()
+            with_data = (await client.get("/people", params={"with_data": "true"})).json()
+        async with await _client(_scope(platform=True)) as client:
+            platform = (await client.get("/people", params={"with_data": "true"})).json()
+
+        # 默认形态与原来逐字相同：不带值，也不带人设名
+        default_row = next(item for item in default["items"] if item["id"] == rows["own"].id)
+        assert "data" not in default_row and "preset_name" not in default_row
+
+        items = {item["id"]: item for item in with_data["items"]}
+        assert items[rows["own"].id]["data"] == {"背包": {"苹果": 1}}
+        assert items[rows["own"].id]["preset_name"] == "阿青"
+        # 没人设档（preset_id=0）的人：人设名为空串
+        assert items[no_preset.id]["preset_name"] == ""
+        # 租户带 with_data 也仍然看不到实例组档案
+        assert rows["grouped"].id not in items
+
+        grouped = next(item for item in platform["items"] if item["id"] == rows["grouped"].id)
+        assert grouped["preset_name"] == "阿青"
+
     async def test_lookup_by_affection_key(self, db: SimpleNamespace) -> None:
         rows = await _people(db)
         own = {"preset_id": db.preset.id, "uid": "u1"}

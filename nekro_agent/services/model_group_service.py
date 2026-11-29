@@ -96,6 +96,7 @@ from nekro_agent.models.db_model_group import (
 )
 from nekro_agent.models.db_user import DBUser
 from nekro_agent.schemas.errors import (
+    ChannelNotFoundError,
     ConflictError,
     ModelGroupNotFoundError,
     PermissionDeniedError,
@@ -977,6 +978,65 @@ def runtime_identity(tenant_id: Optional[int]) -> CurrentIdentity:
         role=TenantRole.PLATFORM_OWNER if tenant_id is None else TenantRole.TENANT_ADMIN,
         tenant_id=tenant_id,
     )
+
+
+async def assert_runtime_group_allowed(name: str, tenant_id: Optional[int]) -> None:
+    """运行时再判一次插件配置引用的模型组能不能被这个租户用
+
+    插件配置（`ScopedPluginConfig`）不走 `enforce_channel_model_group_scope` 那道运行时闸门：
+    写入时由 `assert_model_group_selectable` 把关，但存量覆盖、沿用平台方的全局值、组的可见性事后改动，
+    都会让租户频道引用到它看不到的组。插件在真正发请求前调这里。
+
+    租户自己的组再过一次出站校验：写入时是公网，不代表现在还是（DNS 变更）。
+    平台组是平台方配的，本机推理地址是正常用法，不判。平台方（`tenant_id is None`）直接返回。
+
+    Raises:
+        ModelGroupNotFoundError: 这个租户看不到这个组（看不到与不存在不区分，调用方对外也别区分）
+        ValidationError: 租户自己的组，接口地址现在被出站防护拒绝
+    """
+    if tenant_id is None:
+        return
+    identity = runtime_identity(tenant_id)
+    row = await get_visible_group(name, identity)
+    if row.is_platform_owned:
+        return
+    await assert_outbound_urls_allowed(identity, row.base_url, row.chat_proxy)
+
+
+async def resolve_channel_tenant_id(channel: Any) -> Optional[int]:
+    """频道所属的租户，给 `assert_runtime_group_allowed` 用；None 表示平台方
+
+    反查链：频道 -> 实例（`adapter_key` + `instance_key`，不同适配器下可以有同名实例）-> 租户。
+    `instance_key` 为空（历史数据、单账号适配器）或实例行缺失归平台方，与
+    `scope_guard._tenant_of_chat_key` 的取舍一致。
+    """
+    # 模型导入放在函数里：频道模型会反拖适配器与配置解析器，模块级导入容易成环
+    from nekro_agent.models.db_adapter_instance import DBAdapterInstance
+
+    if not channel.instance_key:
+        return None
+    instance = await DBAdapterInstance.filter(
+        adapter_key=channel.adapter_key,
+        instance_key=channel.instance_key,
+    ).first()
+    return instance.tenant_id if instance is not None else None
+
+
+async def resolve_ctx_tenant_id(ctx: Any) -> Optional[int]:
+    """插件运行时当前频道所属的租户（见 `resolve_channel_tenant_id`）
+
+    频道行找不到时抛错，**不当成平台方放行**：平台方能用的模型组更多，解析失败往宽处落
+    就是越权。插件把这个错误翻译成自己的提示。
+
+    Raises:
+        ChannelNotFoundError: 当前上下文的频道行不存在
+    """
+    from nekro_agent.models.db_chat_channel import DBChatChannel
+
+    channel = getattr(ctx, "db_chat_channel", None) or await DBChatChannel.get_or_none(chat_key=ctx.chat_key)
+    if channel is None:
+        raise ChannelNotFoundError(ctx.chat_key)
+    return await resolve_channel_tenant_id(channel)
 
 
 def _pick_legal_group_name(

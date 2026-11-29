@@ -18,7 +18,7 @@ DNS 重绑定：每一跳先预检（`assert_download_url_safe`），真正建�
 import asyncio
 import os
 from pathlib import Path, PurePosixPath
-from typing import Awaitable, Callable, Iterable, TypeVar
+from typing import Awaitable, Callable, Iterable, Mapping, Optional, TypeVar
 from urllib.parse import urljoin, urlsplit
 
 import aiofiles
@@ -91,19 +91,35 @@ def _too_large(max_bytes: int) -> VideoAnalysisError:
     return VideoAnalysisError(f"视频超过大小上限 {max_bytes // (1024 * 1024)} MB")
 
 
-async def download_video(url: str, dest: Path, *, max_bytes: int, max_redirects: int) -> None:
-    """流式下载到 dest，超限立刻中止
+def guarded_download_client(headers: Optional[Mapping[str, str]] = None) -> httpx.AsyncClient:
+    """下载用的客户端：不跟重定向，建连接那一步固定校验过的地址并核对对端
 
-    错误文案不带 URL：httpx 的异常文本里是完整链接，签名会顺着错误进模型与日志。
+    环境代理由传输层处理，所以客户端自己 `trust_env=False`。每一跳的预检（`assert_download_url_safe`）由调用方做。
     """
-    current = url
-    # 建连接那一步固定校验过的地址并核对对端；环境代理由传输层处理，所以客户端自己 `trust_env=False`
-    async with httpx.AsyncClient(
+    return httpx.AsyncClient(
         timeout=httpx.Timeout(_DOWNLOAD_READ_TIMEOUT_SECONDS),
         follow_redirects=False,
         transport=download_http_transport(),
         trust_env=False,
-    ) as client:
+        headers=dict(headers or {}),
+    )
+
+
+async def download_video(
+    url: str,
+    dest: Path,
+    *,
+    max_bytes: int,
+    max_redirects: int,
+    headers: Optional[Mapping[str, str]] = None,
+) -> None:
+    """流式下载到 dest，超限立刻中止
+
+    错误文案不带 URL：httpx 的异常文本里是完整链接，签名会顺着错误进模型与日志。
+    `headers` 只给要求 Referer 的视频源用（B 站的视频流），不放任何凭据。
+    """
+    current = url
+    async with guarded_download_client(headers) as client:
         for _ in range(max_redirects + 1):
             try:
                 await assert_download_url_safe(current)

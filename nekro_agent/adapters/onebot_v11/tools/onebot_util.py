@@ -30,6 +30,10 @@ async def gen_chat_text(event: MessageEvent, bot: Bot, db_chat_channel: DBChatCh
 
     Returns:
         Tuple[str, int]: 聊天消息内容, 是否与自身相关
+
+    「与自身相关」这里只认 @全体成员（让群公告照旧开一轮）；@Bot、回复 Bot 由 `convert_chat_message`
+    与 `event.to_me` 判。匹配器据此在只有 @全体成员 时标 `PlatformMessageExt.at_all_only`：
+    这一轮照开，但不算明示叫 Bot（管理类动作、换人设不认）。
     """
     if not isinstance(event, GroupMessageEvent):
         return event.get_plaintext(), 0

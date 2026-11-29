@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from nekro_agent.core.config import config
 from nekro_agent.core.logger import get_sub_logger
 from nekro_agent.models.db_mem_entity import DBMemEntity
+from nekro_agent.models.db_mem_episode import DBMemEpisode
 from nekro_agent.models.db_mem_paragraph import DBMemParagraph
 from nekro_agent.models.db_mem_reinforcement_log import DBMemReinforcementLog
 from nekro_agent.models.db_mem_relation import DBMemRelation
@@ -27,6 +28,7 @@ from nekro_agent.services.memory.feature_flags import (
     ensure_memory_system_enabled,
     is_domain_scope_enabled,
 )
+from nekro_agent.services.memory.persons import persons_of_paragraphs
 from nekro_agent.services.memory.prompt_rounds import prune_prompt_rounds
 from nekro_agent.services.memory.qdrant_manager import memory_qdrant_manager
 from nekro_agent.services.memory.relation_retention import extend_stable_relation_half_life
@@ -54,6 +56,32 @@ class MemoryPruneResult:
     relations_pruned: int = 0
     entities_pruned: int = 0
     logs_pruned: int = 0
+
+
+async def clear_workspace_memory(workspace_id: int) -> int:
+    """清空一个工作区的结构化记忆：五张表、段落上「涉及的人」、向量；返回删掉的段落数
+
+    清空接口、删除工作区、重建前清空都走这一个函数。原来是三份各写各的，其中一份曾经
+    漏删事件表。
+
+    只认正数的工作区编号：`workspace_id = 0` 是域记忆（聊天里沉淀的那一份），那是所有
+    实例共用的一大片，绝不能从「清空某个工作区」这条路上被清掉。
+
+    Raises:
+        ValueError: 工作区编号不是正数
+    """
+    if not isinstance(workspace_id, int) or isinstance(workspace_id, bool) or workspace_id <= 0:
+        raise ValueError(f"清空工作区记忆需要正数的工作区编号: {workspace_id!r}")
+    paragraph_count = await DBMemParagraph.filter(workspace_id=workspace_id).count()
+    await DBMemReinforcementLog.filter(workspace_id=workspace_id).delete()
+    await DBMemRelation.filter(workspace_id=workspace_id).delete()
+    await DBMemEntity.filter(workspace_id=workspace_id).delete()
+    await DBMemEpisode.filter(workspace_id=workspace_id).delete()
+    # 段落的人按段落 ID 挂，必须在段落删除之前先清掉，否则留下指不到任何段落的孤儿行
+    await persons_of_paragraphs(workspace_id=workspace_id).delete()
+    await DBMemParagraph.filter(workspace_id=workspace_id).delete()
+    await memory_qdrant_manager.delete_by_workspace(workspace_id)
+    return paragraph_count
 
 
 def chunked(items: Sequence[int], size: int) -> list[list[int]]:

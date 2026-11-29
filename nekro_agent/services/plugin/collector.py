@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import importlib
 import json
 import shutil
 import stat
@@ -231,7 +232,7 @@ class PluginCollector:
         if "/" in module_name:
             raise ValueError(f"插件模块名 `{module_name}` 不在合法的加载目录中")
 
-        plugin = self.get_plugin_by_module_name(module_name)
+        plugin = self._find_loaded_plugin(module_name)
         if not plugin:
             logger.warning(f"插件 `{module_name}` 不存在")
             return
@@ -269,8 +270,13 @@ class PluginCollector:
         if plugin.key in self.loaded_plugins:
             del self.loaded_plugins[plugin.key]
 
-        if plugin.module_name in self.loaded_module_names:
-            self.loaded_module_names.remove(plugin.module_name)
+        # `loaded_module_names` 里记的是导入路径（`packages.nekro_plugin_xxx`），不是声明名；
+        # 连同 `sys.modules` 一起摘掉，之后再装回同一个目录才会执行新代码
+        _, orig_mod = self._loaded_source(plugin)
+        if orig_mod:
+            self.loaded_module_names.discard(orig_mod)
+            self._forget_module(orig_mod)
+        self.loaded_module_names.discard(plugin.module_name)
 
         logger.info(f"插件 {plugin.name} 卸载完成")
 
@@ -286,8 +292,88 @@ class PluginCollector:
             return path / "__init__.py"
         return path.with_suffix(".py")
 
+    def _loaded_source(self, plugin: NekroPlugin) -> tuple[Optional[Path], Optional[str]]:
+        """已加载插件的源文件与导入路径（`packages.nekro_plugin_xxx` 这种）
+
+        前端按插件**声明的** `module_name` 请求重载，它可以和所在目录名不同（云端插件
+        `gpt_image` 放在 `nekro_plugin_gpt_image` 目录里）。只有加载时记下的模块对象知道它
+        真正在哪、以什么名字导入。
+        """
+        module = plugin._module  # noqa: SLF001
+        if module is None or not getattr(module, "__file__", None):
+            return None, None
+        return Path(str(module.__file__)), module.__name__
+
+    def _find_loaded_plugin(self, name: str) -> Optional[NekroPlugin]:
+        """按插件声明的 `module_name`、或它所在的目录 / 文件名找已加载的插件
+
+        两个名字可以不同（云端插件 `gpt_image` 放在 `nekro_plugin_gpt_image` 目录里），而入口传哪个
+        不一定：插件管理页传声明名，插件市场与编辑器传目录 / 文件名（市场装插件时就用它当目录名）。
+        先比声明名，比不中再比加载时导入路径的最后一段。
+        """
+        plugin = self.get_plugin_by_module_name(name)
+        if plugin is not None:
+            return plugin
+        for candidate in self.loaded_plugins.values():
+            _, import_path = self._loaded_source(candidate)
+            if import_path and import_path.rsplit(".", 1)[-1] == name:
+                return candidate
+        return None
+
+    def _resolve_package_dir(self, name: str) -> Path:
+        """云端插件的目录：传进来的可以是目录名，也可以是已加载插件声明的 `module_name`
+
+        目录名优先（市场按它建目录、按它记包信息）；按声明名找到的插件必须确实装在云端插件目录下。
+        都对不上时抛 `ValueError`。
+        """
+        package_dir = self.packages_dir / name
+        if package_dir.exists():
+            return package_dir
+        plugin = self._find_loaded_plugin(name)
+        if plugin is not None:
+            source, _ = self._loaded_source(plugin)
+            if source is not None:
+                candidate = source.parent if source.name == "__init__.py" else source.with_suffix("")
+                try:
+                    is_direct_child = candidate.resolve().parent == self.packages_dir.resolve()
+                except OSError:
+                    is_direct_child = False
+                if is_direct_child and candidate.exists():
+                    return candidate
+        raise ValueError(f"云端插件 `{name}` 不存在")
+
+    def _source_kind(self, path: Path) -> tuple[bool, bool]:
+        """按源文件所在目录判断 (是否内置, 是否云端)：重载后插件类型不能被调用方的默认值改掉"""
+        resolved = path.resolve()
+
+        def _under(base: Path) -> bool:
+            try:
+                resolved.relative_to(base.resolve())
+            except ValueError:
+                return False
+            return True
+
+        return _under(self.builtin_plugin_dir), _under(self.packages_dir)
+
+    @staticmethod
+    def _forget_module(module_path: str) -> None:
+        """把插件模块连同它的子模块从 `sys.modules` 里摘掉，下一次导入才会重新执行代码
+
+        只摘包本身时，`__init__` 里 `from .plugin import plugin` 拿到的还是缓存的旧子模块。
+        """
+        prefix = f"{module_path}."
+        for name in [name for name in sys.modules if name == module_path or name.startswith(prefix)]:
+            sys.modules.pop(name, None)
+        importlib.invalidate_caches()
+
     async def reload_plugin_by_module_name(self, module_name: str, is_builtin: bool = False, is_package: bool = False):
-        """重新加载指定插件"""
+        """重新加载指定插件
+
+        Args:
+            module_name: 插件声明的模块名，或它所在的目录 / 文件名
+            is_builtin: 找不到已加载实例时（例如之前加载失败）按这个标记加载
+            is_package: 同上
+        """
         fixed_module_name = module_name
         if module_name.endswith(".py"):
             fixed_module_name = module_name[: -len(".py")]
@@ -296,26 +382,38 @@ class PluginCollector:
         if "/" in module_name:
             raise ValueError(f"插件模块名 `{module_name}` 不在合法的加载目录中")
 
-        builtin_plugin_path = self.builtin_plugin_dir / module_name
-        workdir_plugin_path = self.workdir_plugin_dir / module_name
-        package_path = self.packages_dir / module_name
+        loaded_plugin = self._find_loaded_plugin(fixed_module_name)
+        real_path: Optional[Path] = None
+        orig_mod: Optional[str] = None
+        if loaded_plugin is not None:
+            real_path, orig_mod = self._loaded_source(loaded_plugin)
+            if real_path is not None and not real_path.exists():
+                real_path = None
 
-        exists_paths = [
-            self._to_load_path(p)
-            for p in [builtin_plugin_path, workdir_plugin_path, package_path]
-            if self._check_module_exists(p)
-        ]
-        if len(exists_paths) == 0:
-            raise ValueError(f"插件 `{module_name}` 不存在")
+        if real_path is None:
+            builtin_plugin_path = self.builtin_plugin_dir / module_name
+            workdir_plugin_path = self.workdir_plugin_dir / module_name
+            package_path = self.packages_dir / module_name
 
-        if len(exists_paths) > 1:
-            logger.warning(
-                f"在多个加载目录中发现了重复插件 `{module_name}`，将按照以下优先级加载：内置插件 > 工作目录插件 > 云端云端插件",
-            )
+            exists_paths = [
+                self._to_load_path(p)
+                for p in [builtin_plugin_path, workdir_plugin_path, package_path]
+                if self._check_module_exists(p)
+            ]
+            if len(exists_paths) == 0:
+                raise ValueError(f"插件 `{module_name}` 不存在")
 
-        real_path = exists_paths[0]
+            if len(exists_paths) > 1:
+                logger.warning(
+                    f"在多个加载目录中发现了重复插件 `{module_name}`，将按照以下优先级加载：内置插件 > 工作目录插件 > 云端云端插件",
+                )
 
-        loaded_plugin = self.get_plugin_by_module_name(fixed_module_name)
+            real_path = exists_paths[0]
+
+        source_builtin, source_package = self._source_kind(real_path)
+        is_builtin = is_builtin or source_builtin
+        is_package = is_package or source_package
+
         if loaded_plugin:
             logger.info(f"插件 `{module_name}` 已加载，正在重载...")
             # 卸载插件命令
@@ -332,15 +430,15 @@ class PluginCollector:
                     logger.info(f"插件 {loaded_plugin.name} 清理完成")
             if loaded_plugin.key in self.loaded_plugins:
                 del self.loaded_plugins[loaded_plugin.key]
-            if loaded_plugin.module_name in self.loaded_module_names:
-                self.loaded_module_names.remove(loaded_plugin.module_name)
-            # 卸载旧插件模块，保证后续重新 import 执行最新代码
-            # 从 loaded_module_names 中找到原始模块路径
-            orig_mod = next((m for m in self.loaded_module_names if m.endswith(f".{fixed_module_name}")), None)
-            if orig_mod and orig_mod in sys.modules:
+            # 卸载旧插件模块（连同子模块），保证后续重新 import 执行最新代码。
+            # 以前按声明名去 `loaded_module_names` 里找，声明名与目录名不同时找不到，
+            # `import_module` 拿回缓存的旧模块，重载等于没做。
+            if orig_mod is None:
+                orig_mod = next((m for m in self.loaded_module_names if m.endswith(f".{fixed_module_name}")), None)
+            if orig_mod:
                 logger.debug(f"卸载旧插件模块 {orig_mod}")
-                sys.modules.pop(orig_mod, None)
                 self.loaded_module_names.discard(orig_mod)
+                self._forget_module(orig_mod)
             else:
                 logger.warning(f"未找到原始模块 {fixed_module_name}，无法卸载旧模块")
 
@@ -349,7 +447,7 @@ class PluginCollector:
 
         # 重载完成后，如果插件有路由，进行热重载
         try:
-            reloaded_plugin = self.get_plugin_by_module_name(fixed_module_name)
+            reloaded_plugin = self._find_loaded_plugin(fixed_module_name)
             if reloaded_plugin and reloaded_plugin.is_enabled:
                 from nekro_agent.services.plugin.router_manager import (
                     plugin_router_manager,
@@ -395,12 +493,10 @@ class PluginCollector:
         """更新云端插件
 
         Args:
-            module_name: 云端插件模块名
+            module_name: 云端插件的目录名（插件市场传的），或插件声明的模块名（插件管理页传的）
             auto_reload: 是否自动重新加载插件
         """
-        package_dir = self.packages_dir / module_name
-        if not package_dir.exists():
-            raise ValueError(f"云端插件 `{module_name}` 不存在")
+        package_dir = self._resolve_package_dir(module_name)
 
         try:
             repo = git.Repo(package_dir)
@@ -414,21 +510,22 @@ class PluginCollector:
             raise
 
         if auto_reload:
-            await self.reload_plugin_by_module_name(module_name, is_package=True)
+            # 按目录名重载：目录名与声明名不同时也能找到已加载的实例、摘掉旧模块
+            await self.reload_plugin_by_module_name(package_dir.name, is_package=True)
 
     async def remove_package(self, module_name: str, clear_config: bool = False) -> None:
         """删除云端插件
 
         Args:
-            module_name: 云端插件模块名
+            module_name: 云端插件的目录名（插件市场传的），或插件声明的模块名（插件管理页传的）
             clear_config: 是否删除插件配置文件和数据目录，默认为False
         """
-        package_dir = self.packages_dir / module_name
-        if not package_dir.exists():
-            raise ValueError(f"云端插件 `{module_name}` 不存在")
+        package_dir = self._resolve_package_dir(module_name)
+        # 下面一律按目录名：包信息按它记，已加载实例也按它找
+        module_name = package_dir.name
 
         # 获取插件实例以便删除配置文件
-        plugin = self.get_plugin_by_module_name(module_name)
+        plugin = self._find_loaded_plugin(module_name)
 
         # 先卸载插件，从插件收集器中移除，限制只卸载云端插件
         await self.unload_plugin_by_module_name(module_name, scope="package")
@@ -498,6 +595,13 @@ class PluginCollector:
         # 提取模块名称（最后一个点号之后的部分，用于UI显示）
         module_name = module_path.split(".")[-1]
 
+        if module_path in self.loaded_module_names:
+            # 同一导入路径已经加载过、调用方没摘旧模块：先摘掉（连同子模块），否则 `import_module`
+            # 拿回缓存的旧模块，新代码不执行。旧实例在下面的重复分支里清理
+            logger.debug(f"卸载旧插件模块 {module_path}")
+            self.loaded_module_names.discard(module_path)
+            self._forget_module(module_path)
+
         try:
             module = import_module(module_path)
         except Exception as e:
@@ -551,17 +655,11 @@ class PluginCollector:
                     logger.exception(f"清理插件 {loaded_plugin.name} 时发生错误: {e}")
                 else:
                     logger.info(f"插件 {loaded_plugin.name} 清理完成")
-            if loaded_plugin.module_name in self.loaded_module_names:
-                self.loaded_module_names.remove(loaded_plugin.module_name)
-            # 卸载旧插件模块，保证后续重新 import 执行最新代码
-            # 从 loaded_module_names 中找到原始模块路径
-            orig_mod = next((m for m in self.loaded_module_names if m.endswith(f".{module_path}")), None)
-            if orig_mod and orig_mod in sys.modules:
-                logger.debug(f"卸载旧插件模块 {orig_mod}")
-                sys.modules.pop(orig_mod, None)
-                self.loaded_module_names.discard(orig_mod)
-            else:
-                logger.warning(f"未找到原始模块 {module_path}，无法卸载旧模块")
+            # 旧实例来自别的导入路径（两个目录里放了同一个插件）时，把那条路径的记录也摘掉；
+            # 同一导入路径的旧模块已在 import 之前摘过
+            _, loaded_import_path = self._loaded_source(loaded_plugin)
+            if loaded_import_path and loaded_import_path != module_path:
+                self.loaded_module_names.discard(loaded_import_path)
 
         if isinstance(plugin, NekroPlugin):
             # 直接设置内置插件标识

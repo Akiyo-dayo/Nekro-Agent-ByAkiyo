@@ -805,6 +805,62 @@ class TestRouter:
 
         assert (other["template_count"], other["channel_count"], other["person_count"]) == (0, 0, 0)
 
+    async def test_setup_status_fallback_follows_the_instance_override(
+        self, db: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """更新模型组留空、实例层改了主模型组：页面写的回落组要和更新器实际用的一致，不是全局那个"""
+        from nekro_agent.services.config_resolver import ConfigLayer, config_resolver
+
+        cfg = SimpleNamespace(UPDATE_MODEL_GROUP="", INLINE_UPDATE_ENABLED=False)
+        monkeypatch.setattr(updater, "scoped_config", lambda _key: cfg)
+        await _load(db.group)
+        override = SimpleNamespace(enable_USE_MODEL_GROUP=True, USE_MODEL_GROUP="tenant-main")
+        original_layers = config_resolver._instance_layers  # noqa: SLF001
+
+        def layers(adapter_key: str, instance_key: str) -> Any:
+            if (adapter_key, instance_key) == (ADAPTER, INSTANCE):
+                return [(ConfigLayer.INSTANCE, override)]
+            return original_layers(adapter_key, instance_key)
+
+        monkeypatch.setattr(config_resolver, "_instance_layers", layers)
+        # 测试环境没有实例覆盖目录；真实部署里实例层存在时它为真
+        monkeypatch.setattr(config_resolver, "_has_instance_layer", lambda _adapter: True)
+        channel = await DBChatChannel.get(chat_key=GROUP_KEY)
+        used_by_updater = (await channel.get_effective_config()).USE_MODEL_GROUP
+
+        async with await _client(_scope()) as client:
+            status = (await client.get("/setup-status")).json()
+
+        assert config.USE_MODEL_GROUP != "tenant-main"
+        assert used_by_updater == "tenant-main"
+        assert status["update_model_group_effective"] == used_by_updater
+        assert status["update_uses_fallback"] is True
+        # 组名只在实例覆盖里、不在模型组表里：更新器会是 no_model_group，页面不能说它能用
+        assert status["update_model_group_usable"] is False
+
+    @pytest.mark.parametrize(("group_name", "usable"), [("平台私有", False), ("平台共享", True), ("不存在", False)])
+    async def test_setup_status_reports_whether_the_group_is_usable_for_the_tenant(
+        self, db: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, group_name: str, usable: bool
+    ) -> None:
+        """回落组按租户可见性核一次，与 `run_once` 同一判据：页面不再对一个用不了的组显示「已就绪」"""
+        from nekro_agent.services.config_resolver import config_resolver
+
+        for name, visibility in (("平台私有", "private"), ("平台共享", "shared")):
+            await DBModelGroup.create(name=name, ownership="platform", owner_tenant_id=None, visibility=visibility)
+        cfg = SimpleNamespace(UPDATE_MODEL_GROUP="", INLINE_UPDATE_ENABLED=False)
+        monkeypatch.setattr(updater, "scoped_config", lambda _key: cfg)
+        runtime = SimpleNamespace(
+            USE_MODEL_GROUP=group_name,
+            MODEL_GROUPS=dict.fromkeys(("平台私有", "平台共享"), SimpleNamespace(MODEL_TYPE="chat")),
+        )
+        monkeypatch.setattr(config_resolver, "get_instance_effective_config", lambda _adapter, _instance: runtime)
+
+        async with await _client(_scope()) as client:
+            status = (await client.get("/setup-status")).json()
+
+        assert status["update_model_group_effective"] == group_name
+        assert status["update_model_group_usable"] is usable
+
     async def test_edit_needs_the_current_version_and_is_audited(self, db: SimpleNamespace) -> None:
         await _load(db.group)
         row = await DBStateChannel.get(chat_key=GROUP_KEY)

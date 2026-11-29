@@ -68,6 +68,7 @@ import { FixedSizeList, type ListChildComponentProps } from 'react-window'
 import { useTranslation } from 'react-i18next'
 import ActionButton from './ActionButton'
 import SearchField from './SearchField'
+import { SimpleTooltip } from './ThemedTooltip'
 import { useInstanceScope } from '../../hooks/useInstanceScope'
 import { type InstanceOption } from '../../services/api/console'
 
@@ -497,54 +498,61 @@ export default function InstanceScopeSwitcher() {
     ? currentInstance.display_name || currentInstance.instance_key
     : globalLabel
 
+  // 手机宽度：实例标签截短、去掉下拉箭头（标签本身就是可点的强标识），完整名字放进提示；
+  // 按钮不收缩，免得和左边的身份标识互相挤压叠在一起
+  const compactInstanceChip = isSmall && Boolean(currentInstanceKey)
+
   return (
     <>
-      <ActionButton
-        tone="ghost"
-        variant="text"
-        size={isSmall ? 'small' : 'medium'}
-        onClick={event => setAnchorEl(event.currentTarget)}
-        endIcon={<ExpandMoreIcon />}
-        aria-label={t('switcher.ariaLabel')}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        className="normal-case"
-        sx={{
-          mr: { xs: 0, sm: 0.5 },
-          minWidth: 0,
-          px: { xs: 0.75, sm: 1 },
-          color: 'white',
-          border: 'none',
-          boxShadow: 'none',
-          backgroundColor: 'transparent',
-          '&:hover': {
-            backgroundColor: alpha(theme.palette.common.white, 0.12),
-          },
-        }}
-      >
-        {currentInstanceKey ? (
-          // 处于实例作用域时给出强视觉标识，避免误以为在全局视图下操作
-          <Chip
-            size="small"
-            icon={<SmartToyIcon sx={{ fontSize: 14 }} />}
-            label={scopeLabel}
-            sx={{
-              maxWidth: { xs: 96, sm: 180 },
-              height: 22,
-              fontWeight: 700,
-              color: theme.palette.common.white,
-              backgroundColor: alpha(theme.palette.secondary.main, 0.9),
-              '& .MuiChip-icon': { color: theme.palette.common.white },
-              cursor: 'pointer',
-            }}
-          />
-        ) : (
-          <Box className="flex items-center gap-1">
-            <PublicIcon sx={{ fontSize: 18 }} />
-            <Box sx={{ display: { xs: 'none', sm: 'block' } }}>{scopeLabel}</Box>
-          </Box>
-        )}
-      </ActionButton>
+      <SimpleTooltip title={open ? '' : scopeLabel}>
+        <ActionButton
+          tone="ghost"
+          variant="text"
+          size={isSmall ? 'small' : 'medium'}
+          onClick={event => setAnchorEl(event.currentTarget)}
+          endIcon={compactInstanceChip ? undefined : <ExpandMoreIcon />}
+          aria-label={`${t('switcher.ariaLabel')}: ${scopeLabel}`}
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          className="normal-case"
+          sx={{
+            flexShrink: 0,
+            mr: { xs: 0, sm: 0.5 },
+            minWidth: 0,
+            px: { xs: compactInstanceChip ? 0.25 : 0.75, sm: 1 },
+            color: 'white',
+            border: 'none',
+            boxShadow: 'none',
+            backgroundColor: 'transparent',
+            '&:hover': {
+              backgroundColor: alpha(theme.palette.common.white, 0.12),
+            },
+          }}
+        >
+          {currentInstanceKey ? (
+            // 处于实例作用域时给出强视觉标识，避免误以为在全局视图下操作
+            <Chip
+              size="small"
+              icon={<SmartToyIcon sx={{ fontSize: 14 }} />}
+              label={scopeLabel}
+              sx={{
+                maxWidth: { xs: 72, sm: 180 },
+                height: 22,
+                fontWeight: 700,
+                color: theme.palette.common.white,
+                backgroundColor: alpha(theme.palette.secondary.main, 0.9),
+                '& .MuiChip-icon': { color: theme.palette.common.white },
+                cursor: 'pointer',
+              }}
+            />
+          ) : (
+            <Box className="flex items-center gap-1">
+              <PublicIcon sx={{ fontSize: 18 }} />
+              <Box sx={{ display: { xs: 'none', sm: 'block' } }}>{scopeLabel}</Box>
+            </Box>
+          )}
+        </ActionButton>
+      </SimpleTooltip>
 
       <Popover
         open={open}

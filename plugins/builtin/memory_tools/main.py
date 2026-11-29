@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 from nekro_agent.api.plugin import SandboxMethodType
 from nekro_agent.api.schemas import AgentCtx
 from nekro_agent.core.logger import get_sub_logger
+from nekro_agent.services import persona_stage
 from nekro_agent.services.memory.feature_flags import (
     is_domain_scope_enabled,
     is_memory_enabled_for_channel,
@@ -61,14 +62,19 @@ async def _require_bound_memory_scope(_ctx: AgentCtx) -> Tuple[int, MemoryScope]
 
     定位不到当前频道时**拒绝**而不是回退成 `MemoryScope.unrestricted()`：这里是授权边界，
     回退成不过滤正是要堵的那个泄露形态。
+
+    客串说话的那一轮（多角色同台，见 `services/persona_stage.py`）按她自己的分区查：人设 ID 来自
+    舞台状态（按本轮令牌取），不来自模型。主演轮与没开客串时调用形状不变。
     """
+    cameo_preset_id = persona_stage.cameo_preset_id_for_ctx(_ctx)
+    scope_kwargs = {"preset_id": cameo_preset_id} if cameo_preset_id is not None else {}
     if is_domain_scope_enabled():
         channel = await _current_channel(_ctx)
         if channel is None:
             raise ValueError("无法定位当前频道所属实例，已拒绝本次记忆访问。")
         if not await is_memory_enabled_for_channel(channel):
             raise ValueError("当前频道未开启聊天记忆。")
-        return channel.workspace_id or 0, await resolve_memory_scope(channel)
+        return channel.workspace_id or 0, await resolve_memory_scope(channel, **scope_kwargs)
 
     workspace = await _ctx.get_bound_workspace()
     if workspace is None:
@@ -78,7 +84,7 @@ async def _require_bound_memory_scope(_ctx: AgentCtx) -> Tuple[int, MemoryScope]
     if channel is None:
         raise ValueError("无法定位当前频道所属实例，已拒绝本次工作区记忆访问。")
 
-    return workspace.id, await resolve_memory_scope(channel)
+    return workspace.id, await resolve_memory_scope(channel, **scope_kwargs)
 
 
 # 记忆结果进入不可信块前的字数上限。各工具自己已有条数限制，这里只是兜底，

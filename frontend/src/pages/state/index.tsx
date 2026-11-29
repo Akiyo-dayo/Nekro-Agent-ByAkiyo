@@ -21,6 +21,7 @@ import InstanceScopeBanner from '../../components/common/InstanceScopeBanner'
 import { PageTabs } from '../../components/common/NekroTabs'
 import DomainSettingsButton from '../../components/settings/DomainSettingsButton'
 import { useInstanceScope } from '../../hooks/useInstanceScope'
+import { useDeepLinkInstance } from '../../hooks/useDeepLinkInstance'
 import {
   DEFAULT_STATE_PAGE_TAB,
   isStatePageTab,
@@ -73,6 +74,8 @@ export default function StatePage() {
   const { tab: tabParam } = useParams<{ tab?: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
   const { currentInstance, instances, isScopeSwitchable, isScopeReady } = useInstanceScope()
+  // 这一页没有全局视图：链接带着实例时，即便当前停在全局视图也要切过去，否则只会看到「先选一个实例」
+  useDeepLinkInstance({ switchFromGlobal: true })
   const [auditOpen, setAuditOpen] = useState(false)
   const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null)
 

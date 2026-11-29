@@ -64,6 +64,12 @@ class RoundTrigger:
             入站事件里只查一次来源，两个字段共用那个结果
         at: 记录时刻（`time.monotonic()`）。用单调时钟，避免系统时间被调整后
             一批刚记下的触发集体过期
+        super_user: 发送者是聊天命令意义上的超级用户（在 `SUPER_USERS` 里**且**来源可信），
+            判法与命令入口的 `is_super_user` 相同。和 `operator_trusted` 一样只能在入站事件
+            自己的任务里算；它与运维名单、网关名单无关，不影响另外两个字段的取值
+        explicit: 这条人类消息是不是**明示**在叫 Bot：@Bot（含回复 Bot）、私聊、句首喊 Bot 的名字、
+            插件返回 `FORCE_TRIGGER`、客串被点名。随机搭话、关键词、通知事件都不算。
+            管理类动作只在明示触发的轮次开放（`services/agent/round_admin.py`）；运维与网关不读它
     """
 
     kind: str
@@ -73,6 +79,8 @@ class RoundTrigger:
     operator_trusted: bool = False
     source_trusted: bool = False
     at: float = field(default_factory=time.monotonic)
+    super_user: bool = False
+    explicit: bool = False
 
 
 TRIGGER_KIND_HUMAN = "human"

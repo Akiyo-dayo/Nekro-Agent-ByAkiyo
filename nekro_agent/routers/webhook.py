@@ -47,13 +47,14 @@ async def webhook_handler(
     results = []
     errors = []
 
-    # 获取请求数据
+    # 获取请求数据。头名由 ASGI 统一转成小写，插件按小写键取。
+    # 原始字节只读这一次，既用来解析 body，也原样交给插件做签名校验（HMAC 必须对原始字节算）。
     headers = dict(request.headers.items())
     content_type = headers.get("content-type", "")
+    body_bytes = await request.body()
     if "application/json" in content_type:
-        body = await request.json()
+        body = json.loads(body_bytes)
     else:
-        body_bytes = await request.body()
         try:
             body = json.loads(body_bytes.decode())
         except json.JSONDecodeError:
@@ -61,7 +62,7 @@ async def webhook_handler(
 
     # 创建上下文
     ctx: AgentCtx = await AgentCtx.create_by_webhook(
-        webhook_request=WebhookRequest(headers=headers, body=body),
+        webhook_request=WebhookRequest(headers=headers, body=body, raw_body=body_bytes),
     )
 
     # 调用所有匹配的webhook方法

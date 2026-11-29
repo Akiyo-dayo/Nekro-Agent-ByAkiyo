@@ -329,6 +329,7 @@ def _send_path(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
     recorder = _Recorder()
     monkeypatch.setattr(ucs_mod.UniversalChatService, "_assert_instance_active", staticmethod(_ok))
     monkeypatch.setattr(ucs_mod, "rules_for_chat", _no_rules)
+    monkeypatch.setattr(ucs_mod, "rp_rules_for_chat", _no_rules)
     monkeypatch.setattr(service, "settings_for_chat", _no_filter)
     monkeypatch.setattr(service, "record_hits_for_chat", _noop)
     monkeypatch.setattr(message_service_mod, "message_service", recorder)

@@ -6,15 +6,14 @@
    另有硬上限 65536（上限 0 也不超过它）；上下文 1 ~ 4096 时预算只有 1，保存与启动时记 WARNING；
 2. 上下文取这一轮主模型组上填的值，没填按 32768；系数取组上的、否则按模型名；
 3. 备用模型组上下文更小时记下它（明细据此提示）；
-4. 配置页的换算接口与运行时同一个函数，覆盖层按「上层值 + 本层启用的覆盖」算；迁移提示只给平台方
-   （专用接口、系统配置列表与单项读三条路径都是）；token 上限不被按名兜底判成凭据；
+4. 配置页的换算接口与运行时同一个函数，覆盖层按「上层值 + 本层启用的覆盖」算；
+   token 上限不被按名兜底判成凭据；
 5. 模型组的两个新字段：读库夹回合法区间、请求体「清空」就是回到 0、越界当场拒绝；
 6. 配置项列表带上滑块需要的 `minimum` / `maximum` 与两个新标记；导入期校验两个标记配对。
 """
 
 from __future__ import annotations
 
-import importlib
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Dict, Iterator, List
 
@@ -33,11 +32,9 @@ from nekro_agent.core.config import (
 from nekro_agent.core.core_utils import ConfigBase, ExtraField
 from nekro_agent.core.overridable_config import OverridableConfig
 from nekro_agent.models.db_model_group import DBModelGroup
-from nekro_agent.models.db_tenant import DBTenant
 from nekro_agent.models.db_user import DBUser
 from nekro_agent.routers import config as config_router
 from nekro_agent.routers.console import model_groups as console_model_groups
-from nekro_agent.schemas.errors import ConfigNotFoundError
 from nekro_agent.schemas.tenant import TenantRole
 from nekro_agent.services import config_resolver as config_resolver_module
 from nekro_agent.services import model_group_service
@@ -54,10 +51,6 @@ from nekro_agent.services.worldbook.budget import (
 )
 
 CHANNEL_KEY = "channel_config_onebot_v11-budget-group_1"
-MIGRATION_KEYS = ("WORLDBOOK_BUDGET_MIGRATION_NOTICE", "WORLDBOOK_BUDGET_MIGRATED")
-NOTICE_LINE = "频道 onebot_v11-group_1：原 2000 字 → 上限 1600 token"
-# `nekro_agent.core` 包上的 `config` 属性是配置对象而不是模块，要拿模块得走 sys.modules
-core_config_module = importlib.import_module("nekro_agent.core.config")
 
 
 def platform_owner() -> DBUser:
@@ -125,7 +118,7 @@ class TestFormula:
             (32768, 25, 0, (28672, 7168)),  # NA 默认：未填上下文、25%、不设上限
             (128_000, 25, 0, (123_904, 30976)),
             (128_000, 25, 4800, (123_904, 4800)),  # 上限更小就取上限
-            (32768, 100, 2400, (28672, 2400)),  # 迁移后的形态：百分比不起限制作用
+            (32768, 100, 2400, (28672, 2400)),  # 百分比 100：不起限制作用，预算由上限决定
             (4096, 25, 0, (0, 1)),  # base 为 0 时至少 1（与 ST 的 `|| 1` 一致）
             (1000, 25, 0, (0, 1)),
             (32768, 0, 0, (28672, 287)),  # 百分比夹到 1
@@ -287,58 +280,6 @@ class TestBudgetBasisEndpoint:
             await config_router.get_worldbook_budget_basis(CHANNEL_KEY, _current_user=tenant_admin())
 
 
-class TestMigrationNotice:
-    async def test_only_the_platform_sees_and_acks_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(config, "WORLDBOOK_BUDGET_MIGRATION_NOTICE", ["全局：原 6000 字 → 上限 4800 token"])
-        saved: list[bool] = []
-        monkeypatch.setattr(core_config_module, "save_config", lambda: saved.append(True))
-
-        assert (await config_router.get_worldbook_budget_notice(_current_user=tenant_admin())).lines == []
-        assert (await config_router.get_worldbook_budget_notice(_current_user=platform_owner())).lines == [
-            "全局：原 6000 字 → 上限 4800 token",
-        ]
-
-        await config_router.ack_worldbook_budget_notice(_current_user=platform_owner(), _owner=platform_owner())
-
-        assert config.WORLDBOOK_BUDGET_MIGRATION_NOTICE == []
-        assert saved == [True]
-
-    @pytest.mark.parametrize("name", MIGRATION_KEYS)
-    def test_the_migration_keys_are_platform_only(self, name: str) -> None:
-        assert config_router._is_platform_only_config("system", name), name  # noqa: SLF001
-
-    async def test_tenant_reads_of_system_config_leave_them_out(
-        self,
-        model_group_db: None,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """迁移提示里是各实例、频道的会话键（带 QQ 号）：租户的系统配置列表里没有这两项，单项读按「不存在」"""
-        await DBTenant.create(id=1, name="acme", display_name="acme")
-        monkeypatch.setattr(config, "WORLDBOOK_BUDGET_MIGRATION_NOTICE", [NOTICE_LINE])
-        monkeypatch.setattr(config, "WORLDBOOK_BUDGET_MIGRATED", True)
-
-        items = await config_router.get_config_list(config_key="system", _current_user=tenant_admin())
-        keys = {item.key for item in items}
-        assert not keys & set(MIGRATION_KEYS)
-        assert "WORLDBOOK_BUDGET_CAP_TOKENS" in keys, "预算的两个旋钮租户照样看得到"
-        assert NOTICE_LINE not in str([item.value for item in items])
-        for name in MIGRATION_KEYS:
-            with pytest.raises(ConfigNotFoundError):
-                await config_router.get_config_item(config_key="system", item_key=name, _current_user=tenant_admin())
-
-    async def test_the_platform_still_reads_them(self, model_group_db: None, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(config, "WORLDBOOK_BUDGET_MIGRATION_NOTICE", [NOTICE_LINE])
-
-        items = await config_router.get_config_list(config_key="system", _current_user=platform_owner())
-        assert set(MIGRATION_KEYS) <= {item.key for item in items}
-        item = await config_router.get_config_item(
-            config_key="system",
-            item_key="WORLDBOOK_BUDGET_MIGRATION_NOTICE",
-            _current_user=platform_owner(),
-        )
-        assert item.value == [NOTICE_LINE]
-
-
 class TestConfigItems:
     def test_sliders_carry_their_bounds_and_markers(self) -> None:
         items = {item["key"]: item for item in ConfigService.get_config_list(CoreConfig())}
@@ -347,8 +288,6 @@ class TestConfigItems:
         assert (percent["minimum"], percent["maximum"], percent["slider"]) == (1, 100, True)
         cap = items["WORLDBOOK_BUDGET_CAP_TOKENS"]
         assert (cap["minimum"], cap["maximum"], cap["slider"], cap["zero_means_unlimited"]) == (0, 65536, True, True)
-        assert items["WORLDBOOK_MAX_CHARS"]["is_hidden"] is True
-        assert items["WORLDBOOK_BUDGET_MIGRATED"]["is_hidden"] is True
 
     @pytest.mark.parametrize(
         ("name", "credential"),

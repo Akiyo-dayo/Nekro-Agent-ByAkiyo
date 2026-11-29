@@ -35,7 +35,7 @@ import { PageTabs } from '../../components/common/NekroTabs'
 import OverviewTab from './tabs/OverviewTab'
 import SandboxTab from './tabs/SandboxTab'
 import CommTab from './tabs/CommTab'
-import MemoryTab from './tabs/MemoryTab'
+import WorkspaceMemoryPanel from '../../components/memory/WorkspaceMemoryPanel'
 import KnowledgeTab from './tabs/KnowledgeTab'
 import ExtensionsTab from './tabs/ExtensionsTab'
 import MCPTab from './tabs/MCPTab'
@@ -342,7 +342,7 @@ export default function WorkspaceDetailPage() {
               <CommTab workspace={workspace} prefill={commPrefill} ccRunning={ccWorking} />
             </Card>
           )}
-          {activeTab === 3 && <MemoryTab workspace={workspace} />}
+          {activeTab === 3 && <WorkspaceMemoryPanel workspace={workspace} />}
           {activeTab === 4 && <KnowledgeTab workspace={workspace} />}
           {activeTab === 5 && <ExtensionsTab workspace={workspace} onNavigateToComm={handleNavigateToComm} />}
           {activeTab === 6 && <MCPTab workspace={workspace} />}

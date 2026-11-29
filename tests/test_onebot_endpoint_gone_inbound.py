@@ -68,7 +68,17 @@ def inbound(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     async def get_preset() -> Any:
         return SimpleNamespace(name="人设名")
 
-    channel = SimpleNamespace(chat_key=CHAT_KEY, channel_name="测试群", adapter=adapter, get_preset=get_preset)
+    async def get_effective_config() -> Any:
+        # 忽略前缀按频道生效值判
+        return SimpleNamespace(AI_COMMAND_OUTPUT_PREFIX="", AI_IGNORED_PREFIXES=[])
+
+    channel = SimpleNamespace(
+        chat_key=CHAT_KEY,
+        channel_name="测试群",
+        adapter=adapter,
+        get_preset=get_preset,
+        get_effective_config=get_effective_config,
+    )
     collected: List[Any] = []
     log = _Logger()
 

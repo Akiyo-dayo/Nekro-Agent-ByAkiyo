@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import pytest
@@ -11,6 +12,7 @@ from nekro_agent.core.config import config
 from nekro_agent.models.db_adapter_instance import DBAdapterInstance
 from nekro_agent.models.db_chat_message import DBChatMessage
 from nekro_agent.models.db_mem_paragraph import DBMemParagraph
+from nekro_agent.schemas.chat_message import SELF_SENT_SENDER_ID, TOOL_RESULT_SENDER_ID
 from nekro_agent.services.memory import persons as persons_module
 from nekro_agent.services.memory.persons import (
     assign_participant_codes,
@@ -221,6 +223,97 @@ class TestResolvePrivateCounterpart:
             )
             is None
         )
+
+
+def _collect_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    warnings: list[str] = []
+
+    def fake_warning(message: str, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        warnings.append(message)
+
+    monkeypatch.setattr(persons_module.logger, "warning", fake_warning)
+    return warnings
+
+
+def _non_human_rows() -> list[DBChatMessage]:
+    """网页会话里常见的非人行：SYSTEM（落库时写的是整数 -1、账号 "0"）、工具结果、同账号其他程序"""
+    return [
+        DBChatMessage(sender_id=-1, platform_userid="0"),
+        _message(TOOL_RESULT_SENDER_ID, TOOL_RESULT_SENDER_ID),
+        _message(SELF_SENT_SENDER_ID, "web_bot"),
+    ]
+
+
+class TestNonHumanSenders:
+    """网页会话没有登记 Bot 账号，SYSTEM 与工具结果行曾被当成第二个人，反复报「多个非 Bot 账号」"""
+
+    async def test_human_accounts_skip_system_tool_results_and_self_sent(self, memory_db: None) -> None:
+        messages = [*_non_human_rows(), _message("web_user", "web_user")]
+
+        assert human_accounts(messages, bot_account=None) == ["web_user"]
+
+    async def test_private_batch_with_system_and_tool_results_has_one_counterpart(
+        self,
+        memory_db: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        warnings = _collect_warnings(monkeypatch)
+        batch = [_message("web_user", "web_user"), *_non_human_rows(), _message("-1", "")]
+
+        counterpart = await resolve_private_counterpart(
+            "web-default-private_1",
+            adapter_key="web",
+            instance_key="default",
+            batch=batch,
+        )
+
+        assert counterpart == "web_user"
+        assert warnings == []
+
+    async def test_two_real_humans_still_warn(self, memory_db: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        warnings = _collect_warnings(monkeypatch)
+        batch = [_message("u151", "u151"), *_non_human_rows(), _message("uxw", "uxw")]
+
+        counterpart = await resolve_private_counterpart(
+            "web-default-private_2",
+            adapter_key="web",
+            instance_key="default",
+            batch=batch,
+        )
+
+        assert counterpart is None
+        assert len(warnings) == 1
+        assert "多个" in warnings[0]
+        assert "count=2" in warnings[0]
+
+    async def test_fallback_query_skips_tool_result_rows(self, memory_db: None) -> None:
+        chat_key = "web-default-private_3"
+        await _stored_message(chat_key, sender_id="web_user", account="web_user", index=1)
+        await _stored_message(chat_key, sender_id=TOOL_RESULT_SENDER_ID, account=TOOL_RESULT_SENDER_ID, index=2)
+        await _stored_message(chat_key, sender_id="-1", account="0", index=3)
+
+        counterpart = await resolve_private_counterpart(
+            chat_key,
+            adapter_key="web",
+            instance_key="default",
+            batch=[],
+        )
+
+        assert counterpart == "web_user"
+
+    async def test_active_members_skip_tool_result_rows(self, memory_db: None) -> None:
+        persons_module.reset_member_cache()
+        chat_key = "web-default-group_4"
+        now = int(time.time())
+        await _stored_message(chat_key, sender_id="web_user", account="web_user", index=now)
+        await _stored_message(chat_key, sender_id=TOOL_RESULT_SENDER_ID, account=TOOL_RESULT_SENDER_ID, index=now + 1)
+        await _stored_message(chat_key, sender_id=SELF_SENT_SENDER_ID, account="web_bot", index=now + 2)
+
+        members = await persons_module.active_member_accounts(chat_key, days=1, bot_account=None)
+
+        assert members == frozenset({"web_user"})
+        persons_module.reset_member_cache()
 
 
 class TestPersonRows:

@@ -69,6 +69,7 @@ import { SimpleTooltip } from '../../components/common/ThemedTooltip'
 import { formatFullTime } from '../../utils/listTime'
 import PersonNotesSection from '../../components/worldbook/PersonNotesSection'
 import PersonMemorySection from '../../components/person/PersonMemorySection'
+import { usePersonStateProfiles } from '../../components/person/usePersonStateProfiles'
 import { useDeepLinkInstance, withDeepLinkInstance } from '../../hooks/useDeepLinkInstance'
 import { useInstanceScope } from '../../hooks/useInstanceScope'
 import { useNotification } from '../../hooks/useNotification'
@@ -81,7 +82,6 @@ import {
   type AffectionSortBy,
   type AffectionStageValue,
 } from '../../services/api/affection'
-import { stateTableApi } from '../../services/api/stateTable'
 import { statePath } from '../../router/routes'
 import { isNotFoundError } from '../../services/api/axios'
 
@@ -380,8 +380,9 @@ export default function AffectionPage() {
   /**
    * 「角色状态档案」入口
    *
-   * 状态插件按 (人设, 账号, 域) 存个人档案，好感这一行恰好带着这三项，所以先拿它换一个
-   * 档案编号。查不到（插件没启用、这个人还没写过状态）就是没有入口，不弹错误 ——
+   * 状态插件按 (人设, 账号, 域) 存个人档案，好感这一行恰好带着这三项。改用与人物卡同一个
+   * hook：一次问列表要这个人在当前实例下的全部档案，再按人设与实例组挑回这一行的那一份。
+   * 查不到（插件没启用、这个人还没写过状态）就是没有入口，不弹错误 ——
    * 一条本来就不存在的数据不该在打开好感详情时刷一个红条。
    */
   // 与角色状态页同一个口径：只有一个实例（顶栏没有切换器）时就用那一个
@@ -396,32 +397,19 @@ export default function AffectionPage() {
   )
 
   const affectionItem = detailQuery.data?.item
-  const personLookupQuery = useQuery({
-    queryKey: [
-      'state-table',
-      'person-lookup',
-      stateScope?.adapter_key,
-      stateScope?.instance_key,
-      affectionItem?.preset_id,
-      affectionItem?.platform_userid,
-      affectionItem?.domain_group_id,
-    ],
-    queryFn: () =>
-      stateTableApi.lookupPerson(stateScope!, {
-        preset_id: affectionItem!.preset_id,
-        uid: affectionItem!.platform_userid,
-        domain_group_id: affectionItem!.domain_group_id,
-      }),
-    enabled:
-      isScopeReady &&
-      stateScope !== null &&
-      detailId !== null &&
-      affectionItem !== undefined,
-    retry: false,
+  const stateProfiles = usePersonStateProfiles(stateScope, affectionItem?.platform_userid ?? '', {
+    presetId: affectionItem?.preset_id,
   })
-
-  // 404 与其它错误都落到 null：这一块只在真查到档案时才出现，不另报错
-  const stateProfileId = personLookupQuery.data?.id ?? null
+  const stateProfileId =
+    affectionItem === undefined
+      ? null
+      : (stateProfiles.profiles.find(
+          profile =>
+            profile.presetId === affectionItem.preset_id &&
+            profile.domainGroupId === affectionItem.domain_group_id
+        )?.id ?? null)
+  // 实例组那一行没有自己的实例（两列是空串），只能用当前作用域；其余用这一行自己的
+  const stateProfileInstance = affectionItem?.instance_key || stateScope?.instance_key || ''
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ['affection'] })
@@ -1408,7 +1396,14 @@ export default function AffectionPage() {
                   tone="secondary"
                   size="small"
                   startIcon={<AssignmentIndRoundedIcon />}
-                  onClick={() => navigate(statePath('people', { person: String(stateProfileId) }))}
+                  onClick={() =>
+                    navigate(
+                      withDeepLinkInstance(
+                        statePath('people', { person: String(stateProfileId) }),
+                        stateProfileInstance
+                      )
+                    )
+                  }
                 >
                   {tState('affection.openPerson')}
                 </ActionButton>

@@ -23,6 +23,7 @@ from nekro_agent.models.db_chat_message import DBChatMessage
 from nekro_agent.models.db_identity import DBIdentityAlias
 from nekro_agent.models.db_mem_paragraph import DBMemParagraph
 from nekro_agent.models.db_mem_paragraph_person import DBMemParagraphPerson
+from nekro_agent.schemas.chat_message import SELF_SENT_SENDER_ID, TOOL_RESULT_SENDER_ID
 
 if TYPE_CHECKING:  # pragma: no cover - 只在类型检查时需要，运行时延迟导入避免成环
     from nekro_agent.services.identity_scope import ScopeDomain
@@ -32,6 +33,11 @@ logger = get_sub_logger("memory.persons")
 # Bot 自己的发言在消息表里以这个 `sender_id` 记录。它与 `DBChatMessage` 的约定一致，
 # 集中定义在这里，避免沉淀侧与读取侧各写一个字面量。
 BOT_SENDER_ID = "-1"
+# 不是人发的消息，判「人」时一律跳过：Bot 与 SYSTEM 消息（`"-1"`）、工具结果行（`"-2"`，
+# `platform_userid` 也记成 `"-2"`）、同账号其他程序发的（`"-3"`）。与对话历史模板里判「人」的口径相同，
+# 常量取自 `schemas/chat_message`，不另写字面量。漏掉工具结果行时，网页会话的私聊批次里
+# 会多出一个「账号」，私聊对象就判不出来了。
+NON_HUMAN_SENDER_IDS = frozenset({BOT_SENDER_ID, TOOL_RESULT_SENDER_ID, SELF_SENT_SENDER_ID})
 # 不当作「本机其他 Bot」的实例状态：墓碑、归档、未认领（与 `services/unclaimed_dispatch.UNCLAIMED_STATUS`
 # 同值；不 import 那个模块，免得记忆层反过来依赖消息分发）
 _NOT_A_KNOWN_BOT_STATUSES = frozenset({TOMBSTONE_STATUS, "archived", "unclaimed"})
@@ -114,13 +120,15 @@ def human_accounts(
 ) -> list[str]:
     """按首次出现顺序返回这一批里的非 Bot 账号，已去重
 
-    排除四类行：Bot 自己的发言、没有账号或账号是纯空白的行、账号等于本实例 Bot 自己的行、
-    本机其他实例的 Bot 账号（`other_bots`）。返回的是账号本身（不是别名解析后的「人」）。
+    排除四类行：非人发送者（Bot 与 SYSTEM、工具结果、同账号其他程序，见 `NON_HUMAN_SENDER_IDS`）、
+    没有账号或账号是纯空白的行、账号等于本实例 Bot 自己的行、本机其他实例的 Bot 账号（`other_bots`）。
+    返回的是账号本身（不是别名解析后的「人」）。
     """
     seen: set[str] = set()
     accounts: list[str] = []
     for message in messages:
-        if message.sender_id == BOT_SENDER_ID:
+        # SYSTEM 消息落库时写的是整数 -1，内存里刚建的对象可能还没转成字符串
+        if str(message.sender_id) in NON_HUMAN_SENDER_IDS:
             continue
         account = (message.platform_userid or "").strip()
         if not account:
@@ -170,7 +178,7 @@ async def resolve_private_counterpart(
             )
             return None
 
-    query = DBChatMessage.filter(chat_key=chat_key).exclude(sender_id=BOT_SENDER_ID)
+    query = DBChatMessage.filter(chat_key=chat_key).exclude(sender_id__in=sorted(NON_HUMAN_SENDER_IDS))
     if bot_account is not None:
         query = query.exclude(platform_userid=bot_account)
 
@@ -273,7 +281,7 @@ async def active_member_accounts(
 ) -> frozenset[str]:
     """最近 ``days`` 天在这个频道发过言的非 Bot 账号
 
-    口径与 :func:`human_accounts` 相同：排除 Bot 自己的发言（``sender_id == -1``）、
+    口径与 :func:`human_accounts` 相同：排除非人发送者（``NON_HUMAN_SENDER_IDS``）、
     空账号、以及本实例 Bot 自己的号。按 `DBChatMessage.send_timestamp`（秒）往回推。
 
     这份**原始账号集合**允许进程内缓存 ``MEMBER_CACHE_TTL_SECONDS`` 秒。理由：它是一条
@@ -289,7 +297,7 @@ async def active_member_accounts(
     cutoff = int(time.time()) - int(days) * 86400
     rows = await (
         DBChatMessage.filter(chat_key=chat_key, send_timestamp__gte=cutoff)
-        .exclude(sender_id=BOT_SENDER_ID)
+        .exclude(sender_id__in=sorted(NON_HUMAN_SENDER_IDS))
         .distinct()
         .values_list("platform_userid", flat=True)
     )
@@ -335,6 +343,7 @@ async def expand_accounts(domain: "ScopeDomain", accounts: Iterable[str]) -> fro
 __all__ = [
     "BOT_SENDER_ID",
     "MEMBER_CACHE_TTL_SECONDS",
+    "NON_HUMAN_SENDER_IDS",
     "active_member_accounts",
     "assign_participant_codes",
     "build_paragraph_payload",

@@ -9,24 +9,26 @@ import { useNotification } from '../../hooks/useNotification'
 import { INPUT_VARIANTS } from '../../theme/variants'
 import {
   COGNITIVE_TYPES,
+  EPISODE_SORTS,
   KNOWLEDGE_TYPES,
   MEMORY_STATUS_FILTERS,
   ORDERS,
   ORIGIN_KINDS,
   PARTITIONS,
-  SORTS,
   type MemoryScopeParams,
-  type MemoryStatusFilter,
+  type MemorySort,
 } from '../../services/api/memory'
 import {
   DEFAULT_MEMORY_FILTERS,
   MEMORY_DOMAINS,
   MEMORY_SEARCH_MAX_LENGTH,
   type MemoryFilterState,
+  type MemoryFilterStatus,
   type MemorySensitiveFilter,
 } from './filters'
 import MoreFiltersPopover from './MoreFiltersPopover'
 import PersonFilterField from './PersonFilterField'
+import { channelOptionsOf } from './scopeLabels'
 import { useMemoryScopeOptions } from './useMemoryScopeOptions'
 
 /**
@@ -47,6 +49,7 @@ const ADVANCED_FIELDS: Array<keyof MemoryFilterState> = [
   'presetId',
   'originKind',
   'partition',
+  'workspaceId',
   'domain',
   'cognitiveType',
   'sensitive',
@@ -63,6 +66,14 @@ export interface ScopeFilterBarProps {
   /** 本标签页支持哪些筛选项 */
   fields: Array<keyof MemoryFilterState>
   scope: MemoryScopeParams
+  /** 排序下拉里有哪几项；不传是事件列表也认的那三项（「事件时间」只有段落列表有） */
+  sortValues?: readonly MemorySort[]
+  /** 状态下拉里有哪几项；不传是段落 / 事件的四态加「全部」（实体与关系只有正常 / 失活 / 全部） */
+  statusValues?: readonly MemoryFilterStatus[]
+  /** 搜索框的提示文字；不传是「搜索内容或摘要」 */
+  searchPlaceholder?: string
+  /** `fields` 里也不画的那几项：嵌进别的页面时，宿主已经定死了的那几维 */
+  hiddenFields?: readonly (keyof MemoryFilterState)[]
   /** 与筛选同一行、排在最左的前置控件（记忆条目的段落 / 事件切换） */
   leading?: ReactNode
   /** 与筛选同一行、排在右端的控件（段落列表的平铺 / 按人 / 按事件） */
@@ -81,6 +92,8 @@ function isFieldActive(value: MemoryFilterState, field: keyof MemoryFilterState)
       return value.presetId !== null
     case 'partition':
       return value.partition !== DEFAULT_MEMORY_FILTERS.partition
+    case 'workspaceId':
+      return value.workspaceId !== null
     case 'domain':
       return value.domain !== DEFAULT_MEMORY_FILTERS.domain
     case 'person':
@@ -130,6 +143,10 @@ export default function ScopeFilterBar({
   onChange,
   fields,
   scope,
+  sortValues = EPISODE_SORTS,
+  statusValues = MEMORY_STATUS_FILTERS,
+  searchPlaceholder,
+  hiddenFields,
   leading,
   trailing,
 }: ScopeFilterBarProps) {
@@ -145,25 +162,27 @@ export default function ScopeFilterBar({
     onChange({ ...value, ...patch, page: 1 })
   }
 
-  const showField = (field: keyof MemoryFilterState) =>
-    fields.includes(field) && (field !== 'domain' || Boolean(scope.instance_key))
+  const workspaces = options?.workspaces ?? []
+
+  const showField = (field: keyof MemoryFilterState) => {
+    if (!fields.includes(field) || hiddenFields?.includes(field)) return false
+    if (field === 'domain') return Boolean(scope.instance_key)
+    // 没有工作区可选时整个下拉不画；地址栏里已经带着一个时仍算在内，好让它出现在标签行里、能点掉
+    if (field === 'workspaceId') return workspaces.length > 0 || value.workspaceId !== null
+    return true
+  }
 
   const visibleAdvancedFields = ADVANCED_FIELDS.filter(showField)
   const activeAdvancedFields = visibleAdvancedFields.filter(field => isFieldActive(value, field))
   const activeAdvancedCount = activeAdvancedFields.length
 
-  const statusOptions = MEMORY_STATUS_FILTERS.map(status => ({
+  const statusOptions = statusValues.map(status => ({
     value: status,
     label: t(`status.${status}`),
   }))
 
-  const channelOptions = [
-    { value: '', label: t('filters.allChannels') },
-    ...(options?.channels ?? []).map(channel => ({
-      value: channel.chat_key,
-      label: channel.channel_name || channel.chat_key,
-    })),
-  ]
+  // 不同实例下的同名群在下拉里要分得开：撞名的项带上实例名
+  const channelOptions = [{ value: '', label: t('filters.allChannels') }, ...channelOptionsOf(options)]
 
   const presetOptions = [
     { value: '', label: t('filters.allPresets') },
@@ -177,6 +196,18 @@ export default function ScopeFilterBar({
     value: partition,
     label: t(`partition.${partition}`),
   }))
+
+  const workspaceLabel = (workspaceId: number) =>
+    workspaces.find(workspace => workspace.workspace_id === workspaceId)?.name ||
+    t('partition.workspaceWithId', { id: workspaceId })
+
+  const workspaceOptions = [
+    { value: '', label: t('filters.allWorkspaces') },
+    ...workspaces.map(workspace => ({
+      value: String(workspace.workspace_id),
+      label: workspace.name || t('partition.workspaceWithId', { id: workspace.workspace_id }),
+    })),
+  ]
 
   const domainOptions = MEMORY_DOMAINS.map(domain => ({
     value: domain,
@@ -211,7 +242,7 @@ export default function ScopeFilterBar({
     ...ORIGIN_KINDS.map(origin => ({ value: origin, label: t(`origin.${origin}`) })),
   ]
 
-  const sortOptions = SORTS.map(sort => ({ value: sort, label: t(`sort.${sort}`) }))
+  const sortOptions = sortValues.map(sort => ({ value: sort, label: t(`sort.${sort}`) }))
   const orderOptions = ORDERS.map(order => ({ value: order, label: t(`order.${order}`) }))
 
   const chipValue = (label: string, text: string) => t('filters.chipValue', { label, value: text })
@@ -235,6 +266,10 @@ export default function ScopeFilterBar({
         return value.partition !== DEFAULT_MEMORY_FILTERS.partition
           ? chipValue(t('filters.partition'), t(`partition.${value.partition}`))
           : null
+      case 'workspaceId':
+        return value.workspaceId === null
+          ? null
+          : chipValue(t('filters.workspace'), workspaceLabel(value.workspaceId))
       case 'domain':
         return value.domain !== DEFAULT_MEMORY_FILTERS.domain
           ? chipValue(t('filters.domain'), t(`domain.${value.domain}`))
@@ -282,6 +317,9 @@ export default function ScopeFilterBar({
       case 'partition':
         update({ partition: DEFAULT_MEMORY_FILTERS.partition })
         break
+      case 'workspaceId':
+        update({ workspaceId: null })
+        break
       case 'domain':
         update({ domain: DEFAULT_MEMORY_FILTERS.domain })
         break
@@ -318,6 +356,7 @@ export default function ScopeFilterBar({
       presetId: DEFAULT_MEMORY_FILTERS.presetId,
       originKind: DEFAULT_MEMORY_FILTERS.originKind,
       partition: DEFAULT_MEMORY_FILTERS.partition,
+      workspaceId: DEFAULT_MEMORY_FILTERS.workspaceId,
       domain: DEFAULT_MEMORY_FILTERS.domain,
       cognitiveType: DEFAULT_MEMORY_FILTERS.cognitiveType,
       sensitive: DEFAULT_MEMORY_FILTERS.sensitive,
@@ -369,7 +408,7 @@ export default function ScopeFilterBar({
             value={value.search}
             onChange={handleSearchChange}
             onClear={() => update({ search: '' })}
-            placeholder={t('filters.searchPlaceholder')}
+            placeholder={searchPlaceholder ?? t('filters.searchPlaceholder')}
             clearAriaLabel={t('filters.clearSearch')}
             fullWidth
           />
@@ -401,7 +440,7 @@ export default function ScopeFilterBar({
             label={t('filters.status')}
             value={value.status}
             options={statusOptions}
-            onChange={next => update({ status: next as MemoryStatusFilter })}
+            onChange={next => update({ status: next as MemoryFilterStatus })}
           />
         </FilterSlot>
       )}
@@ -472,6 +511,16 @@ export default function ScopeFilterBar({
             value={value.partition}
             options={partitionOptions}
             onChange={next => update({ partition: next as MemoryFilterState['partition'] })}
+          />
+        </AdvancedSlot>
+      )}
+      {showField('workspaceId') && workspaces.length > 0 && (
+        <AdvancedSlot>
+          <FilterSelect
+            label={t('filters.workspace')}
+            value={value.workspaceId === null ? '' : String(value.workspaceId)}
+            options={workspaceOptions}
+            onChange={next => update({ workspaceId: next === '' ? null : Number(next) })}
           />
         </AdvancedSlot>
       )}

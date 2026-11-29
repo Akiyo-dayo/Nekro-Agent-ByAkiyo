@@ -80,6 +80,10 @@ class WebAdapter(BaseAdapter[WebAdapterConfig]):
 
         本适配器没有独立的协议端，历史就是唯一的事实来源，所以这里自己落库并返回 `recorded=True`，
         让通用发送层跳过重复记录。
+
+        发送方要求不记录（`send_agent_message(record=False)`：一次性确认码、宿主的临时通知等）时
+        只实时推给前端、不落库，返回 `recorded=False`。否则这类消息会以 Bot 自己说过的话进入后续轮次
+        的上下文与记忆，与 OneBot 等适配器上 `record=False` 的行为不一致。代价是刷新页面后看不到它们。
         """
         if not request.segments:
             return PlatformSendResponse(success=False, error_message="消息内容为空")
@@ -89,16 +93,21 @@ class WebAdapter(BaseAdapter[WebAdapterConfig]):
         if not agent_messages:
             return PlatformSendResponse(success=False, error_message="消息内容为空")
 
-        response = PlatformSendResponse(success=True, message_id=message_id, recorded=True)
-        from nekro_agent.services.message_service import message_service
+        from contextlib import nullcontext
 
-        await message_service.push_bot_message(
-            request.chat_key,
-            agent_messages,
-            response,
-            ref_msg_id=request.ref_msg_id,
-            normalize_at_markup=False,
-        )
+        from nekro_agent.services.chat.universal_chat_service import current_send_records
+        from nekro_agent.services.message_service import bot_message_not_persisted, message_service
+
+        persist = current_send_records()
+        response = PlatformSendResponse(success=True, message_id=message_id, recorded=persist)
+        with nullcontext() if persist else bot_message_not_persisted():
+            await message_service.push_bot_message(
+                request.chat_key,
+                agent_messages,
+                response,
+                ref_msg_id=request.ref_msg_id,
+                normalize_at_markup=False,
+            )
 
         return response
 

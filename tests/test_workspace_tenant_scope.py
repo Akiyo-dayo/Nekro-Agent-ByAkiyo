@@ -36,7 +36,6 @@ from nekro_agent.models.db_workspace import DBWorkspace
 from nekro_agent.routers.workspaces import (
     bind_channel,
     get_bound_channels,
-    get_memory_detail,
     get_workspace,
     get_workspace_cc_preset,
     get_workspace_skills,
@@ -311,19 +310,29 @@ class TestSingleResourceDeniesWithNotFound:
             with pytest.raises(NotFoundError):
                 await endpoint(workspace_id=workspace_id, _current_user=acme_admin())
 
-    async def test_memory_endpoints_share_the_same_guard(self, db) -> None:  # noqa: ARG002
-        """记忆族的 9 个端点只经过 `_get_memory_target` 拿目标，守卫在那里统一生效
+    @pytest.mark.parametrize(
+        "endpoint_name",
+        [
+            "reset_workspace_memory",
+            "rebuild_workspace_memory",
+            "cancel_workspace_memory_rebuild_request",
+            "get_workspace_memory_rebuild_progress",
+            "prune_workspace_memory",
+            "aggregate_workspace_episodes_now",
+        ],
+    )
+    async def test_memory_maintenance_endpoints_reject_foreign_workspace(self, db, endpoint_name: str) -> None:  # noqa: ARG002
+        """整库维护的几个端点：先判归属，再看记忆系统开没开
 
-        它们此前连 `@require_role` 都没有，是这一族里最容易被漏掉的一批。
+        它们早先连 `@require_role` 都没有，是最容易被漏掉的一批。现在住在记忆管理路由里
+        （`/memory/maintenance/*`），守卫仍是工作区归属这一个，所以用这里的工作区布局来钉。
         """
+        from nekro_agent.routers import memory_admin
+
+        endpoint = getattr(memory_admin, endpoint_name)
         for workspace_id in await self.denied_ids():
             with pytest.raises(NotFoundError):
-                await get_memory_detail(
-                    workspace_id=workspace_id,
-                    memory_type="paragraph",
-                    memory_id=1,
-                    _current_user=acme_admin(),
-                )
+                await endpoint(workspace_id=workspace_id, _current_user=acme_admin())
 
     @pytest.mark.parametrize("identity", UNRESTRICTED_IDENTITIES)
     async def test_unrestricted_identity_reaches_every_workspace(self, db, identity) -> None:  # noqa: ARG002
@@ -612,10 +621,84 @@ class TestNoEndpointEscapesTheGuard:
             if route.endpoint.__name__ in PLATFORM_ONLY_ENDPOINTS:
                 continue
             source = inspect.getsource(inspect.unwrap(route.endpoint))
-            # `_get_memory_target` 是记忆族的统一入口，它内部第一句就是守卫
-            if "assert_workspace_accessible" not in source and "_get_memory_target" not in source:
+            if "assert_workspace_accessible" not in source:
                 missing.append(route.endpoint.__name__)
         assert missing == []
+
+    def test_no_memory_route_lives_here(self) -> None:
+        """记忆只有记忆管理路由那一套：看、改单条记忆与整库维护都在那里，按工作区做
+
+        两套并存时出过同一行在两个页面上改出不同结果的事；这里再长出记忆端点要先改这条用例。
+        """
+        memory_routes = sorted(route.path for route in _routes() if "/memory" in route.path)
+        assert memory_routes == []
+
+    def test_whole_library_maintenance_is_pinned_in_the_memory_router(self) -> None:
+        """按工作区的整库维护就这六个，每一个都先过工作区归属
+
+        按频道与按实例的重建是另外两组：前者先过频道归属，后者先过实例归属。
+        """
+        from nekro_agent.routers import memory_admin
+
+        everything = sorted(
+            (method, route.path, route.endpoint.__name__)
+            for route in memory_admin.router.routes
+            if "/maintenance/" in getattr(route, "path", "")
+            for method in getattr(route, "methods", None) or ()
+        )
+        by_channel = [item for item in everything if "/channel-rebuild" in item[1]]
+        by_instance = [item for item in everything if "/instance-rebuild" in item[1]]
+        maintenance = [
+            item for item in everything if "/channel-rebuild" not in item[1] and "/instance-rebuild" not in item[1]
+        ]
+        assert [(method, path) for method, path, _ in by_channel] == [
+            ("GET", "/memory/maintenance/channel-rebuild/estimate"),
+            ("GET", "/memory/maintenance/channel-rebuild/status"),
+            ("POST", "/memory/maintenance/channel-rebuild"),
+            ("POST", "/memory/maintenance/channel-rebuild/cancel"),
+        ]
+        for _, _, name in by_channel:
+            endpoint = getattr(memory_admin, name)
+            source = inspect.getsource(inspect.unwrap(endpoint))
+            assert "_load_visible_channel(_current_user, chat_key)" in source, name
+            # 归属判在最前面：它之前不能有别的调用把「功能没开」与「不是你的」区分开
+            assert source.index("_load_visible_channel(") < source.index("channel.chat_key"), name
+            assert _min_role_of(endpoint) is Role.Admin, name
+
+        assert [(method, path) for method, path, _ in by_instance] == [
+            ("GET", "/memory/maintenance/instance-rebuild/estimate"),
+            ("GET", "/memory/maintenance/instance-rebuild/status"),
+            ("POST", "/memory/maintenance/instance-rebuild"),
+            ("POST", "/memory/maintenance/instance-rebuild/cancel"),
+        ]
+        for _, _, name in by_instance:
+            endpoint = getattr(memory_admin, name)
+            source = inspect.getsource(inspect.unwrap(endpoint))
+            # 实例归属：租户对别家实例一律 404，与不存在的实例同一句
+            assert "assert_instance_accessible(_current_user, instance_key, adapter_key=adapter_key)" in source, name
+            if "ensure_memory_system_enabled(" in source:
+                # 发起时先判归属，再判功能开关：不能让「功能没开」泄漏「这个实例存不存在」
+                assert source.index("assert_instance_accessible(") < source.index("ensure_memory_system_enabled("), name
+            assert _min_role_of(endpoint) is Role.Admin, name
+
+        # 发起还要域分区开着，否则旧记忆清不掉却已经开始删
+        start_source = inspect.getsource(inspect.unwrap(memory_admin.start_instance_memory_rebuild))
+        assert "ensure_memory_system_enabled(MemoryOperation.REBUILD)" in start_source
+        assert "is_domain_scope_enabled()" in start_source
+
+        assert [(method, path) for method, path, _ in maintenance] == [
+            ("GET", "/memory/maintenance/rebuild/status"),
+            ("POST", "/memory/maintenance/episodes/aggregate"),
+            ("POST", "/memory/maintenance/prune"),
+            ("POST", "/memory/maintenance/rebuild"),
+            ("POST", "/memory/maintenance/rebuild/cancel"),
+            ("POST", "/memory/maintenance/reset"),
+        ]
+        for _, _, name in maintenance:
+            endpoint = getattr(memory_admin, name)
+            assert "_maintenance_workspace" in inspect.getsource(inspect.unwrap(endpoint)), name
+            assert _min_role_of(endpoint) is Role.Admin, name
+        assert "assert_workspace_accessible" in inspect.getsource(memory_admin._maintenance_workspace)  # noqa: SLF001
 
     def test_list_and_create_are_handled_explicitly(self) -> None:
         """两个不吃 `workspace_id` 的端点各有各的处置，不能靠上面那条覆盖"""

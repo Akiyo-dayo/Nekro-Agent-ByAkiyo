@@ -16,19 +16,33 @@
 - `(preset_id, card.update_time)` → 编译结果，规则真的改过（`update_time` 变了）就自然
   失效，不必等十秒。
 
-两个缓存都有上限，满了丢最早一半，避免长期运行后按频道数无限增长。
+两个缓存都有上限，满了丢最早一半，避免长期运行后按频道数无限增长。编译缓存里同一个所有者
+只留最新的一份：写入新键时先删掉同一所有者的旧键（段落开关一改 `update_time` 就变，旧的
+那份不会再被用到）。一条都编译不出来的结果也缓存（空的一份），免得每条消息都重编一遍。
+首次编译放在线程里做，同一个键同时只编一次，不让一份大的规则集卡住事件循环。
 
 ## 停用太慢的规则
 
 `regex` 的超时能掐断单次匹配，但一条每次都要超时的规则会让每条消息都白白花掉预算。
 同一条（人设, 规则序号）累计超时三次就在本进程停用，并把停用登记暴露给扩展页；
 管理员保存规则时 `forget_preset` 清掉登记，给这条规则一次重试的机会。
+
+## 角色扮演预设自带的规则
+
+导入的酒馆对话补全预设也可以带正则（转成同一种规则存在预设行上）。频道开着高级提示词
+槽位、并且选了一份预设时，这些规则同样对 Bot 发出的文字生效，排在卡片规则之前（酒馆里
+也是预设的脚本先跑、角色的后跑）。它们与卡片规则是两套：缓存键与停用登记里用
+**预设编号的相反数**当所有者（人设 ID 都是正数，不会撞上），所以扩展页的停用列表里
+不会出现它们。
 """
 
 from __future__ import annotations
 
+import asyncio
 import bisect
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Optional
@@ -38,8 +52,11 @@ from nekro_agent.core.logger import get_sub_logger
 from nekro_agent.models.db_chat_channel import DBChatChannel
 from nekro_agent.models.db_chat_message import DBChatMessage
 from nekro_agent.models.db_preset_card import DBPresetCard
+from nekro_agent.models.db_rp_preset import DBRpPreset
+from nekro_agent.schemas.chat_message import SELF_SENT_SENDER_ID, TOOL_RESULT_SENDER_ID
 
 from .cleanup import OUTPUT_REPLACE, CompiledRule, apply_compiled, compile_rules
+from .limits import MAX_CLEANUP_RULES
 from .macros import MacroContext, expand_macros, sanitize_user_name
 
 logger = get_sub_logger("tavern.cleanup_runtime")
@@ -51,6 +68,10 @@ logger = get_sub_logger("tavern.cleanup_runtime")
 MAX_CACHE_ENTRIES = 1024
 # 一条规则累计超时这么多次就在本进程停用。
 MAX_TIMEOUTS = 3
+
+# 不是人发的消息，取 `{{user}}` 时一律跳过：Bot 与 SYSTEM（`-1`）、不可信工具结果行（`-2`）、
+# 同账号其他程序发的（`-3`）。与对话历史、记忆里判「人」同一口径，常量取自 `schemas/chat_message`。
+NON_HUMAN_SENDER_IDS: tuple[str, ...] = ("-1", TOOL_RESULT_SENDER_ID, SELF_SENT_SENDER_ID)
 
 # 替换文字里出现这些记号才需要建宏上下文；建上下文要查一次最近发言人的昵称，
 # 绝大多数规则（状态栏清理之类）用不到，不该为它们多查一次库。
@@ -70,10 +91,18 @@ class RuleSet:
     preset_name: str
     nickname: str
     rule_names: dict[int, str]
+    # 宏上下文里用的人设 ID。卡片规则就是 `preset_id`；角色扮演预设的规则集 `preset_id`
+    # 是预设编号的相反数（只当缓存与停用登记的键），这里另记频道生效人设的 ID。
+    persona_id: Optional[int] = None
 
 
 # (人设 ID, 扩展行更新时间) → 编译结果。
 _compiled_cache: dict[tuple[int, Any], RuleSet] = {}
+# 正在线程里编译的键 → 那次编译；同一个键的并发请求等同一次结果。
+_inflight: dict[tuple[int, Any], asyncio.Future[RuleSet]] = {}
+# 清理预算用完、有规则被跳过时，按所有者限频记 WARNING：所有者 → 上次记的时刻（单调钟）。
+_budget_warned: dict[int, float] = {}
+_BUDGET_WARNING_INTERVAL_SECONDS = 600.0
 # (人设 ID, 规则序号) → 累计超时次数 / 停用时的规则名。
 _timeouts: dict[tuple[int, int], int] = {}
 _disabled: dict[tuple[int, int], str] = {}
@@ -86,10 +115,56 @@ def _drop_oldest_half(cache: dict[Any, Any]) -> None:
 
 
 def _store(cache: dict[Any, Any], key: Any, value: Any) -> None:
-    """写缓存并维持上限"""
+    """写缓存并维持上限
+
+    键是 `(所有者, 版本)` 的元组时，先删掉同一所有者的旧版本：每个人设 / 预设只留一份。
+    """
+    if isinstance(key, tuple) and key:
+        for stale in [old for old in cache if isinstance(old, tuple) and old[:1] == key[:1] and old != key]:
+            cache.pop(stale, None)
     if len(cache) >= MAX_CACHE_ENTRIES:
         _drop_oldest_half(cache)
     cache[key] = value
+
+
+async def _compiled_rule_set(
+    cache_key: tuple[int, Any],
+    raw_rules: list[Any],
+    make: Callable[[list[CompiledRule]], RuleSet],
+) -> RuleSet:
+    """取（必要时编译）一份规则集；编译在线程里做，同一个键并发时只编一次
+
+    编译一份几十条的规则要几十毫秒、超大的要几秒，放在事件循环里会让所有频道一起卡住。
+    结果（哪怕一条都没编出来）写进缓存。等待方被取消不影响编译本身（`shield`）。
+    """
+    cached = _compiled_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    task = _inflight.get(cache_key)
+    if task is None:
+
+        async def run() -> RuleSet:
+            try:
+                compiled = await asyncio.to_thread(compile_rules, raw_rules)
+                base = make(compiled)
+                _store(_compiled_cache, cache_key, base)
+                return base
+            finally:
+                _inflight.pop(cache_key, None)
+
+        task = asyncio.ensure_future(run())
+        _inflight[cache_key] = task
+    return await asyncio.shield(task)
+
+
+def _rule_names(raw_rules: list[Any], compiled: list[CompiledRule]) -> dict[int, str]:
+    """规则序号 → 名字，给停用与预算日志用"""
+    names: dict[int, str] = {}
+    for index in (rule.index for rule in compiled):
+        raw = raw_rules[index] if 0 <= index < len(raw_rules) else {}
+        name = raw.get("name") if isinstance(raw, dict) else ""
+        names[index] = name if isinstance(name, str) else ""
+    return names
 
 
 def _needs_expand(replace_text: str) -> bool:
@@ -97,24 +172,43 @@ def _needs_expand(replace_text: str) -> bool:
     return "{{" in replace_text or _MACRO_MARK.search(replace_text) is not None
 
 
-async def _latest_user_name(chat_key: str) -> str:
-    """取这个频道最近一条非 Bot 消息的昵称，清洗后作为 `{{user}}`"""
+def _uses_macros(rules: RuleSet) -> bool:
+    """有没有规则会输出带宏的替换文字；「只留正文」「整段删掉」不输出替换文字，不算"""
+    return any(rule.mode == OUTPUT_REPLACE and _needs_expand(rule.replace) for rule in rules.compiled)
+
+
+async def latest_human_nickname(chat_key: str) -> str:
+    """这个频道最近一条真人消息的昵称（未清洗）；没有就是空串
+
+    `{{user}}` 指的是人，所以跳过所有非人发送者：Bot 与 SYSTEM、不可信工具结果行、
+    同账号其他程序发的（见 `NON_HUMAN_SENDER_IDS`）。只排除 Bot 时，推送开的回合
+    （定时提醒、后台结果、邮件通知等）最新一行正是工具结果行，`{{user}}` 会被展开成
+    它的占位发送者名。提示词与发送清理两侧共用这一份判据。
+    """
     latest = (
         await DBChatMessage.filter(chat_key=chat_key)
-        .exclude(sender_id="-1")
+        .exclude(sender_id__in=list(NON_HUMAN_SENDER_IDS))
         .order_by("-id")
         .first()
     )
-    nickname = str(latest.sender_nickname or "").strip() if latest is not None else ""
-    return sanitize_user_name(nickname or None)
+    return str(latest.sender_nickname or "").strip() if latest is not None else ""
 
 
-async def _resolve_preset(chat_key: str) -> Optional[tuple[int, str]]:
-    """查频道的生效人设；频道不存在时返回 `None`，内置人设按 ID 0 返回"""
-    channel = await DBChatChannel.filter(chat_key=chat_key).order_by("id").first()
-    if channel is None:
-        return None
-    preset = await channel.get_preset()
+async def _latest_user_name(chat_key: str) -> str:
+    """取这个频道最近一条真人消息的昵称，清洗后作为 `{{user}}`"""
+    return sanitize_user_name(await latest_human_nickname(chat_key) or None)
+
+
+async def _resolve_preset(chat_key: str, preset: Any = None) -> Optional[tuple[int, str]]:
+    """查频道的生效人设；频道不存在时返回 `None`，内置人设按 ID 0 返回
+
+    `preset` 只在客串说话的那一轮给（客串的人设行，来自 `services/persona_stage.py`），直接用它。
+    """
+    if preset is None:
+        channel = await DBChatChannel.filter(chat_key=chat_key).order_by("id").first()
+        if channel is None:
+            return None
+        preset = await channel.get_preset()
     preset_id = getattr(preset, "id", None)
     name = str(getattr(preset, "name", "") or "")
     if not isinstance(preset_id, int) or preset_id <= 0:
@@ -134,18 +228,19 @@ def _active_rules(rules: RuleSet) -> Optional[RuleSet]:
     return replace(rules, compiled=active)
 
 
-async def rules_for_chat(chat_key: str) -> Optional[RuleSet]:
+async def rules_for_chat(chat_key: str, *, preset: Any = None) -> Optional[RuleSet]:
     """取这个频道当前生效人设的清理规则；不需要清理时返回 `None`
 
     闸关、频道不存在、没扩展行、没启用规则都返回 `None`，调用方据此一个字都不改。
     任何异常都吞掉并记 WARNING：清理是附加步骤，不能拦住发送。
+    `preset` 只在客串说话的那一轮给：按客串的人设卡取规则。
     """
     # 回滚闸是全局项、不可覆盖；关着时一次表都不查。
     if not bool(global_config.TAVERN_COMPAT_ENABLED):
         return None
 
     try:
-        resolved = await _resolve_preset(chat_key)
+        resolved = await _resolve_preset(chat_key, preset)
         if resolved is None:
             return None
         preset_id, preset_name = resolved
@@ -161,30 +256,92 @@ async def rules_for_chat(chat_key: str) -> Optional[RuleSet]:
         if not raw_rules:
             return None
 
-        cache_key = (preset_id, card.update_time)
-        base = _compiled_cache.get(cache_key)
-        if base is None:
-            compiled = compile_rules(raw_rules)
-            if not compiled:
-                return None
-            names: dict[int, str] = {}
-            for index in (rule.index for rule in compiled):
-                raw = raw_rules[index] if 0 <= index < len(raw_rules) else {}
-                name = raw.get("name") if isinstance(raw, dict) else ""
-                names[index] = name if isinstance(name, str) else ""
-            nickname = str(card.nickname or "") if card.nickname else ""
-            base = RuleSet(
+        nickname = str(card.nickname or "") if card.nickname else ""
+
+        def make(compiled: list[CompiledRule]) -> RuleSet:
+            return RuleSet(
                 preset_id=preset_id,
                 compiled=tuple(compiled),
                 preset_name=preset_name,
                 nickname=nickname,
-                rule_names=names,
+                rule_names=_rule_names(raw_rules, compiled),
             )
-            _store(_compiled_cache, cache_key, base)
 
+        base = await _compiled_rule_set((preset_id, card.update_time), raw_rules, make)
+        if not base.compiled:
+            return None
         return _active_rules(base)
     except Exception as error:  # noqa: BLE001 - 清理取规则失败不能让发送挂掉
         logger.warning(f"读取酒馆清理规则失败，本次不清理: chat_key={chat_key}, error={error!r}")
+        return None
+
+
+async def rp_rules_for_chat(chat_key: str, *, preset: Any = None) -> Optional[RuleSet]:
+    """取这个频道选用的角色扮演预设自带的清理规则；用不上时返回 `None`
+
+    判据与提示词那一侧相同：酒馆兼容的闸开着、频道生效配置里高级提示词槽位开着、选了
+    预设、预设存在且归属是「全局 / 本实例」。任何一条不满足、预设没带可用的规则、或者
+    出错，都返回 `None`（出错记 WARNING）：清理是附加步骤，不能拦住发送。
+    """
+    if not bool(global_config.TAVERN_COMPAT_ENABLED):
+        return None
+    try:
+        channel = await DBChatChannel.filter(chat_key=chat_key).order_by("id").first()
+        if channel is None:
+            return None
+        effective = await channel.get_effective_config()
+        if not bool(getattr(effective, "PROMPT_ADVANCED_SLOTS_ENABLED", False)):
+            return None
+        try:
+            rp_preset_id = int(getattr(effective, "PROMPT_RP_PRESET_ID", 0) or 0)
+        except (TypeError, ValueError):
+            rp_preset_id = 0
+        if rp_preset_id <= 0:
+            return None
+        row = await DBRpPreset.filter(id=rp_preset_id).first()
+        if row is None or row.owner_instance_key not in ("", channel.instance_key):
+            return None
+        # 条数与人设卡同一个上限：导入时已经截过，这里再截一次，挡住升级前导入的超大预设。
+        raw_rules = (row.regex_rules if isinstance(row.regex_rules, list) else [])[:MAX_CLEANUP_RULES]
+        if not raw_rules:
+            return None
+
+        owner = -rp_preset_id
+
+        def make(compiled: list[CompiledRule]) -> RuleSet:
+            return RuleSet(
+                preset_id=owner,
+                compiled=tuple(compiled),
+                preset_name="",
+                nickname="",
+                rule_names=_rule_names(raw_rules, compiled),
+            )
+
+        base = await _compiled_rule_set((owner, row.update_time), raw_rules, make)
+        if not base.compiled:
+            return None
+        active = _active_rules(base)
+        if active is None:
+            return None
+        # `{{char}}` 与卡片规则、提示词同一个取法：卡片昵称优先，没有才用人设名。编译结果按
+        # 预设缓存，人设名与昵称每次现取；客串那一轮给了 `preset`（客串的人设）就用她的。
+        # 预设本身仍是频道那一份。昵称只在有规则要展开宏时才查（多数规则用不到）。
+        if preset is None:
+            preset = await channel.get_preset()
+        persona_id = getattr(preset, "id", None)
+        persona_id = persona_id if isinstance(persona_id, int) and persona_id > 0 else 0
+        nickname = ""
+        if persona_id > 0 and _uses_macros(active):
+            card = await DBPresetCard.get_or_none(preset_id=persona_id)
+            nickname = str(card.nickname or "") if card is not None and card.nickname else ""
+        return replace(
+            active,
+            preset_name=str(getattr(preset, "name", "") or ""),
+            nickname=nickname,
+            persona_id=persona_id,
+        )
+    except Exception as error:  # noqa: BLE001 - 取规则失败不能让发送挂掉
+        logger.warning(f"读取角色扮演预设的清理规则失败，本次不用: chat_key={chat_key}, error={error!r}")
         return None
 
 
@@ -213,14 +370,14 @@ async def apply_cleanup(chat_key: str, text: str, rules: RuleSet) -> str:
     try:
         expand = _identity
         # 「只留正文」「整段删掉」不输出替换文字，替换文字里的宏用不上，不为它们查昵称。
-        if any(rule.mode == OUTPUT_REPLACE and _needs_expand(rule.replace) for rule in rules.compiled):
+        if _uses_macros(rules):
             macro = MacroContext(
                 char_name=rules.nickname or rules.preset_name,
                 user_name=await _latest_user_name(chat_key),
                 now=datetime.now(),
                 lang=str(global_config.SYSTEM_LANG),
                 chat_key=chat_key,
-                preset_id=rules.preset_id,
+                preset_id=rules.preset_id if rules.persona_id is None else rules.persona_id,
                 text_kind="cleanup",
             )
             expand = lambda value: expand_macros(value, macro).text  # noqa: E731 - 只在这里用一次
@@ -233,17 +390,37 @@ async def apply_cleanup(chat_key: str, text: str, rules: RuleSet) -> str:
             budget_seconds=0.1,
         )
         _account_timeouts(rules, result.timed_out)
-        for index in result.skipped_by_budget:
-            logger.debug(
-                f"清理预算用完，跳过规则: preset_id={rules.preset_id}, rule_index={index}, "
-                f"name={rules.rule_names.get(index, '')}",
-            )
+        if result.skipped_by_budget:
+            _report_budget_skips(rules, list(result.skipped_by_budget))
         return result.text
     except Exception as error:  # noqa: BLE001 - 发送不能因为清理挂掉
         logger.warning(
             f"酒馆输出清理失败，原文照发: chat_key={chat_key}, preset_id={rules.preset_id}, error={error!r}",
         )
         return text
+
+
+def _report_budget_skips(rules: RuleSet, skipped: list[int]) -> None:
+    """预算用完、后面的规则没跑：逐条记 DEBUG，同一个所有者十分钟内另记一条 WARNING
+
+    跳过的规则这条消息上等于不存在；只记 DEBUG 的话运维看不出「规则太多、排在后面的从不生效」。
+    """
+    for index in skipped:
+        logger.debug(
+            f"清理预算用完，跳过规则: preset_id={rules.preset_id}, rule_index={index}, "
+            f"name={rules.rule_names.get(index, '')}",
+        )
+    now = time.monotonic()
+    last = _budget_warned.get(rules.preset_id)
+    if last is not None and now - last < _BUDGET_WARNING_INTERVAL_SECONDS:
+        return
+    if len(_budget_warned) >= MAX_CACHE_ENTRIES:
+        _drop_oldest_half(_budget_warned)
+    _budget_warned[rules.preset_id] = now
+    logger.warning(
+        f"清理预算用完，这条消息跳过了 {len(skipped)} 条规则（共 {len(rules.compiled)} 条）: "
+        f"preset_id={rules.preset_id}。规则太多或太慢时排在后面的不会生效，请精简规则",
+    )
 
 
 def _identity(text: str) -> str:
@@ -512,14 +689,15 @@ def needs_card_mode(stripped: str) -> bool:
     return any(head.group(1) != "/" for head in _TAG_HEAD.finditer(stripped))
 
 
-async def is_card_preset_chat(chat_key: str) -> bool:
+async def is_card_preset_chat(chat_key: str, *, preset: Any = None) -> bool:
     """这个频道的生效人设是不是从酒馆卡导入的（扩展行上记着卡片版本）
 
     只看「有没有扩展行」不够：管理员在任何人设的扩展页里存过一次（比如只加了一段预填），
     就会建出一行 `card_spec` 为空的扩展行。查不到或出错按不是处理。
+    `preset` 只在客串说话的那一轮给：按客串的人设判。
     """
     try:
-        resolved = await _resolve_preset(chat_key)
+        resolved = await _resolve_preset(chat_key, preset)
         if resolved is None or resolved[0] <= 0:
             return False
         return await DBPresetCard.filter(preset_id=resolved[0]).exclude(card_spec="").exists()
@@ -559,6 +737,7 @@ __all__ = [
     "is_card_preset_chat",
     "mask_reasoning_regions",
     "needs_card_mode",
+    "rp_rules_for_chat",
     "rules_for_chat",
     "strip_variable_markup",
 ]

@@ -35,6 +35,7 @@
   "status": {
     "all": "All statuses",
     "active": "Active",
+    "inactive": "Inactive",
     "quarantined": "Quarantined",
     "deleted": "Deleted",
     "pruned": "Pruned",
@@ -74,6 +75,7 @@
   "sort": {
     "create_time": "Created",
     "update_time": "Updated",
+    "event_time": "Event time",
     "blocked_round_hits": "Blocked rounds"
   },
   "order": {
@@ -86,6 +88,8 @@
   },
   "filters": {
     "searchPlaceholder": "Search content or summary",
+    "searchEntityPlaceholder": "Search names",
+    "searchRelationPlaceholder": "Search predicates",
     "clearSearch": "Clear search",
     "searchTooLong": "Search is limited to {{max}} characters; the rest was trimmed.",
     "status": "Status",
@@ -95,6 +99,8 @@
     "allPresets": "All presets",
     "all": "All",
     "partition": "Partition",
+    "workspace": "Workspace",
+    "allWorkspaces": "All workspaces",
     "domain": "Domain",
     "person": "Person",
     "personPlaceholder": "Name, call name or account",
@@ -129,11 +135,29 @@
     "type": "Type",
     "quarantineReason": "Reason",
     "quarantinedAt": "Quarantined",
-    "actions": "Actions"
+    "actions": "Actions",
+    "name": "Name",
+    "appearances": "Appearances",
+    "relation": "Subject → predicate → object",
+    "effectiveWeight": "Effective weight",
+    "updatedAt": "Updated"
   },
   "detail": {
     "title": "Paragraph details",
     "episodeTitle": "Episode details",
+    "entityTitle": "Entity details",
+    "relationTitle": "Relation details",
+    "limitedNote": "This memory is not in one of your instances. Only its own content is shown, and fewer actions are available.",
+    "subject": "Subject",
+    "predicate": "Predicate",
+    "object": "Object",
+    "effectiveWeight": "Effective weight",
+    "sourceParagraph": "Source paragraph",
+    "entityName": "Name",
+    "canonicalName": "Canonical name",
+    "entityType": "Type",
+    "aliases": "Aliases",
+    "appearances": "Appearances",
     "content": "Content",
     "summary": "Summary",
     "persons": "People",
@@ -152,6 +176,8 @@
     "titleField": "Title",
     "narrativeSummary": "Narrative summary",
     "timeRange": "Time range",
+    "participants": "Participants",
+    "timeline": "Paragraph timeline",
     "openAffection": "Open affection details",
     "milestoneRecordNotFound": "The affection record this milestone belongs to is not visible or no longer exists."
   },
@@ -169,6 +195,7 @@
     "save": "Save changes",
     "saveSuccess": "Saved",
     "deleteSuccess": "Moved to Deleted",
+    "deactivateSuccess": "Marked inactive",
     "freezeSuccess": "Frozen",
     "unfreezeSuccess": "Unfrozen",
     "protectSuccess": "Protected",
@@ -448,6 +475,7 @@
       "similarityHint": "Vector similarity between this memory and the conversation excerpt at the time",
       "memoryJudgeModel": "Model filter: {{pool}} candidates, {{kept}} kept",
       "memoryJudgeFallback": "Model filter failed; this round fell back to similarity",
+      "memoryJudgePaused": "The filter model kept failing and is paused (circuit breaker); this round did not call it and fell back to similarity. It resumes as soon as its model group or the filter timeout is changed",
       "chars": "Chars",
       "renders": "Renders",
       "actions": "Actions",
@@ -457,11 +485,249 @@
       "deleteSuccess": "Moved to Deleted"
     }
   },
+  "workspacePanel": {
+    "views": {
+      "graph": "Graph",
+      "items": "Items",
+      "quarantine": "Quarantine"
+    },
+    "stats": {
+      "paragraph": "Paragraphs {{value}}",
+      "episode": "Events {{value}}",
+      "entity": "Entities {{value}}",
+      "relation": "Relations {{value}}"
+    },
+    "moreActions": "More actions",
+    "emptyNote": "This workspace has no memories yet. Memories consolidated from chats are on the Memory page, by instance or channel.",
+    "disabled": {
+      "message": "The memory system is off. Existing memories can still be viewed, but nothing new is consolidated or injected.",
+      "action": "Enable it",
+      "settingsCategory": "Memory System"
+    },
+    "menu": {
+      "prune": {
+        "title": "Prune low-value memories",
+        "desc": "Removes low-value paragraphs, relations and some orphaned entities to slim down and cut noise."
+      },
+      "rebuild": {
+        "title": "Clear and rebuild",
+        "desc": "Clears this workspace's structured memory and rebuilds it from the CC communication log. Memory domains are off by default: then the bound channels' chat memory lives in the workspace and is cleared and reconsolidated from chat history too. With domains on, chat memory in the domains is left alone, but older chat memory consolidated into the workspace before domains were turned on is cleared as well and not reconsolidated."
+      },
+      "cancelRebuild": {
+        "title": "Cancel the running rebuild",
+        "desc": "Asks the running rebuild to stop safely; what it has already done is not rolled back."
+      },
+      "reset": {
+        "title": "Clear structured memory",
+        "desc": "Deletes every paragraph, entity, relation, reinforcement log and vector of this workspace."
+      }
+    },
+    "confirm": {
+      "execute": "Confirm",
+      "prune": {
+        "title": "Prune low-value memories?",
+        "body": "Low-value paragraphs, relations and some orphaned entities are deleted by threshold, to reduce noise and keep the store from growing.",
+        "risk": "Medium risk. It does not clear all memory, but it does remove some weak-signal content."
+      },
+      "rebuild": {
+        "title": "Clear and rebuild?",
+        "body": "This clears the structured memory of this workspace and rebuilds it from the CC communication log. Memory domains are off by default (check the actual switch in Settings). With domains off, the memories the bound channels consolidated from chat live in the workspace, so they are cleared and reconsolidated from the chat history within the lookback window. With domains on, chat memory in the domains is not cleared and its consolidation cursors are left as they are; rebuild that on the Memory page by channel or instance. Older chat memory consolidated into this workspace before domains were turned on (or before an upgrade) is still cleared, and this rebuild does not reconsolidate it; the part within the lookback window can be restored afterwards by rebuilding the channel on the Memory page (it is written to the domain).",
+        "risk": "High risk and slow: replaying delegation logs calls the embedding model, and with domains off the chat history is reconsolidated too, using quota in proportion to the chat volume. Chat messages and delegation logs are kept."
+      },
+      "reset": {
+        "title": "Clear structured memory?",
+        "body": "This deletes all structured memory of this workspace: paragraphs, entities, relations, reinforcement logs and the vector index.",
+        "risk": "High risk. This is not a view reset; it is close to wiping the store. Chat messages are kept, but the existing structured memory is removed as a whole."
+      }
+    },
+    "messages": {
+      "resetSuccess": "Structured memory cleared",
+      "resetFailed": "Failed to clear structured memory",
+      "rebuildStarted": "Memory rebuild started",
+      "rebuildReused": "A rebuild is already running; showing that one",
+      "rebuildFailed": "Failed to start the memory rebuild",
+      "cancelRequested": "Asked the memory rebuild to stop",
+      "cancelFailed": "Failed to cancel the memory rebuild",
+      "pruneSuccess": "Pruned {{paragraphs}} paragraphs, {{relations}} relations and {{entities}} entities",
+      "pruneFailed": "Failed to prune low-value memories"
+    },
+    "rebuild": {
+      "status": {
+        "failed": "Rebuild failed",
+        "cancelling": "Cancelling",
+        "stalled": "Rebuild interrupted",
+        "running": "Rebuilding",
+        "completed": "Rebuild finished",
+        "idle": "Idle"
+      },
+      "channels": "{{done}}/{{total}} channels",
+      "channelsSkipped": "Bound channels were not rebuilt this time (rebuild them on the Memory page by channel or instance)",
+      "progress": "Overall {{percent}}%",
+      "processed": "{{value}} messages processed",
+      "phase": "Phase {{phase}}",
+      "currentChannel": "Current channel {{chatKey}}",
+      "cutoff": "From {{time}}",
+      "startedAt": "Started {{time}}",
+      "channelDone": "Done"
+    }
+  },
+  "channelRebuild": {
+    "button": "Rebuild channel memory",
+    "runningHint": "This channel's memory is being rebuilt",
+    "title": "Rebuild channel memory",
+    "countValue": "{{value}}",
+    "estimate": {
+      "messageCount": "Messages to replay",
+      "estimatedCalls": "Model calls",
+      "estimatedCallsValue": "About {{value}}",
+      "cutoff": "Look back to",
+      "cutoffUnlimited": "No limit",
+      "empty": "There are no messages in the look-back range; after the rebuild this channel's memory will be empty."
+    },
+    "description": "This clears what this channel has consolidated under its current preset and under \"Default preset\", then consolidates it again from the chat history under the current preset. Memories under other presets are kept; if the channel has switched presets, conversations from the old preset's time are consolidated once more under the current preset. Relationship milestones are kept; the chat history itself is not touched.",
+    "risk": "Consolidating again calls the model, uses quota for about the number of calls above (including one trial call before the old memory is cleared: if that call fails, nothing is deleted), and can take a long time. Meanwhile this channel stops consolidating new memories. If the service restarts midway, the memory is left half rebuilt and the rebuild has to be run again.",
+    "domainScopeDisabled": "Memory domains are off, so a single channel cannot be rebuilt. Turn on \"Enable Memory Domain Partition\" under Memory System in the system settings (set by the platform operator).",
+    "chatMemoryDisabled": "Chat memory is off for this channel: a rebuild would only delete the old memory and write nothing back, so it cannot be started. Turn on chat memory in the channel settings first; to just clear the old memory, use delete / cleanup instead.",
+    "skippedWarning": "{{count}} batches were skipped by consolidation (latest reason: {{reason}}), so those messages produced no memories. Check the cause and rebuild again if needed.",
+    "probeFailedKept": "The trial call to the consolidation model failed before anything was cleared, so the old memory is kept as is. Rebuild again once the model is back.",
+    "statusUnavailableHint": "Rebuild progress is unavailable right now; open it to see why, retry or cancel",
+    "skipReasons": {
+      "parse_failed": "The model reply could not be parsed into memories",
+      "content_blocked": "The request was blocked by a content policy",
+      "provider_refusal": "The model refused",
+      "memory_disabled": "Chat memory is off for this channel",
+      "channel_missing": "The channel was not found",
+      "domain_scope_disabled": "Memory domains are off"
+    },
+    "start": "Start rebuild",
+    "cancel": "Cancel rebuild",
+    "restart": "Rebuild again",
+    "progress": {
+      "replayed": "Messages replayed",
+      "replayedValue": "{{done}} / {{total}}",
+      "deleted": "Old paragraphs cleared",
+      "created": "New paragraphs written",
+      "skippedBatches": "Skipped by consolidation",
+      "skippedBatchesValue": "{{value}} batches",
+      "startedAt": "Started",
+      "finishedAt": "Finished",
+      "cancelling": "Cancelling; it stops once the current batch is done."
+    },
+    "result": {
+      "running": "Rebuilding",
+      "completed": "Rebuild finished",
+      "failed": "Rebuild failed",
+      "cancelled": "Cancelled"
+    },
+    "messages": {
+      "startFailed": "Failed to start the rebuild",
+      "cancelFailed": "Failed to cancel the rebuild"
+    }
+  },
+  "dedup": {
+    "button": "Clean near-duplicates",
+    "title": "Clean near-duplicates",
+    "threshold": {
+      "label": "Similarity threshold"
+    },
+    "scanned": "Scanned {{scanned}} items, found {{pairs}} pairs",
+    "truncated": "This channel has too many memories; only the latest 300 per group were scanned. Scan again after cleaning.",
+    "empty": "No near-duplicates found.",
+    "domainScopeDisabled": "Memory domains are off: chat memory still lives in the workspace partition, while near-duplicate cleanup only looks at domain memory, so a scan cannot find anything yet. Turn on \"Enable Memory Domain Partition\" under Memory System in the system settings (set by the platform operator).",
+    "keep": "Keep",
+    "drop": "Quarantine",
+    "score": "Similarity",
+    "selectPair": "Select this pair (similarity {{score}})",
+    "apply": "Quarantine the selected {{count}}",
+    "applying": "Quarantining…",
+    "confirmTitle": "Confirm quarantining near-duplicates",
+    "confirmBody": "{{count}} selected memories will be moved to quarantine and can be restored later.",
+    "confirmAction": "Quarantine {{count}}",
+    "applied": "Quarantined {{applied}}; you can restore them from the quarantine (skipped {{skipped}} pairs)",
+    "applyFailed": "Failed to quarantine near-duplicates",
+    "flags": {
+      "protected": "Protected",
+      "frozen": "Frozen"
+    }
+  },
+  "instanceRebuild": {
+    "button": "Rebuild instance memory",
+    "runningHint": "This instance's memory is being rebuilt",
+    "domainScopeDisabled": "Memory domains are off, so an instance cannot be rebuilt. Turn on \"Enable Memory Domain Partition\" under Memory System in the system settings (set by the platform operator).",
+    "title": "Rebuild instance memory",
+    "countValue": "{{value}}",
+    "estimate": {
+      "channels": "Channels",
+      "rebuildChannels": "Channels to rebuild",
+      "skipChannels": "Channels to skip",
+      "messageCount": "Messages to replay",
+      "estimatedCalls": "Model calls",
+      "estimatedCallsValue": "About {{value}}"
+    },
+    "description": "It clears, one by one, the chat memory that {{channels}} channels under this instance hold under their current preset and under \"Default preset\", and consolidates it again from the chat history under the current preset. Memories under other presets are kept; if a channel has switched presets, conversations from the old preset's time are consolidated once more under the current preset. Relationship milestones are kept. {{skipped}} channels are skipped (memory off or no messages).",
+    "modelUnavailable": "Channels that did not start keep their memory as is, and channels already rebuilt are unaffected. Check the consolidation model (key, quota, relay) first, then rebuild again once it is back.",
+    "statusUnavailableHint": "Rebuild progress is unavailable right now; open it to see why, retry or cancel",
+    "risk": "Consolidating again calls the model, uses quota for about the number of calls above (this includes one trial call per channel before its old memory is cleared: if that call fails, nothing in that channel is deleted and later channels do not start), and can take a long time. A process restart interrupts it: rebuilt channels are unaffected and the rest stay as they are.",
+    "start": "Start rebuild",
+    "cancel": "Cancel rebuild",
+    "restart": "Rebuild again",
+    "progress": {
+      "channels": "Channel progress",
+      "channelsValue": "{{done}} / {{total}}",
+      "skipped": "Skipped",
+      "failed": "Failed",
+      "notStarted": "Not started",
+      "processed": "Messages replayed",
+      "deleted": "Old paragraphs cleared",
+      "created": "New paragraphs written",
+      "startedAt": "Started",
+      "finishedAt": "Finished",
+      "currentChannel": "Current channel {{chatKey}}",
+      "cancelling": "Cancelling; the current channel stops between batches and later channels will not start.",
+      "skippedDetail": "Skipped channels"
+    },
+    "result": {
+      "running": "Rebuilding",
+      "completed": "Rebuild finished",
+      "failed": "Rebuild failed",
+      "cancelled": "Cancelled"
+    },
+    "skipReasons": {
+      "memory_disabled": "Chat memory is off",
+      "rebuild_running": "Being rebuilt with its workspace",
+      "channel_rebuild_running": "Being rebuilt by channel",
+      "no_messages": "No messages in the look-back range"
+    },
+    "messages": {
+      "startFailed": "Failed to start the rebuild",
+      "cancelFailed": "Failed to cancel the rebuild"
+    }
+  },
+  "channelMemory": {
+    "lastConsolidated": "Last consolidated: {{time}}",
+    "skipped": "Skipped {{batches}} batches ({{messages}} messages); last reason: {{reason}}",
+    "failures": "{{count}} consecutive failures; last reason: {{reason}}",
+    "failuresWithRetry": "{{count}} consecutive failures; last reason: {{reason}}; no retry before {{time}}",
+    "reasons": {
+      "provider_refusal": "The model refused",
+      "content_blocked": "Content blocked",
+      "parse_failed": "Failed to parse the result",
+      "auth": "Authentication failed",
+      "rate_limit": "Rate limited",
+      "timeout": "Timed out",
+      "server_error": "Upstream error",
+      "unknown": "Unknown"
+    }
+  },
   "empty": {
     "itemsTitle": "No memory items yet",
     "itemsHint": "Try different filters, or come back after new memories are formed in a conversation.",
     "episodesTitle": "No episodes yet",
     "episodesHint": "Episodes are aggregated from paragraphs on the same topic. Try different filters.",
+    "entitiesTitle": "No entities yet",
+    "entitiesHint": "Entities are the people, things and concepts extracted from memories. Try different filters.",
+    "relationsTitle": "No relations yet",
+    "relationsHint": "Relations are the who-does-what-to-whom facts extracted from paragraphs. Try different filters.",
     "quarantineTitle": "Quarantine is empty",
     "quarantineHint": "No memory is quarantined right now.",
     "summariesTitle": "No channel summaries yet",

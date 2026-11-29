@@ -44,7 +44,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Alert, AlertTitle, Box, Typography } from '@mui/material'
 import RocketLaunchIcon from '@mui/icons-material/RocketLaunch'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import ConfigTable from '../../components/common/ConfigTable'
 import SearchField from '../../components/common/SearchField'
@@ -64,7 +64,7 @@ import {
   createInstanceConfigService,
   isScopeEndpointUnavailable,
 } from '../../services/api/instance-scope'
-import { createConfigService, unifiedConfigApi } from '../../services/api/unified-config'
+import { createConfigService } from '../../services/api/unified-config'
 import { useTranslation } from 'react-i18next'
 import { getLocalizedText } from '../../services/api/types'
 import type { ConfigItem, ConfigService } from '../../components/common/ConfigTable'
@@ -137,20 +137,6 @@ export default function SettingsPage() {
     enabled: configService !== null,
     retry: false,
   })
-
-  // 世界书预算改成按 token 计的一次性迁移提示；租户身份取回来恒为空数组
-  const { data: worldbookBudgetNotice } = useQuery({
-    queryKey: ['worldbook-budget-notice'],
-    queryFn: () => unifiedConfigApi.getWorldbookBudgetNotice(),
-    retry: false,
-  })
-  const ackWorldbookBudgetNotice = useMutation({
-    mutationFn: () => unifiedConfigApi.ackWorldbookBudgetNotice(),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['worldbook-budget-notice'] })
-    },
-  })
-  const worldbookBudgetNoticeLines = worldbookBudgetNotice?.lines ?? []
 
   // 实例作用域下配置项走实例覆盖接口，预算换算也要取实例层的键
   const worldbookBudgetConfigKey = currentInstance
@@ -481,33 +467,6 @@ export default function SettingsPage() {
         p: 2,
       }}
     >
-      {worldbookBudgetNoticeLines.length > 0 && (
-        <Alert
-          severity="info"
-          sx={{ mb: 2, flexShrink: 0 }}
-          action={
-            <ActionButton
-              tone="ghost"
-              size="small"
-              onClick={() => ackWorldbookBudgetNotice.mutate()}
-              disabled={ackWorldbookBudgetNotice.isPending}
-            >
-              {t('worldbookBudgetNotice.ack')}
-            </ActionButton>
-          }
-        >
-          <AlertTitle>{t('worldbookBudgetNotice.title')}</AlertTitle>
-          {worldbookBudgetNoticeLines.map((line, index) => (
-            <Typography key={index} variant="body2">
-              {line}
-            </Typography>
-          ))}
-          <Typography variant="body2" sx={{ mt: 1 }}>
-            {t('worldbookBudgetNotice.hint')}
-          </Typography>
-        </Alert>
-      )}
-
       {currentInstanceKey && (
         <Box sx={{ mb: 2, flexShrink: 0 }}>
           <InstanceScopeBanner description={t('banner.settings', { ns: 'instance-scope' })} />

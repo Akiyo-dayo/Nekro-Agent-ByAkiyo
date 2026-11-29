@@ -33,14 +33,16 @@ import {
   filtersFromSearchParams,
   filtersToGraphQuery,
   filtersToSearchParams,
+  keepSearchParams,
   type MemoryFilterState,
 } from '../../components/memory/filters'
 import { isMilestoneNode } from '../../components/memory/graphNodes'
 import { useMemoryScopeOptions } from '../../components/memory/useMemoryScopeOptions'
 import { chatChannelPath, memoryPath } from '../../router/routes'
 import { isNotFoundError } from '../../services/api/axios'
-import { memoryApi, type MemoryScopeParams, type MemoryType } from '../../services/api/memory'
+import { memoryApi, type MemoryType } from '../../services/api/memory'
 import { BORDER_RADIUS } from '../../theme/variants'
+import type { MemoryTabProps } from './types'
 
 /**
  * 「图谱」标签：把当前范围里的记忆画成一张图
@@ -53,9 +55,13 @@ import { BORDER_RADIUS } from '../../theme/variants'
  * 筛选进地址栏，视图 / 密度 / 显示失活 / 只看哪一簇是看图的手感，留在本地状态里。
  */
 
-interface GraphTabProps {
-  scope: MemoryScopeParams
-  isScopeReady: boolean
+interface GraphTabProps extends MemoryTabProps {
+  /**
+   * 「在条目里看这个人」去哪：给的是带着这个人与当前范围筛选的查询串
+   *
+   * 不传就跳到「记忆」页的条目标签；嵌在别的页面里时由宿主接住，留在原地换视图。
+   */
+  onShowInItems?: (params: URLSearchParams) => void
 }
 
 const GRAPH_FIELDS: Array<keyof MemoryFilterState> = [...MEMORY_TAB_FILTER_FIELDS.graph]
@@ -85,7 +91,14 @@ function sampleEdge(edgeType: string): AtlasGraphEdgeData {
   }
 }
 
-export default function GraphTab({ scope, isScopeReady }: GraphTabProps) {
+export default function GraphTab({
+  scope,
+  isScopeReady,
+  hiddenFields,
+  keepParams,
+  emptyNote,
+  onShowInItems,
+}: GraphTabProps) {
   const theme = useTheme()
   const isWide = useMediaQuery(theme.breakpoints.up('lg'))
   const isMobile = useMediaQuery(theme.breakpoints.down('sm'))
@@ -233,14 +246,19 @@ export default function GraphTab({ scope, isScopeReady }: GraphTabProps) {
 
   const handleFiltersChange = (next: MemoryFilterState) => {
     setSelectedId(null)
-    setSearchParams(filtersToSearchParams({ ...next, page: 1 }), { replace: true })
+    setSearchParams(
+      keepSearchParams(filtersToSearchParams({ ...next, page: 1 }), searchParams, keepParams),
+      { replace: true }
+    )
   }
 
-  const hasGraphFilters = GRAPH_FIELDS.some(field => filters[field] !== DEFAULT_MEMORY_FILTERS[field])
+  // 宿主收起的那几项不算「筛了什么」，清空筛选也不去动它们
+  const shownFields = GRAPH_FIELDS.filter(field => !hiddenFields?.includes(field))
+  const hasGraphFilters = shownFields.some(field => filters[field] !== DEFAULT_MEMORY_FILTERS[field])
   const clearGraphFilters = () =>
     handleFiltersChange({
       ...filters,
-      ...Object.fromEntries(GRAPH_FIELDS.map(field => [field, DEFAULT_MEMORY_FILTERS[field]])),
+      ...Object.fromEntries(shownFields.map(field => [field, DEFAULT_MEMORY_FILTERS[field]])),
     })
 
   const focusPerson = (account: string) => handleFiltersChange({ ...filters, person: account })
@@ -252,11 +270,16 @@ export default function GraphTab({ scope, isScopeReady }: GraphTabProps) {
       chatKey: filters.chatKey,
       presetId: filters.presetId,
       partition: filters.partition,
+      workspaceId: filters.workspaceId,
       domain: filters.domain,
       timeFrom: filters.timeFrom,
       timeTo: filters.timeTo,
       person: account,
     })
+    if (onShowInItems) {
+      onShowInItems(params)
+      return
+    }
     navigate(memoryPath('items', Object.fromEntries(params.entries())))
   }
 
@@ -290,7 +313,16 @@ export default function GraphTab({ scope, isScopeReady }: GraphTabProps) {
   ) : (
     <AtlasEmptyState
       title={tAtlas('empty.memoryTitle')}
-      description={hasGraphFilters ? tAtlas('empty.memoryFiltered') : tAtlas('empty.memoryUnfiltered')}
+      description={
+        <>
+          {hasGraphFilters ? tAtlas('empty.memoryFiltered') : tAtlas('empty.memoryUnfiltered')}
+          {emptyNote && (
+            <Box component="span" sx={{ display: 'block', mt: 0.5 }}>
+              {emptyNote}
+            </Box>
+          )}
+        </>
+      }
       action={
         hasGraphFilters ? (
           <ActionButton tone="ghost" size="small" onClick={clearGraphFilters}>
@@ -305,7 +337,13 @@ export default function GraphTab({ scope, isScopeReady }: GraphTabProps) {
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5, minHeight: 0, flex: 1 }}>
       <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', gap: 1 }}>
         <Box sx={{ flex: '1 1 560px', minWidth: 0 }}>
-          <ScopeFilterBar value={filters} onChange={handleFiltersChange} fields={GRAPH_FIELDS} scope={scope} />
+          <ScopeFilterBar
+            value={filters}
+            onChange={handleFiltersChange}
+            fields={GRAPH_FIELDS}
+            scope={scope}
+            hiddenFields={hiddenFields}
+          />
         </Box>
         <Box sx={{ flex: '0 0 auto', ml: 'auto' }}>
           <AtlasToolbar

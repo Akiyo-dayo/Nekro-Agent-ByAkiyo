@@ -375,7 +375,7 @@ class TavernPreviewMessage(BaseModel):
 
     role: str
     text: str
-    source: Literal["system", "example", "history"] = "system"
+    source: Literal["system", "example", "history", "preset"] = "system"
 
 
 class TavernPreviewPrefill(BaseModel):

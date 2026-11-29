@@ -189,7 +189,9 @@
     "hintDesktop": "Please select a plugin from the left to view details"
   },
   "config": {
-    "noConfig": "This plugin has no configurable items"
+    "noConfig": "This plugin has no configurable items",
+    "stateHint": "These settings are also available in the Settings drawer of the Character State page, alongside the core character state settings.",
+    "stateHintAction": "Open character state settings"
   },
   "editor": {
     "newPlugin": "New Plugin",

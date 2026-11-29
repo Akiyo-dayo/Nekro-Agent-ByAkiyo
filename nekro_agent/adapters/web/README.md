@@ -33,7 +33,7 @@ Web Adapter 默认启用。可在适配器配置中关闭 `ENABLED`，关闭后�
 - 上传文件会保存到当前频道的 uploads 目录，并以现有 `file` / `image` 消息段进入消息管线；沙盒中可通过 `./uploads/<filename>` 只读访问。
 - 单文件大小限制由 `FILE_UPLOAD_MAX_SIZE_MB` 配置控制，默认 100MB。
 - 网页用户的普通消息默认视为私聊中对 Agent 的直接消息。
-- Web Adapter 的 `forward_message()` 会把文本、图片和文件写入当前网页会话历史；图片/文件先保存到 uploads，数据库仅记录 `file_name` / `local_path`，再通过实时流展示。写库由适配器自己完成，返回的 `PlatformSendResponse.recorded=True` 让通用发送层跳过重复记录。
+- Web Adapter 的 `forward_message()` 会把文本、图片和文件写入当前网页会话历史；图片/文件先保存到 uploads，数据库仅记录 `file_name` / `local_path`，再通过实时流展示。写库由适配器自己完成，返回的 `PlatformSendResponse.recorded=True` 让通用发送层跳过重复记录（`record=False` 的消息除外，见下文「权限与限制」）。
 - 命令原文同样入库（`record_command_input`），命令被命令系统消费后用户仍能在历史里看到自己发的那句话。
 - Agent 可通过基础插件的 `send_msg_text()` / `send_msg_file()` 向网页会话回复文本或文件。
 - 不使用 `/chat-channel/{chat_key}/send` 伪装用户入站消息；该接口仍保留机器人、SYSTEM 或命令输出发送语义。
@@ -47,6 +47,12 @@ Web Adapter 默认启用。可在适配器配置中关闭 `ENABLED`，关闭后�
 - 命令权限默认遵循现有平台用户权限规则，不因 WebUI 管理员登录态自动提升为超级用户。
 - 如需让 Web Chat 中的 WebUI 管理员执行超级用户命令，可开启 `WEBUI_ADMIN_AS_COMMAND_SUPERUSER`。该配置默认关闭，仅影响 Web Adapter 的命令执行上下文，不会改写全局 `SUPER_USERS`。与上游的差别：不只检查 `admin_` 前缀，还要求该账号存在、启用、是平台方（`is_platform_owner`）且 `Role.Super`。
 - 网页用户 ID 由服务端按登录账号拼成 `admin_<用户 id>`，调用方填不了，所以 `web` 不算"不可信发送者"：`SUPER_USERS` 里写 `web:admin_1` 按既有规则生效。
+- `WEBUI_ADMIN_AS_COMMAND_SUPERUSER` 只管 `/` 命令，不管让 Bot 代办的管理操作（跟 Bot 说"把人设换成 xx"、"把某个插件关了"）：
+  这类操作按回合授权判定，只认 `SUPER_USERS` 名单与本频道的管理员授权。所以开着这个开关时 `/preset`、`/reset` 能用，
+  直接跟 Bot 说却会被拒，管理类工具也不会交给模型。要在网页聊天里用这些功能，请在 `SUPER_USERS` 里加上 `web:admin_<用户 id>`，
+  或在后台给这个账号授予该会话的管理员权限。被拒时 Bot 的回复与平台日志里都会给出这条提示。
+- 发送方要求不记录（`record=False`，例如网页提交的一次性确认码、宿主的临时通知）的消息只实时推给前端，不写进会话历史，
+  也就不进后续轮次的上下文与记忆，与其他适配器上 `record=False` 的行为一致；代价是刷新页面后看不到这类消息。
 
 ## 测试建议
 

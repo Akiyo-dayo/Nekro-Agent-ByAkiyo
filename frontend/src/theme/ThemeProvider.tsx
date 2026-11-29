@@ -197,6 +197,12 @@ export default function ThemeProvider({ children }: { children: ReactNode }) {
       },
       MuiDrawer: {
         styleOverrides: {
+          // 临时（temporary）抽屉本质是模态层，统一放到 modal 层级：MUI 默认的 drawer 层级比固定顶栏
+          // （MainLayout 里是 drawer + 1）低，右侧抽屉的标题行和关闭按钮会被顶栏压住、点不中，
+          // 手机宽度下抽屉占满整屏、没有遮罩可点，就关不掉了。常驻 / 可收起的抽屉不受影响；
+          // 主导航抽屉要留在顶栏下面，在 MainLayout 里显式设回 drawer 层级。
+          root: ({ ownerState, theme }) =>
+            ownerState.variant === 'temporary' ? { zIndex: theme.zIndex.modal } : {},
           paper: {
             backdropFilter: getBackdropFilter('blur(12px)'),
             WebkitBackdropFilter: getBackdropFilter('blur(12px)'),

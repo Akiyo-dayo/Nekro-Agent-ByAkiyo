@@ -41,7 +41,7 @@ IMAGE_PLACEHOLDER = "[图片]"
 
 # 一条预览消息的来源；与响应模型的 `source` 同一个字面量集合，写在这里让
 # `message_sources` 能被单独调用而不依赖 pydantic 模型。
-MessageSource = Literal["system", "example", "history"]
+MessageSource = Literal["system", "example", "history", "preset"]
 
 
 def format_synthetic_history_line(
@@ -123,7 +123,7 @@ def message_sources(count: int) -> list[MessageSource]:
     return ["system", *(["example"] * (count - 2)), "history"]
 
 
-_KNOWN_SOURCES = frozenset({"system", "example", "history"})
+_KNOWN_SOURCES = frozenset({"system", "example", "history", "preset"})
 
 
 def _recorded_sources(recorded: object, count: int) -> list[MessageSource]:

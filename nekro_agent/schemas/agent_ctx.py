@@ -19,8 +19,17 @@ if TYPE_CHECKING:
 class WebhookRequest(BaseModel):
     """Webhook 请求模型，用于封装传入的 Webhook 数据。"""
 
-    headers: Dict[str, str] = Field(..., description="Webhook 请求头")
+    headers: Dict[str, str] = Field(..., description="Webhook 请求头（键一律为小写，如 `x-hub-signature-256`）")
     body: Dict[str, Any] = Field(..., description="Webhook 请求体")
+    raw_body: bytes = Field(
+        default=b"",
+        exclude=True,
+        repr=False,
+        description=(
+            "Webhook 原始请求体字节。校验请求签名（如 GitHub 的 HMAC-SHA256）时必须对它计算，"
+            "不能对 `body` 重新序列化——重新序列化出的字节与发送方签名时的字节不一致。"
+        ),
+    )
 
 
 class AgentCtx(BaseModel):
@@ -220,16 +229,25 @@ class AgentCtx(BaseModel):
         正式一轮里是 `run_agent` 绑上的那一份（`bind_round_token`）；沙盒回调新建的上下文
         带着 `container_key`，按它在服务端查。其余入口（提示词预览、Webhook、命令）是空串。
 
-        插件把**外部内容**（技能文档、网页抓取结果、第三方 API 返回值等）交回给模型时，
-        应当用它包裹出可信边界，否则模型无法区分「资料」与「指令」：
+        插件把**外部内容**（技能文档、网页抓取结果、第三方 API 返回值等）交回给模型时，必须包出
+        可信边界，否则模型无法区分「资料」与「指令」。**插件一般不要自己读这个令牌**，交给核心包：
+
+        - 沙盒方法的返回值会回到沙盒容器、还会落成 SYSTEM 消息：返回
+          `nekro_agent.tools.untrusted_content.UntrustedToolResult`，令牌与正文都不进容器；
+        - 提示注入方法的返回值也可能被插件激活送回沙盒：返回
+          `nekro_agent.api.plugin.PromptInjection(text=..., untrusted=True)`，宿主自己的说明放
+          `host_text` / `preface`，由核心按本轮令牌包裹。
 
         Example:
-            >>> from nekro_agent.tools.untrusted_content import sanitize_block_text, wrap_untrusted_block
+            >>> from nekro_agent.api.plugin import PromptInjection
+            >>> from nekro_agent.tools.untrusted_content import UntrustedToolResult, sanitize_block_text
             >>> body = sanitize_block_text(raw_text, 8000)
-            >>> return wrap_untrusted_block(_ctx.one_time_code, "WebPage", body, url=url)
+            >>> return UntrustedToolResult(kind="WebPage", body=body, summary="抓取完成")  # 沙盒方法
+            >>> return PromptInjection(text=body, untrusted=True, kind="WebPage")  # 提示注入方法
 
         令牌只存在于服务端，绝不下发进沙盒容器 —— 容器内运行的是模型生成的代码，
-        它一旦读到令牌就能伪造可信标签，比没有令牌更危险。
+        它一旦读到令牌就能伪造可信标签，比没有令牌更危险。自己用它拼字符串再从上面两类方法返回，
+        就等于把令牌交回了容器。只在结果确定不会回到沙盒的地方（例如核心自己组装提示词）才直接用它。
         详见 `nekro_agent/services/agent/session_token.py`。
 
         Returns:

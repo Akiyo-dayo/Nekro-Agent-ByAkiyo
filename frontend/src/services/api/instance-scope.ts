@@ -166,6 +166,37 @@ export const instanceScopeApi = {
 }
 
 /**
+ * 面向 `ConfigTable` 的插件实例配置服务
+ *
+ * 插件配置在实例层走的是单独的接口（`/plugins/{plugin}/config/{instance}`），
+ * 与系统配置的实例覆盖不是同一套路由；这里把读写都包成 `ConfigTable` 认识的服务形状。
+ * 插件管理页与功能页的设置抽屉共用这一份，避免两处各搭一遍对象后行为漂移。
+ */
+export function createPluginInstanceConfigService(
+  pluginId: string,
+  instanceKey: string
+): ConfigService {
+  return {
+    getConfigList: () => instanceScopeApi.getPluginInstanceConfig(pluginId, instanceKey),
+    getModelGroups: unifiedConfigApi.getModelGroups,
+    getModelTypes: unifiedConfigApi.getModelTypes,
+    batchUpdateConfig: async (
+      _configKey: string,
+      configs: Record<string, string>,
+      base?: Record<string, unknown>
+    ) => {
+      await instanceScopeApi.savePluginInstanceConfig(pluginId, instanceKey, configs, base)
+    },
+    saveConfig: async () => {
+      // 插件实例配置在 PUT 时即已落盘，无需额外的保存动作
+    },
+    reloadConfig: async () => {
+      // 插件实例配置没有独立的重载语义，交由上层刷新查询完成
+    },
+  }
+}
+
+/**
  * 判断错误是否为「后端接口尚未就绪」
  *
  * 实例作用域的分层配置接口分批上线，前端先行开发。命中时页面显示明确提示，

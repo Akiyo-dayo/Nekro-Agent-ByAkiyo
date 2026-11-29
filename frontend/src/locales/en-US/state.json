@@ -33,9 +33,10 @@
       },
       "modelGroup": {
         "title": "Model group for updates",
-        "fallback": "Not set separately; using the main chat model group {{group}}. Every so many messages adds one more model call, so a cheaper group is recommended.",
+        "fallback": "Not set separately; using this instance's main chat model group {{group}} (a channel that overrides its main model group uses its own). Every so many messages adds one more model call, so a cheaper group is recommended.",
         "configured": "Using {{group}}.",
         "missing": "No model group is available, so state will not update automatically.",
+        "unusable": "{{group}} can't be used on this instance (it doesn't exist, isn't visible, or isn't a chat model), so state will not update automatically. Pick a usable group in the plugin settings.",
         "action": "Open settings"
       },
       "firstState": {

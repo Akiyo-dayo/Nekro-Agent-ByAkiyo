@@ -313,6 +313,8 @@ PLATFORM_ONLY: Set[Tuple[str, str, str]] = {
     ("console.qbob", "GET", "/instances/{instance_key}/qbob/qrconnect/{task_id}"),
     ("console.qbob", "POST", "/instances/{instance_key}/qbob/attach"),
     ("console.qbob", "POST", "/instances/{instance_key}/qbob/rewire"),
+    # 刷新群状态：走的是能管全部 bot 的服务账号，只给平台方
+    ("console.qbob", "POST", "/instances/{instance_key}/qbob/refresh-group-state"),
     ("console.qbob", "DELETE", "/instances/{instance_key}/qbob"),
     ("console.instances", "DELETE", "/instances/{instance_key}"),
     ("console.instances", "PATCH", "/instances/{instance_key}"),
@@ -353,9 +355,6 @@ PLATFORM_ONLY: Set[Tuple[str, str, str]] = {
     # 按组名整体覆盖/删除，不看归属；租户自建组走 `/console/model-groups`
     ("config", "DELETE", "/config/model-groups/{group_name}"),
     ("config", "POST", "/config/model-groups/{group_name}"),
-    # 世界书预算迁移提示的「知道了」：清的是全局配置里的迁移记录（含各租户频道的换算），
-    # 只给平台方；读那一条对租户恒为空，留在默认桶
-    ("config", "POST", "/config/worldbook-budget-notice/ack"),
     # 收件箱不再是平台方专属：`DBEmail` 现在带归属快照（`owner_adapter_key` /
     # `owner_instance_key`，空 = 平台方），四条接口按 `adapter_key` + `instance_key`
     # 收敛到某个实例，越权与不存在同一个 404。它们因此落在默认的租户作用域桶里，
@@ -741,6 +740,8 @@ PROTOCOL_SELF_SERVICE_TENANT_REACHABLE: Set[Tuple[str, str, str]] = {
     # 掉登录态时重启治不好，扫码/快速登录是自愈的另一半
     ("console.containers", "GET", "/instances/{instance_key}/container/qrcode"),
     ("console.containers", "POST", "/instances/{instance_key}/container/quick-login"),
+    # NapCat 停止出码时重新出码：先请 WebUI 出码，不行就重启容器——能做到的最多就是「重启自己的 NapCat」
+    ("console.containers", "POST", "/instances/{instance_key}/container/qrcode/refresh"),
     # "我的 Bot 现在怎么了"的唯一权威回答，按可见实例过滤后开放
     ("console.health", "GET", "/health/instances"),
     ("console.health", "GET", "/health/events"),
@@ -1253,6 +1254,35 @@ class TestWorldbookReadEndpointsStayTenantScoped:
             assert key in by_key, f"路由不存在或路径变了: {key}"
             assert _categorize(by_key[key]) == "TENANT_SCOPED", key
             assert is_tenant_scoped(by_key[key]), f"缺少 Role.Admin 或作用域守卫: {key}"
+
+
+# 「记忆」页后补的三条只读端点：统计、实体列表、关系列表。它们都带范围参数，范围只能来自
+# `_resolve_admin_scope`（租户不带实例也不带工作区时在那里被拒）。`memory_admin` 整个模块落在
+# 默认的租户作用域桶里，没有逐条的登记表；这三条单独钉住，免得以后被挪进「租户无关」的桶，
+# 或换成自己拼范围条件的写法。
+MEMORY_READ_TENANT_SCOPED: Set[Tuple[str, str, str]] = {
+    ("memory_admin", "GET", "/memory/stats"),
+    ("memory_admin", "GET", "/memory/entities"),
+    ("memory_admin", "GET", "/memory/relations"),
+}
+
+
+class TestMemoryReadEndpointsStayTenantScoped:
+    def test_stats_and_the_two_lists_are_tenant_scoped(self, routes: List[RouteFacts]) -> None:
+        by_key = {_key(route): route for route in routes}
+        for key in sorted(MEMORY_READ_TENANT_SCOPED):
+            assert key in by_key, f"路由不存在或路径变了: {key}"
+            assert _categorize(by_key[key]) == "TENANT_SCOPED", key
+            assert is_tenant_scoped(by_key[key]), f"缺少 Role.Admin 或作用域守卫: {key}"
+            assert by_key[key].min_role is Role.Admin, key
+
+    def test_they_resolve_the_scope_in_the_endpoint_itself(self, routes: List[RouteFacts]) -> None:
+        """范围解析必须写在端点里看得见的地方，与段落列表同一个函数"""
+        by_key = {_key(route): route for route in routes}
+        reference = _identifiers(_endpoint_source(by_key[("memory_admin", "GET", "/memory/paragraphs")]))
+        assert "_resolve_admin_scope" in reference, "对照组失效：段落列表已经不走 _resolve_admin_scope 了"
+        for key in sorted(MEMORY_READ_TENANT_SCOPED):
+            assert "_resolve_admin_scope" in _identifiers(_endpoint_source(by_key[key])), key
 
 
 def _endpoint_source(route: RouteFacts) -> str:

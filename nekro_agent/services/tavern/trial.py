@@ -24,6 +24,7 @@ from nekro_agent.models.db_adapter_instance import DBAdapterInstance
 from nekro_agent.models.db_chat_channel import DBChatChannel
 from nekro_agent.schemas.tavern import TavernTrialResponse, TavernTrialUsage
 from nekro_agent.schemas.usage import LLMUsageScene
+from nekro_agent.services.agent.claude_native import prefill_text_as_sent
 from nekro_agent.services.agent.model_capability import (
     _CONTENT_REJECT_STATUS,
     LLMFailureKind,
@@ -206,7 +207,11 @@ async def run_trial(
         )
 
     if used_prefill and prompt.prefill is not None:
-        response.response_content = merge_prefill(response.response_content, prompt.prefill.text)
+        # 接回真正发出去的那一份（Claude 原生会去掉预填末尾的空白），与主链路同一判据
+        response.response_content = merge_prefill(
+            response.response_content,
+            prefill_text_as_sent(group.API_FORMAT, prompt.prefill.text),
+        )
         prefill_state = "sent"
         note_capability_ok(group, PREFILL_CAPABILITY)
 

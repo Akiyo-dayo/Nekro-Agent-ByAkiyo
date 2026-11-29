@@ -292,6 +292,54 @@ async def _sync_and_refresh(*entries: DBWbEntry) -> int:
     return count
 
 
+async def _book_with_model_default(env: Env) -> DBWbBook:
+    """不传相似度下限，走模型默认值"""
+    return await DBWbBook.create(
+        name="默认门槛",
+        description="",
+        scope_kind="domain",
+        adapter_key=ADAPTER,
+        instance_key=INSTANCE,
+        preset_id=0,
+        enabled=True,
+        scan_depth=4,
+        budget_tokens=0,
+        inject_mode="push",
+        active_scene="both",
+    )
+
+
+class TestDefaultThreshold:
+    """新建的书默认相似度下限要挡住「沾一点边」的查询。
+
+    「猫雨」和「猫狗晴」在假向量下的余弦约 0.42：旧默认 0.25 会命中，新默认 0.55 不会。
+    """
+
+    async def test_model_default_drops_loose_match_and_keeps_close_one(self, env: Env) -> None:
+        book = await _book_with_model_default(env)
+        assert book.vector_threshold == pytest.approx(0.55)
+        entry = await _entry(book, uid=0, content="猫雨", vectorized=True)
+        await vectors.sync_pending()
+        env.embed_calls.clear()
+
+        loose = await _evaluate(env, _window("猫狗晴"))
+        close = await _evaluate(env, _window("猫雨"))
+
+        assert env.embed_calls  # 确实查了，不是因为没候选才不命中
+        assert entry.id not in _ids(loose)
+        assert entry.id in _ids(close)
+
+    async def test_same_query_hits_under_old_default(self, env: Env) -> None:
+        # 对照：同一句话在 0.25 下会命中，说明上一条挡掉它的确实是门槛
+        book = await _book(env, vector_threshold=0.25)
+        entry = await _entry(book, uid=0, content="猫雨", vectorized=True)
+        await vectors.sync_pending()
+
+        loose = await _evaluate(env, _window("猫狗晴"))
+
+        assert entry.id in _ids(loose)
+
+
 class TestSemanticHits:
     async def test_semantic_hit_has_kind_and_score(self, env: Env) -> None:
         book = await _book(env)

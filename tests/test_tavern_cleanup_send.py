@@ -33,9 +33,11 @@ from nekro_agent.models.db_chat_channel import DBChatChannel
 from nekro_agent.models.db_chat_message import DBChatMessage
 from nekro_agent.models.db_preset import DBPreset
 from nekro_agent.models.db_preset_card import DBPresetCard
+from nekro_agent.models.db_rp_preset import DBRpPreset
 from nekro_agent.schemas.agent_message import AgentMessageSegment, AgentMessageSegmentType
 from nekro_agent.services.chat import universal_chat_service as ucs_mod
 from nekro_agent.services.chat.universal_chat_service import universal_chat_service
+from nekro_agent.services.config_resolver import config_resolver
 from nekro_agent.services.output_filter import service
 from nekro_agent.services.output_filter.rules import compile_rules as compile_filter_rules
 from nekro_agent.services.output_filter.service import FilterSettings, is_outbound_filtered
@@ -62,10 +64,12 @@ def _clean_runtime_state() -> AsyncIterator[None]:
     cleanup_runtime._compiled_cache.clear()  # noqa: SLF001
     cleanup_runtime._timeouts.clear()  # noqa: SLF001
     cleanup_runtime._disabled.clear()  # noqa: SLF001
+    cleanup_runtime._budget_warned.clear()  # noqa: SLF001
     yield
     cleanup_runtime._compiled_cache.clear()  # noqa: SLF001
     cleanup_runtime._timeouts.clear()  # noqa: SLF001
     cleanup_runtime._disabled.clear()  # noqa: SLF001
+    cleanup_runtime._budget_warned.clear()  # noqa: SLF001
 
 
 class _Recorder:
@@ -849,6 +853,37 @@ class TestMacrosAndCache:
         assert rules is not None
         assert await cleanup_runtime.apply_cleanup(CHAT_KEY, "X", rules) == "薄荷 对 阿明"
 
+    @pytest.mark.parametrize("pushed_sender", ["-1", "-2", "-3"])
+    async def test_user_macro_skips_non_human_rows(self, db: None, pushed_sender: str) -> None:
+        """本轮落过工具结果行（或 Bot、同账号其他程序的行）之后，`{{user}}` 仍取最近的真人"""
+        preset = await _preset("薄荷")
+        await _channel(preset_id=preset.id)
+        await _card(preset, [_rule("/X/g", "{{user}}")])
+        await _user_message(CHAT_KEY, "阿明")
+        await DBChatMessage.create(
+            sender_id=pushed_sender,
+            sender_name="UNTRUSTED_TOOL_RESULT",
+            sender_nickname="UNTRUSTED_TOOL_RESULT",
+            is_tome=0,
+            is_recalled=False,
+            adapter_key=ADAPTER,
+            instance_key="inst1",
+            message_id=f"push-{pushed_sender}",
+            chat_key=CHAT_KEY,
+            chat_type="group",
+            platform_userid=pushed_sender,
+            content_text="后台结果",
+            content_data="[]",
+            raw_cq_code="",
+            ext_data="",
+            send_timestamp=2,
+        )
+
+        rules = await cleanup_runtime.rules_for_chat(CHAT_KEY)
+
+        assert rules is not None
+        assert await cleanup_runtime.apply_cleanup(CHAT_KEY, "X", rules) == "阿明"
+
     async def test_user_lookup_happens_once_per_message(self, db: None, monkeypatch: pytest.MonkeyPatch) -> None:
         preset = await _preset("薄荷")
         await _channel(preset_id=preset.id)
@@ -939,3 +974,266 @@ class TestCardPresetLookup:
         await _channel(preset_id=imported.id)
         await _card(imported, [], card_spec="v3")
         assert await cleanup_runtime.is_card_preset_chat(CHAT_KEY) is True
+
+async def _rp_preset(rules: list[dict[str, Any]], *, owner: str = "") -> DBRpPreset:
+    return await DBRpPreset.create(
+        name="测试预设",
+        owner_instance_key=owner,
+        segments=[],
+        raw={},
+        regex_rules=rules,
+        notes=[],
+        created_by="seed",
+        updated_by="seed",
+    )
+
+
+def _select_rp_preset(monkeypatch: pytest.MonkeyPatch, rp_preset_id: int, *, slots: bool = True) -> None:
+    """让频道的生效配置选中一份角色扮演预设（全局层）"""
+    monkeypatch.setattr(config, "TAVERN_COMPAT_ENABLED", True)
+    monkeypatch.setattr(config, "PROMPT_ADVANCED_SLOTS_ENABLED", slots)
+    monkeypatch.setattr(config, "PROMPT_RP_PRESET_ID", rp_preset_id)
+    config_resolver.bump_version()
+
+
+class TestRpPresetRules:
+    """角色扮演预设自带的规则：只在槽位开着并选了预设的频道生效，排在卡片规则之前"""
+
+    async def test_selected_preset_rules_are_returned(self, db: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        preset = await _preset()
+        await _channel(preset_id=preset.id)
+        row = await _rp_preset([_rule("/A/g", "B", name="预设规则")])
+        _select_rp_preset(monkeypatch, row.id)
+
+        rules = await cleanup_runtime.rp_rules_for_chat(CHAT_KEY)
+
+        assert rules is not None
+        # 所有者用预设编号的相反数：与人设 ID 不在一个键空间里
+        assert rules.preset_id == -row.id
+        assert rules.persona_id == preset.id
+        assert rules.preset_name == "薄荷"
+        assert rules.rule_names == {0: "预设规则"}
+        assert await cleanup_runtime.apply_cleanup(CHAT_KEY, "A", rules) == "B"
+
+    @pytest.mark.parametrize("case", ["slots_off", "not_selected", "gate_off", "foreign_owner", "no_usable_rule"])
+    async def test_not_used_unless_every_condition_holds(
+        self,
+        db: None,
+        monkeypatch: pytest.MonkeyPatch,
+        case: str,
+    ) -> None:
+        preset = await _preset()
+        await _channel(preset_id=preset.id)
+        row = await _rp_preset(
+            [_rule("/A/g", "B", enabled=case != "no_usable_rule")],
+            owner="other" if case == "foreign_owner" else "",
+        )
+        _select_rp_preset(
+            monkeypatch,
+            0 if case == "not_selected" else row.id,
+            slots=case != "slots_off",
+        )
+        if case == "gate_off":
+            monkeypatch.setattr(config, "TAVERN_COMPAT_ENABLED", False)
+
+        assert await cleanup_runtime.rp_rules_for_chat(CHAT_KEY) is None
+
+    async def test_preset_owned_by_this_instance_is_used(self, db: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        preset = await _preset()
+        await _channel(preset_id=preset.id)
+        row = await _rp_preset([_rule("/A/g", "B")], owner="inst1")
+        _select_rp_preset(monkeypatch, row.id)
+
+        assert await cleanup_runtime.rp_rules_for_chat(CHAT_KEY) is not None
+
+    async def test_preset_rules_run_before_card_rules_on_the_send_path(
+        self,
+        db: None,
+        monkeypatch: pytest.MonkeyPatch,
+        _recorder: _Recorder,
+        use_settings: Any,
+    ) -> None:
+        """预设规则把 A 换成 B，卡片规则把 B 换成 C：先预设后卡片才会得到 C"""
+        use_settings(None)
+        preset = await _preset()
+        await _channel(preset_id=preset.id)
+        await _card(preset, [_rule("/B/g", "C")])
+        row = await _rp_preset([_rule("/A/g", "B")])
+        _select_rp_preset(monkeypatch, row.id)
+        adapter = _CaptureAdapter()
+
+        await _send(adapter, "A", ctx=SimpleNamespace(adapter=adapter))
+
+        assert adapter.requests[0].segments[0].content == "C"
+        assert _recorder.calls[0]["args"][1][0].content == "C"
+
+    async def test_without_ctx_nothing_is_cleaned(
+        self,
+        db: None,
+        monkeypatch: pytest.MonkeyPatch,
+        use_settings: Any,
+    ) -> None:
+        use_settings(None)
+        preset = await _preset()
+        await _channel(preset_id=preset.id)
+        row = await _rp_preset([_rule("/A/g", "B")])
+        _select_rp_preset(monkeypatch, row.id)
+        adapter = _CaptureAdapter()
+
+        await _send(adapter, "A")
+
+        assert adapter.requests[0].segments[0].content == "A"
+
+    async def test_disabled_registry_does_not_collide_with_a_persona_of_the_same_id(
+        self,
+        db: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """预设编号与人设 ID 相同：停用预设的规则不影响那个人设的规则，反过来也一样"""
+        preset = await _preset()
+        await _channel(preset_id=preset.id)
+        await _card(preset, [_rule("/B/g", "C")])
+        row = await _rp_preset([_rule("/A/g", "B")])
+        assert row.id == preset.id
+        _select_rp_preset(monkeypatch, row.id)
+
+        rp_rules = await cleanup_runtime.rp_rules_for_chat(CHAT_KEY)
+        assert rp_rules is not None
+        for _ in range(cleanup_runtime.MAX_TIMEOUTS):
+            cleanup_runtime._account_timeouts(rp_rules, [0])  # noqa: SLF001
+
+        assert cleanup_runtime.disabled_cleanup_rules() == {(-row.id, 0): "规则"}
+        assert await cleanup_runtime.rp_rules_for_chat(CHAT_KEY) is None
+        assert await cleanup_runtime.rules_for_chat(CHAT_KEY) is not None
+
+    async def test_edited_preset_is_recompiled(self, db: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        preset = await _preset()
+        await _channel(preset_id=preset.id)
+        row = await _rp_preset([_rule("/A/g", "B")])
+        _select_rp_preset(monkeypatch, row.id)
+        first = await cleanup_runtime.rp_rules_for_chat(CHAT_KEY)
+        assert first is not None
+
+        row.regex_rules = [_rule("/A/g", "Z")]
+        row.update_time = row.update_time + dt.timedelta(seconds=5)
+        await row.save()
+
+        second = await cleanup_runtime.rp_rules_for_chat(CHAT_KEY)
+        assert second is not None
+        assert await cleanup_runtime.apply_cleanup(CHAT_KEY, "A", second) == "Z"
+
+    async def test_char_macro_uses_the_card_nickname_like_card_rules(
+        self,
+        db: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """同一轮里 `{{char}}`：卡片规则、提示词与预设规则都是卡片昵称优先"""
+        persona = await _preset("艾莉丝（测试版）")
+        await _channel(preset_id=persona.id)
+        await _card(persona, [_rule("/X/g", "{{char}}")], card_spec="v3", nickname="艾莉丝")
+        row = await _rp_preset([_rule("/Y/g", "{{char}}")])
+        _select_rp_preset(monkeypatch, row.id)
+
+        card_rules = await cleanup_runtime.rules_for_chat(CHAT_KEY)
+        rp_rules = await cleanup_runtime.rp_rules_for_chat(CHAT_KEY)
+        assert card_rules is not None and rp_rules is not None
+
+        assert await cleanup_runtime.apply_cleanup(CHAT_KEY, "X", card_rules) == "艾莉丝"
+        assert await cleanup_runtime.apply_cleanup(CHAT_KEY, "Y", rp_rules) == "艾莉丝"
+
+    async def test_char_macro_follows_the_cameo_persona(self, db: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        """客串那一轮：预设仍是频道那份，`{{char}}` 用客串人设的昵称；没有昵称用人设名"""
+        host = await _preset("主人设")
+        cameo = await _preset("客串（测试版）")
+        plain = await _preset("没卡的客串")
+        await _channel(preset_id=host.id)
+        await _card(cameo, [], card_spec="v3", nickname="客串")
+        row = await _rp_preset([_rule("/Y/g", "{{char}}")])
+        _select_rp_preset(monkeypatch, row.id)
+
+        with_card = await cleanup_runtime.rp_rules_for_chat(CHAT_KEY, preset=cameo)
+        without_card = await cleanup_runtime.rp_rules_for_chat(CHAT_KEY, preset=plain)
+        assert with_card is not None and without_card is not None
+
+        assert await cleanup_runtime.apply_cleanup(CHAT_KEY, "Y", with_card) == "客串"
+        assert await cleanup_runtime.apply_cleanup(CHAT_KEY, "Y", without_card) == "没卡的客串"
+
+    async def test_rules_beyond_the_cap_on_an_old_row_are_not_compiled(
+        self,
+        db: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """升级前导入的预设可能存了几千条：运行时也只取前 `MAX_CLEANUP_RULES` 条"""
+        from nekro_agent.services.tavern.limits import MAX_CLEANUP_RULES
+
+        preset = await _preset()
+        await _channel(preset_id=preset.id)
+        row = await _rp_preset([_rule(f"/x{index}y/g", "") for index in range(MAX_CLEANUP_RULES + 40)])
+        _select_rp_preset(monkeypatch, row.id)
+
+        rules = await cleanup_runtime.rp_rules_for_chat(CHAT_KEY)
+
+        assert rules is not None
+        assert len(rules.compiled) == MAX_CLEANUP_RULES
+
+    async def test_toggling_segments_keeps_one_compiled_copy_per_preset(
+        self,
+        db: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """详情页改一次段落开关 `update_time` 就变：旧的编译结果要淘汰，不能每切一次多留一份"""
+        preset = await _preset()
+        await _channel(preset_id=preset.id)
+        await _card(preset, [_rule("/B/g", "C")])
+        row = await _rp_preset([_rule("/A/g", "B")])
+        _select_rp_preset(monkeypatch, row.id)
+        assert await cleanup_runtime.rules_for_chat(CHAT_KEY) is not None
+
+        for round_index in range(4):
+            assert await cleanup_runtime.rp_rules_for_chat(CHAT_KEY) is not None
+            row.segments = [{"identifier": "main", "enabled": bool(round_index % 2)}]
+            row.update_time = row.update_time + dt.timedelta(seconds=5)
+            await row.save()
+
+        owners = [key[0] for key in cleanup_runtime._compiled_cache]  # noqa: SLF001
+        assert owners.count(-row.id) == 1
+        # 卡片规则那一份不受影响
+        assert owners.count(preset.id) == 1
+
+    async def test_compiling_runs_in_a_thread_once_and_empty_results_are_cached(
+        self,
+        db: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """首次编译不在事件循环里做；一条都编不出来的结果也缓存，不是每条消息重编一遍"""
+        import asyncio
+        import threading
+
+        preset = await _preset()
+        await _channel(preset_id=preset.id)
+        row = await _rp_preset([_rule("/A/g", "B", enabled=False)])
+        _select_rp_preset(monkeypatch, row.id)
+        calls: list[bool] = []
+        original = cleanup_runtime.compile_rules
+
+        def spy(rules: Any) -> Any:
+            calls.append(threading.current_thread() is threading.main_thread())
+            return original(rules)
+
+        monkeypatch.setattr(cleanup_runtime, "compile_rules", spy)
+
+        results = await asyncio.gather(*(cleanup_runtime.rp_rules_for_chat(CHAT_KEY) for _ in range(3)))
+        assert results == [None, None, None]
+        assert await cleanup_runtime.rp_rules_for_chat(CHAT_KEY) is None
+
+        assert calls == [False]
+
+    def test_budget_skips_are_warned_once_per_owner(self) -> None:
+        rules = _rule_set([_rule("/a/g", "b"), _rule("/c/g", "d")], preset_id=-3)
+
+        cleanup_runtime._report_budget_skips(rules, [1])  # noqa: SLF001
+        first = dict(cleanup_runtime._budget_warned)  # noqa: SLF001
+        cleanup_runtime._report_budget_skips(rules, [1])  # noqa: SLF001
+
+        assert list(first) == [-3]
+        assert cleanup_runtime._budget_warned == first  # noqa: SLF001 - 限频期内不再记

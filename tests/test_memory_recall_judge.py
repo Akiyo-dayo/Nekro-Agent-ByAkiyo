@@ -37,6 +37,7 @@ from nekro_agent.services.memory.recall_judge import (
     build_judge_prompt,
     judge_candidates,
     parse_judge_reply,
+    reset_judge_health,
 )
 from nekro_agent.services.memory.retriever import RetrievedMemory
 from nekro_agent.services.memory.round_recall import injected_keys, reset_round_recalls
@@ -51,6 +52,7 @@ CODE = "judge-code"
 def clean_process_state(monkeypatch: pytest.MonkeyPatch) -> Any:
     reset_recall_cooldown()
     reset_round_recalls()
+    reset_judge_health()
     prompt_rounds.reset_prompt_rounds()
     monkeypatch.setattr(config, "MEMORY_ENABLE_SYSTEM", True)
     monkeypatch.setattr(config, "MEMORY_DOMAIN_SCOPE_ENABLED", True)
@@ -147,8 +149,9 @@ def _install_judge(monkeypatch: pytest.MonkeyPatch, verdicts: List[int] | None) 
         conversation: List[str],
         candidates: List[str],
         requester: Any = None,
+        chat_key: str = "",
     ) -> List[int] | None:
-        del model_group_name, requester
+        del model_group_name, requester, chat_key
         state["calls"] += 1
         state["conversations"].append(list(conversation))
         state["candidates"].append(list(candidates))
@@ -257,7 +260,7 @@ class TestJudgeCall:
         import nekro_agent.services.agent.openai as openai_module
 
         self._install_group(monkeypatch)
-        monkeypatch.setattr(judge_module, "JUDGE_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(judge_module, "_judge_timeout", lambda: 0.05)
 
         async def hang(**_kwargs: Any) -> Any:
             await asyncio.Event().wait()
@@ -265,7 +268,64 @@ class TestJudgeCall:
         monkeypatch.setattr(openai_module, "gen_openai_chat_response", hang)
 
         assert await asyncio.wait_for(self._call(), timeout=2.0) is None
-        assert warning_logs == ["记忆筛选失败，按相似度取: reason=超时"]
+        assert warning_logs == ["记忆筛选失败，按相似度取: reason=超时（0.05s）, model_group=judge, chat_key=-, 连续失败 1/3"]
+
+    async def test_repeated_failures_pause_the_group(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        warning_logs: List[str],
+    ) -> None:
+        """实测时 TestFree 多半等满预算被掐断：连续失败后先停用，别让每条消息都白等"""
+        import nekro_agent.services.agent.openai as openai_module
+
+        self._install_group(monkeypatch)
+        calls = {"n": 0}
+
+        async def explode(**_kwargs: Any) -> Any:
+            calls["n"] += 1
+            raise RuntimeError("上游挂了")
+
+        monkeypatch.setattr(openai_module, "gen_openai_chat_response", explode)
+
+        for _ in range(judge_module.BREAKER_FAILURES):
+            assert await self._call() is None
+        assert calls["n"] == judge_module.BREAKER_FAILURES
+        assert any("分钟内不再调用" in line for line in warning_logs)
+
+        # 停用期间不发请求，直接按相似度取
+        assert await self._call() is None
+        assert calls["n"] == judge_module.BREAKER_FAILURES
+
+        # 冷却过了再试
+        real_monotonic = judge_module.time.monotonic
+        monkeypatch.setattr(
+            judge_module.time,
+            "monotonic",
+            lambda: real_monotonic() + judge_module.BREAKER_COOLDOWN_SECONDS + 1,
+        )
+        assert await self._call() is None
+        assert calls["n"] == judge_module.BREAKER_FAILURES + 1
+
+    async def test_a_success_clears_the_failure_count(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import nekro_agent.services.agent.openai as openai_module
+
+        self._install_group(monkeypatch)
+        outcomes = iter(["fail", "fail", "ok", "fail", "fail"])
+        calls = {"n": 0}
+
+        async def flaky(**_kwargs: Any) -> Any:
+            calls["n"] += 1
+            if next(outcomes) == "fail":
+                raise RuntimeError("偶尔失败")
+            return type("Reply", (), {"response_content": "[1]"})()
+
+        monkeypatch.setattr(openai_module, "gen_openai_chat_response", flaky)
+
+        for _ in range(5):
+            await self._call()
+        # 中间那次成功把计数清零了，后两次失败不够停用
+        assert not judge_module._is_paused("judge")  # noqa: SLF001
+        assert calls["n"] == 5
 
     async def test_exception_returns_none(
         self,
@@ -302,7 +362,7 @@ class TestJudgeCall:
         monkeypatch.setattr(openai_module, "gen_openai_chat_response", reply)
 
         assert await self._call() is None
-        assert warning_logs == ["记忆筛选失败，按相似度取: reason=解析失败"]
+        assert warning_logs == ["记忆筛选失败，按相似度取: reason=解析失败, model_group=judge, chat_key=-, 连续失败 1/3"]
 
     async def test_missing_model_group_returns_none(
         self,
@@ -330,6 +390,189 @@ class TestJudgeCall:
         monkeypatch.setattr(openai_module, "gen_openai_chat_response", reply)
 
         assert await self._call() == [1]
+
+
+@pytest.fixture
+def all_logs() -> Any:
+    """收集 DEBUG 及以上的全部日志 (级别, 正文)"""
+    from loguru import logger
+
+    captured: list[tuple[str, str]] = []
+    sink_id = logger.add(
+        lambda message: captured.append((message.record["level"].name, message.record["message"])),
+        level="DEBUG",
+    )
+    try:
+        yield captured
+    finally:
+        logger.remove(sink_id)
+
+
+def _install_upstream(monkeypatch: pytest.MonkeyPatch, outcomes: List[str]) -> dict[str, int]:
+    """按顺序给出上游的表现：`timeout`（挂住直到预算掐断）/ `error` / `ok`"""
+    import nekro_agent.services.agent.openai as openai_module
+
+    monkeypatch.setattr(judge_module, "_judge_timeout", lambda: 0.02)
+    state = {"n": 0}
+    sequence = iter(outcomes)
+
+    async def upstream(**_kwargs: Any) -> Any:
+        state["n"] += 1
+        outcome = next(sequence)
+        if outcome == "timeout":
+            await asyncio.Event().wait()
+        if outcome == "error":
+            raise RuntimeError("Request timed out.")
+        return SimpleNamespace(response_content="[1]")
+
+    monkeypatch.setattr(openai_module, "gen_openai_chat_response", upstream)
+    return state
+
+
+def _judge_group(api_key: str = "breaker-key", base_url: str = "http://judge.invalid") -> dict[str, Any]:
+    return {"judge": ModelConfigGroup(CHAT_MODEL="m", BASE_URL=base_url, API_KEY=api_key)}
+
+
+async def _breaker_call(chat_key: str = "onebot_v11-breaker-group_1") -> Any:
+    return await judge_candidates(
+        model_group_name="judge",
+        conversation=["最近一句"],
+        candidates=["候选一", "候选二"],
+        requester=("onebot_v11", "inst"),
+        chat_key=chat_key,
+    )
+
+
+class TestBreakerObservability:
+    """熔断从触发、停用到解除，每一步在日志里都看得见；配置一改停用立即解除"""
+
+    async def test_failures_carry_group_channel_and_streak_and_the_trip_says_breaker(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        all_logs: List[tuple[str, str]],
+    ) -> None:
+        monkeypatch.setattr(config, "MODEL_GROUPS", _judge_group())
+        _install_upstream(monkeypatch, ["timeout", "error", "timeout"])
+        for _ in range(judge_module.BREAKER_FAILURES):
+            assert await _breaker_call() is None
+        assert judge_module._is_paused("judge")  # noqa: SLF001
+
+        warnings = [text for level, text in all_logs if level == "WARNING"]
+        failures = [text for text in warnings if text.startswith("记忆筛选失败")]
+        assert len(failures) == 3
+        for streak, text in enumerate(failures, 1):
+            assert "model_group=judge" in text
+            assert "chat_key=onebot_v11-breaker-group_1" in text
+            assert f"连续失败 {streak}/3" in text
+        trips = [text for text in warnings if "熔断" in text]
+        assert len(trips) == 1 and "分钟内不再调用" in trips[0] and "model_group=judge" in trips[0]
+        assert all("breaker-key" not in text for _level, text in all_logs), "Key 只以哈希进内存，不落日志"
+
+    async def test_paused_calls_log_once_per_interval_with_remaining_seconds(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        all_logs: List[tuple[str, str]],
+    ) -> None:
+        monkeypatch.setattr(config, "MODEL_GROUPS", _judge_group())
+        state = _install_upstream(monkeypatch, ["error"] * 3)
+        for _ in range(3):
+            await _breaker_call()
+        before = len(all_logs)
+        for _ in range(5):
+            assert await _breaker_call("onebot_v11-breaker-group_2") is None
+        assert state["n"] == 3, "停用期间不发请求"
+        skipped = [(level, text) for level, text in all_logs[before:] if "熔断中" in text]
+        assert len(skipped) == 1, "同一组按间隔限频，不每轮刷一行"
+        level, text = skipped[0]
+        assert level == "INFO"
+        assert "model_group=judge" in text and "chat_key=onebot_v11-breaker-group_2" in text and "剩余" in text
+
+        # 过了限频间隔再记一条
+        real_monotonic = judge_module.time.monotonic
+        monkeypatch.setattr(
+            judge_module.time,
+            "monotonic",
+            lambda: real_monotonic() + judge_module.PAUSED_LOG_INTERVAL_SECONDS + 1,
+        )
+        assert await _breaker_call() is None
+        assert len([text for _level, text in all_logs[before:] if "熔断中" in text]) == 2
+
+    async def test_cooldown_expiry_logs_the_recovery(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        all_logs: List[tuple[str, str]],
+    ) -> None:
+        monkeypatch.setattr(config, "MODEL_GROUPS", _judge_group())
+        state = _install_upstream(monkeypatch, ["error"] * 3 + ["ok"])
+        for _ in range(3):
+            await _breaker_call()
+        real_monotonic = judge_module.time.monotonic
+        monkeypatch.setattr(
+            judge_module.time,
+            "monotonic",
+            lambda: real_monotonic() + judge_module.BREAKER_COOLDOWN_SECONDS + 1,
+        )
+        assert await _breaker_call() == [0]
+        assert state["n"] == 4
+        recovered = [text for level, text in all_logs if level == "INFO" and "熔断解除" in text]
+        assert recovered == ["记忆筛选熔断解除，恢复调用: model_group=judge, reason=冷却到期"]
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            pytest.param("key", id="new_api_key"),
+            pytest.param("base_url", id="new_base_url"),
+            pytest.param("timeout", id="new_judge_timeout"),
+        ],
+    )
+    async def test_fixing_the_config_lifts_the_pause_at_once(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        all_logs: List[tuple[str, str]],
+        change: str,
+    ) -> None:
+        monkeypatch.setattr(config, "MODEL_GROUPS", _judge_group())
+        state = _install_upstream(monkeypatch, ["error"] * 3 + ["ok"])
+        for _ in range(3):
+            await _breaker_call()
+        assert judge_module._is_paused("judge")  # noqa: SLF001
+
+        if change == "key":
+            monkeypatch.setattr(config, "MODEL_GROUPS", _judge_group(api_key="fixed-key"))
+        elif change == "base_url":
+            monkeypatch.setattr(config, "MODEL_GROUPS", _judge_group(base_url="http://fixed.invalid"))
+        else:
+            monkeypatch.setattr(judge_module, "_judge_timeout", lambda: 0.05)
+
+        assert await _breaker_call() == [0], "改好配置后这一轮就真的去调了"
+        assert state["n"] == 4
+        recovered = [text for level, text in all_logs if level == "INFO" and "熔断解除" in text]
+        assert len(recovered) == 1 and "配置已变更" in recovered[0]
+        assert all("fixed-key" not in text and "breaker-key" not in text for _level, text in all_logs)
+
+    async def test_unchanged_config_keeps_the_pause(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(config, "MODEL_GROUPS", _judge_group())
+        state = _install_upstream(monkeypatch, ["error"] * 3)
+        for _ in range(3):
+            await _breaker_call()
+        # 重新写入一份内容相同的配置（例如保存了别的设置）：不算修好，照旧停用
+        monkeypatch.setattr(config, "MODEL_GROUPS", _judge_group())
+        assert await _breaker_call() is None
+        assert state["n"] == 3
+
+    async def test_missing_group_pause_lifts_once_the_group_is_added(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(config, "MODEL_GROUPS", {})
+        for _ in range(3):
+            assert await _breaker_call() is None
+        assert judge_module._is_paused("judge")  # noqa: SLF001
+        monkeypatch.setattr(config, "MODEL_GROUPS", _judge_group())
+        state = _install_upstream(monkeypatch, ["ok"])
+        assert await _breaker_call() == [0]
+        assert state["n"] == 1
+
+    def test_is_judge_paused_is_false_for_an_empty_or_healthy_group(self) -> None:
+        assert judge_module.is_judge_paused("") is False
+        assert judge_module.is_judge_paused("judge") is False
 
 
 class TestInjection:
@@ -427,6 +670,43 @@ class TestInjection:
         assert state["compiled"] == [[1, 2]]
         assert draft.memory_judge == {"mode": "fallback", "pool": 3, "kept": 2}
         assert round_recall.judged_verdicts(CODE) == {}
+
+    async def test_paused_group_is_recorded_as_paused_not_as_a_failure(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        all_logs: List[tuple[str, str]],
+    ) -> None:
+        """熔断停用中的一轮：不调模型，按相似度兜底，明细记 `paused`，日志里有一条「熔断中」"""
+        monkeypatch.setattr(config, "MEMORY_RECALL_JUDGE_MODEL_GROUP", "judge")
+        monkeypatch.setattr(config, "MODEL_GROUPS", _judge_group())
+        upstream = _install_upstream(monkeypatch, ["error"] * 3)
+        for _ in range(3):
+            await _breaker_call()
+        assert judge_module._is_paused("judge")  # noqa: SLF001
+
+        channel = _channel(cooldown_rounds=0)
+        state = _install_retrieval(
+            monkeypatch,
+            [[_memory(1, similarity=0.9), _memory(2, similarity=0.85), _memory(3, similarity=0.52)]],
+        )
+        calls = _install_judge(monkeypatch, [0])
+        draft = _draft(CODE, channel)
+        before = len(all_logs)
+
+        rendered = await history_module._inject_memory_context(  # noqa: SLF001
+            workspace_id=None,
+            recent_messages=[],
+            channel=channel,
+            one_time_code=CODE,
+        )
+
+        assert calls["calls"] == 0 and upstream["n"] == 3, "停用中不调模型"
+        assert "记忆内容 1" in rendered and "记忆内容 2" in rendered
+        assert state["compiled"] == [[1, 2]], "与调用失败一样按默认阈值兜底"
+        assert draft.memory_judge == {"mode": "paused", "pool": 3, "kept": 2}
+        assert round_recall.judged_verdicts(CODE) == {}, "下一轮照常再判"
+        paused_logs = [text for _level, text in all_logs[before:] if "熔断中" in text]
+        assert len(paused_logs) == 1 and f"chat_key={channel.chat_key}" in paused_logs[0]
 
     async def test_low_similarity_candidate_enters_the_pool_only_when_judging(
         self,

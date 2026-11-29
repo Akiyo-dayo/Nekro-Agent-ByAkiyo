@@ -353,6 +353,19 @@ class TestPersons:
         p1 = next(node for node in graph.nodes if node.id == "paragraph-%d" % world.p["p1"].id)
         assert (p1.metadata["memory_status"], p1.metadata["origin_chat_key"]) == ("active", CHAT_A1)
 
+    async def test_person_nodes_carry_the_instances_of_their_paragraphs(self, world: World) -> None:  # noqa: ARG002
+        # u1 在两个人实例里都有段落（全局视图按账号各算各的，并到一个节点上）
+        await _paragraph(instance_key="b1", persons=("u1",), days=20)
+
+        graph = await _graph(_platform())
+        people = _persons(graph)
+
+        assert people["u1"]["instances"] == [
+            {"adapter_key": ADAPTER, "instance_key": "a1"},
+            {"adapter_key": ADAPTER, "instance_key": "b1"},
+        ]
+        assert people["u9"]["instances"] == [{"adapter_key": ADAPTER, "instance_key": "b1"}]
+
 
 class TestFilters:
     async def test_inactive_rows_on_request(self, world: World) -> None:

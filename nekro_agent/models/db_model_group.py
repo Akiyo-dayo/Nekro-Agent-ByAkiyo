@@ -267,7 +267,7 @@ class DBModelGroup(Model):
             ENABLE_VISION=self.enable_vision,
             ENABLE_COT=self.enable_cot,
             PREFILL_MODE=self.prefill_mode if self.prefill_mode in ("off", "assistant", "deepseek") else "off",
-            API_FORMAT=self.api_format if self.api_format in ("openai", "gemini") else "openai",
+            API_FORMAT=self.api_format if self.api_format in ("openai", "gemini", "anthropic") else "openai",
             # 手改库写出越界值时夹回合法区间：这一行要进运行时视图，校验失败会让整组不可用
             CONTEXT_LENGTH=_clamped_context_length(self.context_length),
             TOKEN_COUNT_FACTOR=_clamped_token_factor(self.token_count_factor),

@@ -52,8 +52,8 @@ export interface ModelGroupConfig {
   ENABLE_COT?: boolean
   /** 预填方式；后端默认 off */
   PREFILL_MODE?: 'off' | 'assistant' | 'deepseek'
-  /** 聊天接口格式；后端默认 openai（OpenAI 兼容） */
-  API_FORMAT?: 'openai' | 'gemini'
+  /** 聊天接口格式；后端默认 openai（OpenAI 兼容），gemini / anthropic 走各自的原生接口 */
+  API_FORMAT?: 'openai' | 'gemini' | 'anthropic'
   /** 模型上下文窗口（token）；0 = 未填 */
   CONTEXT_LENGTH?: number
   /** 分词系数（相对 o200k_base）；0 = 按模型名自动取 */

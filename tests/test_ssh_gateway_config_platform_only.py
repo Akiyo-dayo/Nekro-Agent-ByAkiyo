@@ -7,6 +7,9 @@
 
 前端设置页的分类标签是从接口返回的配置项里现推出来的（`pages/settings/system.tsx`），后端把
 这一组滤掉以后，租户在「CC 工作区」标签里就看不到它们，不需要另改前端。
+
+文件末尾另有一组：旧的运行状态邮件七项（`MAIL_*`）按整键登记在同一份平台方专属名单里。它们是平台方
+自己的状态邮件的发信参数与收件人；账号与授权码本来就是掩码，但开关、收件人、服务器、端口是原值。
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ from typing import AsyncIterator, List, Optional
 import pytest
 from tortoise import Tortoise
 
-from nekro_agent.core.config import CoreConfig
+from nekro_agent.core.config import CoreConfig, config
 from nekro_agent.models.db_tenant import DBTenant
 from nekro_agent.models.db_user import DBUser
 from nekro_agent.routers import config as config_router
@@ -162,3 +165,101 @@ async def test_platform_admin_still_reads_and_writes_the_group(db: None, writes:
         _current_user=platform_admin(),
     )
     assert writes == [("set", "system", "SSH_GATEWAY_MAX_CHANNELS_PER_WORKSPACE", "8")]
+
+
+# ==== 旧的运行状态邮件七项 ====
+
+LEGACY_MAIL_KEYS = (
+    "MAIL_ENABLED",
+    "MAIL_USERNAME",
+    "MAIL_PASSWORD",
+    "MAIL_TARGET",
+    "MAIL_HOSTNAME",
+    "MAIL_PORT",
+    "MAIL_STARTTLS",
+)
+MAIL_RECIPIENT = "ops@example.com"
+MAIL_SERVER = "smtp.example.com"
+
+
+@pytest.fixture
+def legacy_mail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """平台方填过的旧状态邮件配置：开着、有收件人、有服务器与端口"""
+    monkeypatch.setattr(config, "MAIL_ENABLED", True)
+    monkeypatch.setattr(config, "MAIL_TARGET", [MAIL_RECIPIENT])
+    monkeypatch.setattr(config, "MAIL_HOSTNAME", MAIL_SERVER)
+    monkeypatch.setattr(config, "MAIL_PORT", 465)
+
+
+def test_every_legacy_status_mail_key_is_platform_only() -> None:
+    """七项按整键登记；字段本身都还在；别的作用域里的同名项不算，名字相近的项也不被带上"""
+    for name in LEGACY_MAIL_KEYS:
+        assert name in CoreConfig.model_fields, name
+        assert config_router._is_platform_only_config("system", name), name  # noqa: SLF001
+    assert config_router._is_platform_only_config("plugin_basic", "MAIL_TARGET") is False  # noqa: SLF001
+    assert config_router._is_platform_only_config("system", "MAIL_TARGET_EXTRA") is False  # noqa: SLF001
+
+
+async def test_tenant_does_not_see_the_legacy_status_mail_items(db: None, legacy_mail: None) -> None:
+    """租户的系统配置列表里七项都没有，收件人与服务器的原值不出现在任何一项里；单项读按「不存在」处理"""
+    items = await config_router.get_config_list(config_key="system", _current_user=tenant_admin())
+    keys = {item.key for item in items}
+    assert not keys & set(LEGACY_MAIL_KEYS)
+    assert "COMMAND_ENABLED" in keys
+
+    dumped = str([item.value for item in items])
+    assert MAIL_RECIPIENT not in dumped
+    assert MAIL_SERVER not in dumped
+
+    for name in LEGACY_MAIL_KEYS:
+        with pytest.raises(ConfigNotFoundError):
+            await config_router.get_config_item(config_key="system", item_key=name, _current_user=tenant_admin())
+
+
+async def test_tenant_cannot_write_the_legacy_status_mail_items(db: None, writes: List[tuple]) -> None:
+    """三条写路径都是 403，判据报的是「平台方权限边界」，一次都没落到写盘"""
+    for name, value in (("MAIL_TARGET", f'["{MAIL_RECIPIENT}"]'), ("MAIL_ENABLED", "true"), ("MAIL_PORT", "25")):
+        with pytest.raises(PermissionDeniedError) as excinfo:
+            await config_router._assert_tenant_may_write(tenant_admin(), "system", {name: value})  # noqa: SLF001
+        assert "平台方权限边界" in str(excinfo.value.detail), name
+
+    with pytest.raises(PermissionDeniedError):
+        await config_router.set_config_value(
+            config_key="system",
+            item_key="MAIL_HOSTNAME",
+            value=MAIL_SERVER,
+            _current_user=tenant_admin(),
+        )
+    with pytest.raises(PermissionDeniedError):
+        await config_router.batch_update_config(
+            config_key="system",
+            body=config_router.BatchUpdateConfig(configs={"MAIL_TARGET": f'["{MAIL_RECIPIENT}"]'}),
+            _current_user=tenant_admin(),
+        )
+    assert writes == []
+
+
+async def test_platform_admin_still_reads_and_writes_the_legacy_status_mail_items(
+    db: None,
+    legacy_mail: None,
+    writes: List[tuple],
+) -> None:
+    items = await config_router.get_config_list(config_key="system", _current_user=platform_admin())
+    by_key = {item.key: item for item in items}
+    assert set(LEGACY_MAIL_KEYS) <= set(by_key)
+    assert by_key["MAIL_TARGET"].value == [MAIL_RECIPIENT]
+
+    item = await config_router.get_config_item(
+        config_key="system",
+        item_key="MAIL_HOSTNAME",
+        _current_user=platform_admin(),
+    )
+    assert item.value == MAIL_SERVER
+
+    await config_router.set_config_value(
+        config_key="system",
+        item_key="MAIL_PORT",
+        value="587",
+        _current_user=platform_admin(),
+    )
+    assert writes == [("set", "system", "MAIL_PORT", "587")]

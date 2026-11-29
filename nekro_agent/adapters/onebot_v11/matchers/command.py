@@ -225,6 +225,10 @@ async def command_guard(
     """旧版命令前置校验。"""
     del bot
 
+    # 系统配置的「全局命令开关」关掉时，市场插件经旧接口注册的命令也一起停
+    if not config.COMMAND_ENABLED:
+        await matcher.finish()
+
     chat_key = event.chat_key
     chat_type = event.chat_type
     db_chat_channel: DBChatChannel = await DBChatChannel.get_channel(chat_key=chat_key)
@@ -263,6 +267,9 @@ async def reset_command_guard(
     matcher: LegacyMatcher,
 ) -> tuple[str, str, str, ChatType]:
     """旧版 reset 命令鉴权。"""
+
+    if not config.COMMAND_ENABLED:
+        await matcher.finish()
 
     chat_key = event.chat_key
     chat_type = event.chat_type

@@ -78,6 +78,7 @@
       "apiFormat": "API format",
       "apiFormatOpenai": "OpenAI compatible",
       "apiFormatGemini": "Gemini native",
+      "apiFormatAnthropic": "Claude native (Anthropic)",
       "contextLength": "Context length (tokens)",
       "tokenCountFactor": "Token factor",
       "temperature": "Temperature",
@@ -97,7 +98,7 @@
       "vision": "Enable model vision capability. Turn on only for models that really accept image input; enabling it on a text-only model makes every round fail upstream.",
       "cot": "Enable NA-provided Chain of Thought. Disable if model supports native CoT.",
       "prefillMode": "Turn this on only when the service really treats a trailing assistant message as the start of the reply. If the provider rejects it, the prefill is removed and the request retried once, and this group stops sending prefill for a while.",
-      "apiFormat": "With Gemini native, enter the API base URL up to the version, e.g. https://generativelanguage.googleapis.com/v1beta; native parameters such as thinking budget and safety thresholds go in the extra request body's generationConfig / safetySettings.",
+      "apiFormat": "With Gemini native, enter the API base URL up to the version, e.g. https://generativelanguage.googleapis.com/v1beta; native parameters such as thinking budget and safety thresholds go in the extra request body's generationConfig / safetySettings. With Claude native, enter the domain or /v1, e.g. https://api.anthropic.com; sampling parameters are not sent (newer models reject them), and native parameters such as thinking and effort go in the extra parameters, e.g. {\"thinking\": {\"type\": \"adaptive\"}, \"output_config\": {\"effort\": \"high\"}}.",
       "contextLength": "Enter this model's real context window. The per-round worldbook budget is a percentage of it; 0 means unset and is estimated at 32768. A larger value injects more worldbook content and costs more",
       "tokenCountFactor": "How many or how few tokens this model's tokenizer produces compared with o200k_base; 0 means infer from the model name (DeepSeek 0.80, Gemini 0.89, Qwen 0.90, Claude 1.29, etc.)",
       "budgetEstimate": "With the global settings, the worldbook is capped at about {{budget}} tokens per round (about {{approx}} chars)",
@@ -278,11 +279,6 @@
       "shared": "Shared with tenants",
       "private": "Platform only"
     }
-  },
-  "worldbookBudgetNotice": {
-    "title": "Worldbook budgets are now measured in tokens",
-    "hint": "To switch to SillyTavern's defaults: set the context percentage to 25 and the token cap to 0",
-    "ack": "Got it"
   },
   "theme": {
     "title": "Theme",

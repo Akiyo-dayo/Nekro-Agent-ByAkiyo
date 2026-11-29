@@ -15,6 +15,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import AddCircleOutlineIcon from '@mui/icons-material/AddCircleOutline'
 import CheckCircleIcon from '@mui/icons-material/CheckCircle'
+import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline'
+import PlayArrowIcon from '@mui/icons-material/PlayArrow'
 import QrCode2Icon from '@mui/icons-material/QrCode2'
 import RadioButtonUncheckedIcon from '@mui/icons-material/RadioButtonUnchecked'
 import ActionButton from '../../../../components/common/ActionButton'
@@ -33,7 +35,7 @@ interface BuiltinNapCatStepProps {
 /** 容器创建阶段轮询更密一些，拉镜像/启动的状态变化需要及时反馈 */
 const CREATE_POLL_INTERVAL_MS = 3000
 
-type PhaseStatus = 'pending' | 'active' | 'done'
+type PhaseStatus = 'pending' | 'active' | 'done' | 'failed'
 
 export default function BuiltinNapCatStep({ instanceKey }: BuiltinNapCatStepProps) {
   const { t } = useTranslation('console-setup')
@@ -43,6 +45,8 @@ export default function BuiltinNapCatStep({ instanceKey }: BuiltinNapCatStepProp
 
   const [qrDialogOpen, setQrDialogOpen] = useState(false)
   const [loginDone, setLoginDone] = useState(false)
+  /** 创建 / 启动失败的原因（后端已按界面语言给出完整一句话），失败后一直留在页面上，不只是一闪而过的通知 */
+  const [failure, setFailure] = useState('')
 
   const containerQueryKey = ['console-container', instanceKey]
 
@@ -55,17 +59,36 @@ export default function BuiltinNapCatStep({ instanceKey }: BuiltinNapCatStepProp
 
   const createMutation = useMutation({
     mutationFn: () => consoleContainerApi.createContainer(instanceKey),
+    onMutate: () => setFailure(''),
     onSuccess: result => {
       notification.success(result.message || t('panel.createStarted'))
       void queryClient.invalidateQueries({ queryKey: containerQueryKey })
     },
-    onError: (error: Error) => notification.error(error.message),
+    onError: (error: Error) => {
+      setFailure(error.message)
+      notification.error(error.message)
+      void queryClient.invalidateQueries({ queryKey: containerQueryKey })
+    },
+  })
+
+  const startMutation = useMutation({
+    mutationFn: () => consoleContainerApi.startContainer(instanceKey),
+    onMutate: () => setFailure(''),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: containerQueryKey }),
+    onError: (error: Error) => {
+      setFailure(error.message)
+      notification.error(error.message)
+    },
   })
 
   const state = container?.state ?? 'absent'
   const containerPresent = CONTAINER_PRESENT_STATES.includes(state)
   const isRunning = state === 'running'
-  const creating = createMutation.isPending || (containerPresent && !isRunning)
+  const pending = createMutation.isPending || startMutation.isPending
+  // 容器在、但停在「已创建 / 已退出」且没有请求在途：启动失败了（之前这里一直转圈，没有任何提示）
+  const stalled = containerPresent && !pending && (state === 'created' || state === 'exited')
+  const startFailed = stalled || (Boolean(failure) && !pending && !isRunning)
+  const creating = pending || (containerPresent && !isRunning && !stalled)
 
   const phases: { key: string; status: PhaseStatus }[] = [
     {
@@ -74,7 +97,7 @@ export default function BuiltinNapCatStep({ instanceKey }: BuiltinNapCatStepProp
     },
     {
       key: 'start',
-      status: isRunning ? 'done' : containerPresent ? 'active' : 'pending',
+      status: isRunning ? 'done' : startFailed ? 'failed' : containerPresent ? 'active' : 'pending',
     },
     {
       key: 'login',
@@ -85,9 +108,11 @@ export default function BuiltinNapCatStep({ instanceKey }: BuiltinNapCatStepProp
   const phaseColor = (status: PhaseStatus) =>
     status === 'done'
       ? theme.palette.success.main
-      : status === 'active'
-        ? theme.palette.primary.main
-        : theme.palette.text.disabled
+      : status === 'failed'
+        ? theme.palette.error.main
+        : status === 'active'
+          ? theme.palette.primary.main
+          : theme.palette.text.disabled
 
   if (isLoading) {
     return (
@@ -113,6 +138,8 @@ export default function BuiltinNapCatStep({ instanceKey }: BuiltinNapCatStepProp
                   <Box sx={{ width: 24, display: 'flex', justifyContent: 'center' }}>
                     {phase.status === 'done' ? (
                       <CheckCircleIcon sx={{ fontSize: 20, color }} />
+                    ) : phase.status === 'failed' ? (
+                      <ErrorOutlineIcon sx={{ fontSize: 20, color }} />
                     ) : phase.status === 'active' ? (
                       <CircularProgress size={16} />
                     ) : (
@@ -148,6 +175,28 @@ export default function BuiltinNapCatStep({ instanceKey }: BuiltinNapCatStepProp
           </Stack>
         </CardContent>
       </Card>
+
+      {failure && !isRunning ? (
+        <Alert severity="error" sx={{ width: '100%' }}>
+          {failure}
+        </Alert>
+      ) : null}
+
+      {stalled ? (
+        <Stack spacing={1.5} alignItems="flex-start">
+          <Alert severity="warning" sx={{ width: '100%' }}>
+            {t('builtin.stalled', { state: t(`console:container.${state}`) })}
+          </Alert>
+          <ActionButton
+            tone="primary"
+            startIcon={<PlayArrowIcon />}
+            disabled={startMutation.isPending}
+            onClick={() => startMutation.mutate()}
+          >
+            {t('builtin.startAgain')}
+          </ActionButton>
+        </Stack>
+      ) : null}
 
       {!containerPresent ? (
         <Stack spacing={1.5} alignItems="flex-start">

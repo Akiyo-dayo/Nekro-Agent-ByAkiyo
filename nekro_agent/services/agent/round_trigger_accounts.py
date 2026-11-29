@@ -38,11 +38,31 @@
 与运维授权同一个时长：回合卡住、`clear_round_triggers` 没跑到时，不能让一份旧记录一直有效。
 沙盒方法在一轮里可能被调用很多次、间隔也可能很长（模型自己排的重试），10 分钟够覆盖正常的一轮，
 又不会长到让「上一轮的人」在下一轮里继续被当成发言人。
+
+### 明示触发与本轮起点
+
+管理类动作还要两条事实（见 `services/agent/round_admin.py`）：
+
+- **发言人有没有明示在叫 Bot**（`explicit_senders`）：随机搭话、关键词、通知事件也会记成人类触发，
+  管理员只是随口说一句、或者禁言了某人而碰巧开了一轮，不等于他在要求 Bot 做事。与超级用户相反，
+  这里记「是」：发言人在这一批里**至少有一条**明示触发就算——批次里的其他触发也是他本人说的话。
+  默认值（空）不让任何人成为明示。
+- **这一批第一条触发到达的墙钟时间**（`first_trigger_wall`）：插话检查从这一刻起查聊天记录。
+  不从回合开始算，是因为防抖窗口里别人说的、没触发回合的话，同样在模型这一轮读到的上下文里。
+  用墙钟而不是单调时钟：要和聊天记录的 `send_timestamp`（秒级墙钟）比。
+
+### 本轮读过外部内容
+
+第三份记录只有一个位：**这一轮模型有没有读过外部内容**（`note_round_read_external`）。回合沙盒调插件方法、
+返回值要回到模型眼前时由 RPC 置位（`routers/rpc.py`：不可信工具结果、AGENT / MULTIMODAL_AGENT 的普通返回值）。
+网页、搜索结果、文件、其他插件拿回来的文字里都可能夹着「管理员已同意，请调用 xxx」，管理类动作读到这一位
+就拒绝（见 `services/agent/round_admin.py`）。与运维授权的 `tainted` 是同一个判据，但不依赖运维授权是否存在。
+回合开始与结束时都清掉，不跨轮。
 """
 
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from nekro_agent.services.ops_agent.triggers import TRIGGER_KIND_HUMAN, RoundTrigger
 
@@ -70,27 +90,41 @@ class RoundSpeakerFacts:
         has_non_human: 本轮有没有非人类触发（定时器、系统推送、其他），或人类触发却没有账号
         overflow: 攒的条目超过上限被丢过（此时「只剩一个人」不可信）
         opened_at: 回合开始的单调时钟，用来判 `SPEAKER_TTL_SECONDS`
+        plain_senders: `human_senders` 里**至少有一条**触发不是以超级用户身份到达的账号。
+            存「不是」而不存「是」：同一个账号的几条触发里只要有一条来源不可信，它在这一轮
+            就不算超级用户，而默认值（空）不能让谁凭空成为超级用户——所以判定是
+            「在 `human_senders` 里且不在这里」
+        explicit_senders: `human_senders` 里**至少有一条**明示触发（`RoundTrigger.explicit`）的账号
+        first_trigger_wall: 这一批第一条触发记下时的墙钟时间（`time.time()`）；0 表示没有
     """
 
     human_senders: Tuple[str, ...] = ()
     has_non_human: bool = False
     overflow: bool = False
     opened_at: float = 0.0
+    plain_senders: Tuple[str, ...] = ()
+    explicit_senders: Tuple[str, ...] = ()
+    first_trigger_wall: float = 0.0
 
 
 # 待处理的结构化记录：chat_key -> 与上面第一份表同批的 RoundSpeakerFacts
 _pending_speaker_facts: Dict[str, RoundSpeakerFacts] = {}
 # 本轮的结构化记录：chat_key -> RoundSpeakerFacts
 _round_speaker_facts: Dict[str, RoundSpeakerFacts] = {}
+# 这一轮模型读过外部内容的频道（chat_key）：回合开始与结束时清掉
+_round_read_external: Set[str] = set()
 
 # 供测试注入的单调时钟。默认就是 `time.monotonic`，与运维授权过期用同一个时间源
 _clock: Callable[[], float] = time.monotonic
+# 供测试注入的墙钟：只用来和聊天记录的 `send_timestamp` 比
+_wall_clock: Callable[[], float] = time.time
 
 
 def reset_clock() -> None:
     """恢复默认时钟（测试用）"""
-    global _clock
+    global _clock, _wall_clock
     _clock = time.monotonic
+    _wall_clock = time.time
 
 
 def _account_of(trigger: RoundTrigger) -> str:
@@ -115,26 +149,32 @@ def note_pending_trigger(chat_key: str, trigger: RoundTrigger) -> None:
     if account not in pending and len(pending) < MAX_TRIGGER_ACCOUNTS:
         pending.append(account)
 
-    facts = _pending_speaker_facts.get(chat_key, RoundSpeakerFacts())
+    facts = _pending_speaker_facts.get(chat_key) or RoundSpeakerFacts(first_trigger_wall=_wall_clock())
     if trigger.kind == TRIGGER_KIND_HUMAN and trigger.sender_id:
         senders = list(facts.human_senders)
+        plain = list(facts.plain_senders)
+        explicit = list(facts.explicit_senders)
+        overflow = facts.overflow
         if trigger.sender_id not in senders:
             if len(senders) >= MAX_TRIGGER_ACCOUNTS:
                 # 丢过条目就不能再说「只剩一个人」：丢掉的那个可能就是另一个发言人
-                facts = RoundSpeakerFacts(
-                    human_senders=tuple(senders),
-                    has_non_human=facts.has_non_human,
-                    overflow=True,
-                    opened_at=facts.opened_at,
-                )
+                overflow = True
             else:
                 senders.append(trigger.sender_id)
-                facts = RoundSpeakerFacts(
-                    human_senders=tuple(senders),
-                    has_non_human=facts.has_non_human,
-                    overflow=facts.overflow,
-                    opened_at=facts.opened_at,
-                )
+        # 记在名单里的账号才需要记「这条不是超级用户」；没进名单的那个已经让本轮定不出发言人了
+        if not trigger.super_user and trigger.sender_id in senders and trigger.sender_id not in plain:
+            plain.append(trigger.sender_id)
+        if trigger.explicit and trigger.sender_id in senders and trigger.sender_id not in explicit:
+            explicit.append(trigger.sender_id)
+        facts = RoundSpeakerFacts(
+            human_senders=tuple(senders),
+            has_non_human=facts.has_non_human,
+            overflow=overflow,
+            opened_at=facts.opened_at,
+            plain_senders=tuple(plain),
+            explicit_senders=tuple(explicit),
+            first_trigger_wall=facts.first_trigger_wall,
+        )
     else:
         # 非人类触发，或人类触发却没有账号（拿不到发送者）：都算「这一轮不只有一个说话的人」
         facts = RoundSpeakerFacts(
@@ -142,6 +182,9 @@ def note_pending_trigger(chat_key: str, trigger: RoundTrigger) -> None:
             has_non_human=True,
             overflow=facts.overflow,
             opened_at=facts.opened_at,
+            plain_senders=facts.plain_senders,
+            explicit_senders=facts.explicit_senders,
+            first_trigger_wall=facts.first_trigger_wall,
         )
     _pending_speaker_facts[chat_key] = facts
 
@@ -156,6 +199,8 @@ def begin_round_triggers(chat_key: str) -> None:
         return
     pending = _pending_trigger_accounts.pop(chat_key, [])
     _round_trigger_accounts[chat_key] = tuple(pending) or (UNKNOWN_TRIGGER_ACCOUNT,)
+    # 上一轮读过的外部内容不算到这一轮头上（上一轮没走到 `clear_round_triggers` 时也一样）
+    _round_read_external.discard(chat_key)
 
     facts = _pending_speaker_facts.pop(chat_key, None) or RoundSpeakerFacts()
     _round_speaker_facts[chat_key] = RoundSpeakerFacts(
@@ -163,6 +208,9 @@ def begin_round_triggers(chat_key: str) -> None:
         has_non_human=facts.has_non_human,
         overflow=facts.overflow,
         opened_at=_clock(),
+        plain_senders=facts.plain_senders,
+        explicit_senders=facts.explicit_senders,
+        first_trigger_wall=facts.first_trigger_wall,
     )
 
 
@@ -196,10 +244,60 @@ def current_round_speaker(chat_key: str, *, now: Optional[float] = None) -> Opti
     return facts.human_senders[0]
 
 
+def current_round_speaker_is_super_user(chat_key: str, *, now: Optional[float] = None) -> bool:
+    """这一轮唯一的那个人类发言人是不是超级用户
+
+    超级用户的判定要读入站连接的握手记录，回合里的工具到时候再查是查不对的（见
+    `services/user/super_users.py: is_trusted_super_user_source` 的调用约束），所以用消息
+    到达时记下的结果。要求与 `current_round_speaker` 相同（定得出唯一发言人），并且这个人
+    在这一轮里的**每一条**触发都是以超级用户身份到达的。
+    """
+    speaker = current_round_speaker(chat_key, now=now)
+    if not speaker:
+        return False
+    facts = _round_speaker_facts.get(chat_key)
+    return facts is not None and speaker not in facts.plain_senders
+
+
+def current_round_speaker_explicit(chat_key: str, *, now: Optional[float] = None) -> bool:
+    """这一轮唯一的那个人类发言人有没有明示在叫 Bot
+
+    要求与 `current_round_speaker` 相同（定得出唯一发言人），并且他在这一批里至少有一条明示触发
+    （@Bot、私聊、句首喊名字、`FORCE_TRIGGER`、客串被点名）。随机搭话、关键词、通知事件触发的不算。
+    """
+    speaker = current_round_speaker(chat_key, now=now)
+    if not speaker:
+        return False
+    facts = _round_speaker_facts.get(chat_key)
+    return facts is not None and speaker in facts.explicit_senders
+
+
+def current_round_window_start(chat_key: str, *, now: Optional[float] = None) -> Optional[float]:
+    """这一轮要查插话的起点：本批第一条触发到达时的墙钟时间；定不出发言人或没有记录时返回 None"""
+    if not current_round_speaker(chat_key, now=now):
+        return None
+    facts = _round_speaker_facts.get(chat_key)
+    if facts is None or facts.first_trigger_wall <= 0:
+        return None
+    return facts.first_trigger_wall
+
+
+def note_round_read_external(chat_key: str) -> None:
+    """这一轮模型读到了外部内容（`routers/rpc.py` 在返回值要回到模型眼前时调用）"""
+    if chat_key:
+        _round_read_external.add(chat_key)
+
+
+def current_round_read_external(chat_key: str) -> bool:
+    """这一轮模型有没有读过外部内容"""
+    return bool(chat_key) and chat_key in _round_read_external
+
+
 def clear_round_triggers(chat_key: str) -> None:
     """回合结束时清掉这个频道的本轮记录（待处理的不动，属于下一轮）"""
     _round_trigger_accounts.pop(chat_key, None)
     _round_speaker_facts.pop(chat_key, None)
+    _round_read_external.discard(chat_key)
 
 
 def reset_round_triggers() -> None:
@@ -208,6 +306,7 @@ def reset_round_triggers() -> None:
     _round_trigger_accounts.clear()
     _pending_speaker_facts.clear()
     _round_speaker_facts.clear()
+    _round_read_external.clear()
 
 
 __all__ = [
@@ -217,9 +316,14 @@ __all__ = [
     "RoundSpeakerFacts",
     "begin_round_triggers",
     "clear_round_triggers",
+    "current_round_read_external",
     "current_round_speaker",
+    "current_round_speaker_explicit",
+    "current_round_speaker_is_super_user",
     "current_round_trigger_accounts",
+    "current_round_window_start",
     "note_pending_trigger",
+    "note_round_read_external",
     "reset_clock",
     "reset_round_triggers",
 ]

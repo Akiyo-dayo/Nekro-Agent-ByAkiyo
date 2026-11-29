@@ -58,7 +58,8 @@ const OnebotEndpointCard = lazy(() => import('./components/OnebotEndpointCard'))
 function formatDateTime(value: string | null, fallback: string): string {
   if (!value) return fallback
   const timestamp = new Date(value).getTime()
-  if (Number.isNaN(timestamp)) return fallback
+  // Docker 给从没启动过的容器的是零时间 `0001-01-01T00:00:00Z`，按「没有」显示，别显示成 12/31/1
+  if (Number.isNaN(timestamp) || timestamp <= 0) return fallback
   return new Date(timestamp).toLocaleString()
 }
 

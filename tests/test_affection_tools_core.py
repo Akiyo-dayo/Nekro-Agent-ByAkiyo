@@ -7,7 +7,11 @@
   运营动作（人工调整、重置、合并补偿）一分都不占；
 - 不重复计分：同一段对话里已经被工具调过的人，后台评估不能再判一次；
 - 称呼的写入口：分数与互动痕迹一概不动，NUL / 换行 / 超长由入口统一清洗，
-  三种「顺带清描述」的路径各自保留或清除称呼的语义要分清。
+  三种「顺带清描述」的路径各自保留或清除称呼的语义要分清；
+- 称呼的历史：改称呼那条流水的理由带新旧称呼（从无到有、改、清除三种写法），
+  认「这是一条改称呼的流水」按前缀；
+- 阶段变化登记：只有模型写分跨了阶段才记，运营动作不记，重置与只清印象会删，
+  只在进程内、有时限、条目太多时清掉过期的。
 
 夹具范式照抄 `tests/test_affection_milestones_flow.py`：内存 SQLite 建真表、频道用替身、
 评估模型用固定返回的替身。不另造一套的理由是同一份判据只能有一处实现，测试里的
@@ -16,6 +20,7 @@
 
 import time
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import pytest
@@ -26,22 +31,31 @@ from nekro_agent.core.config import CoreConfig, config
 from nekro_agent.models.db_affection import DBAffection, DBAffectionEvent
 from nekro_agent.models.db_chat_message import DBChatMessage
 from nekro_agent.schemas.chat_message import ChatType
+from nekro_agent.services.affection import store as affection_store
 from nekro_agent.services.affection.evaluator import evaluate_channel, reset_evaluation_throttle
 from nekro_agent.services.affection.key import AffectionKey
 from nekro_agent.services.affection.merge import merge_accounts
 from nekro_agent.services.affection.stage import (
     MODEL_SOURCES,
     AffectionEventSource,
+    AffectionStage,
     AffectionWindowUsage,
 )
 from nekro_agent.services.affection.store import (
     MAX_CALL_NAME_LENGTH,
+    MAX_EVENT_TEXT_LENGTH,
+    AdminWriteGuard,
     AffectionSnapshot,
+    AffectionWriteSuperseded,
     apply_delta,
+    apply_model_delta,
+    call_name_change_reason,
     clear_narrative,
     edit_narrative,
     invalidate_cache,
     load_snapshot,
+    recent_stage_change,
+    reset_recent_stage_changes,
     set_call_name,
     set_score,
     tool_adjusted_since,
@@ -63,7 +77,7 @@ OTHER_NICKNAME = "小红"
 CHAT_KEY = f"{ADAPTER_KEY}-{INSTANCE_KEY}-group_4242"
 OTHER_CHAT_KEY = f"{ADAPTER_KEY}-{INSTANCE_KEY}-group_5353"
 
-# 理由文案由宿主固定，用例按原文核对：它会被后台时间线直接展示
+# 改称呼那条流水理由的前缀，后面跟新旧称呼。用例按原文核对：它会被后台时间线直接展示
 REASON_CALL_NAME = "改了称呼"
 
 
@@ -501,7 +515,7 @@ class TestCallNameWrites:
         assert (event.source, event.delta, event.reason, event.chat_key) == (
             AffectionEventSource.TOOL.value,
             0,
-            REASON_CALL_NAME,
+            f"{REASON_CALL_NAME}：（无）→ 阿明",
             CHAT_KEY,
         )
 
@@ -626,3 +640,399 @@ class TestSnapshotFields:
         assert empty.call_name == ""
         assert empty.last_interact_at is None
         assert empty.exists is False
+
+
+# ---------------------------------------------------------------------------
+# 七、称呼的历史
+# ---------------------------------------------------------------------------
+
+
+async def call_name_reasons(platform_userid: str = USER_ID) -> List[str]:
+    """这个人名下改称呼那几条流水的理由，按落库顺序；按前缀认，不按全文"""
+    rows = (
+        DBAffectionEvent.filter(platform_userid=platform_userid, source=AffectionEventSource.TOOL.value, delta=0)
+        .order_by("id")
+        .values_list("reason", flat=True)
+    )
+    return [str(reason) for reason in await rows if str(reason).startswith(REASON_CALL_NAME)]
+
+
+class TestCallNameHistory:
+    async def test_first_change_and_clear_each_say_from_what_to_what(self, core_db: None) -> None:
+        """只有一句「改了称呼」的流水看不出从什么改成了什么；`call_name` 列上又只有当前值"""
+        key = await resolve_key(_StubChannel(), USER_ID)
+
+        await set_call_name(key, call_name="阿明", chat_key=CHAT_KEY)
+        await set_call_name(key, call_name="明明", chat_key=CHAT_KEY)
+        await set_call_name(key, call_name="", chat_key=CHAT_KEY)
+
+        assert await call_name_reasons() == [
+            "改了称呼：（无）→ 阿明",
+            "改了称呼：阿明 → 明明",
+            "改了称呼：明明 →（无）",
+        ]
+
+    async def test_both_sides_are_cleaned_and_truncated(self, core_db: None) -> None:
+        """新旧称呼都是模型写的字：进流水之前各自按称呼的口径清洗截断"""
+        key = await resolve_key(_StubChannel(), USER_ID)
+        kept = "旧" * MAX_CALL_NAME_LENGTH
+
+        await set_call_name(key, call_name="旧" * (MAX_CALL_NAME_LENGTH + 6))
+        await set_call_name(key, call_name="阿\x00明\n同学")
+
+        reasons = await call_name_reasons()
+        assert reasons == [
+            f"改了称呼：（无）→ {kept}…",
+            f"改了称呼：{kept}… → 阿明 同学",
+        ]
+        for reason in reasons:
+            assert "\x00" not in reason
+            assert "\n" not in reason
+            assert len(reason) <= MAX_EVENT_TEXT_LENGTH + 1
+
+    async def test_an_overlong_stored_value_is_truncated_on_the_old_side(self, core_db: None) -> None:
+        """列宽比生效上限宽：手工改库或旧数据留下的超长称呼，记成「旧」时一样要截"""
+        key = await resolve_key(_StubChannel(), USER_ID)
+        await set_call_name(key, call_name="阿明")
+        await DBAffection.filter(**key.as_columns()).update(call_name="长" * 40 + "\n下一行")
+
+        await set_call_name(key, call_name="小明")
+
+        assert (await call_name_reasons())[-1] == f"改了称呼：{'长' * MAX_CALL_NAME_LENGTH}… → 小明"
+
+    def test_the_reason_builder_marks_the_empty_side(self) -> None:
+        assert call_name_change_reason("", "阿明") == "改了称呼：（无）→ 阿明"
+        assert call_name_change_reason("阿明", "明明") == "改了称呼：阿明 → 明明"
+        assert call_name_change_reason("阿明", "") == "改了称呼：阿明 →（无）"
+        # 只剩空白与不可见字符的一侧按空算
+        assert call_name_change_reason(" \x00\n", "阿明") == "改了称呼：（无）→ 阿明"
+
+    async def test_a_call_name_event_is_recognised_by_prefix_and_still_moves_nothing(self, core_db: None) -> None:
+        """理由变长了，靠它成立的几条判断不变：不算调过分、不占额度、不刷新最近发生的事"""
+        key = await resolve_key(_StubChannel(), USER_ID)
+        seed = await apply_delta(
+            key,
+            delta=5,
+            reason="聊得不错",
+            source=AffectionEventSource.LLM,
+            chat_key=CHAT_KEY,
+            event_text="聊了很久",
+        )
+        await shift_last_event_back(USER_ID)
+        usage_before = await window_usage(key)
+
+        snapshot = await set_call_name(key, call_name="阿明", chat_key=CHAT_KEY)
+
+        assert affection_store.REASON_CALL_NAME == REASON_CALL_NAME
+        (reason,) = await call_name_reasons()
+        assert reason.startswith(REASON_CALL_NAME) and reason != REASON_CALL_NAME
+        assert await tool_adjusted_since(key, chat_key=CHAT_KEY, since=db_now() - timedelta(minutes=5)) is False
+        assert await window_usage(key) == usage_before
+        assert snapshot.last_event_text == seed.last_event_text == "聊了很久"
+        assert snapshot.stage == seed.stage
+
+    async def test_the_admin_edit_path_still_writes_one_fixed_reason(self, core_db: None) -> None:
+        """后台编辑印象顺带改称呼：仍是那一条固定文案的流水，不为称呼另记一条，也不带新旧值"""
+        key = await resolve_key(_StubChannel(), USER_ID)
+        await set_call_name(key, call_name="阿明")
+
+        await edit_narrative(key, state_text="新印象", last_event_text="最近没什么事", operator="admin", call_name="小明")
+
+        edits = await DBAffectionEvent.filter(
+            platform_userid=USER_ID,
+            source=AffectionEventSource.NARRATIVE_EDIT.value,
+        )
+        assert [event.reason for event in edits] == [affection_store.REASON_NARRATIVE_EDIT]
+        assert await call_name_reasons() == ["改了称呼：（无）→ 阿明"]
+
+
+# ---------------------------------------------------------------------------
+# 八、阶段变化登记
+# ---------------------------------------------------------------------------
+
+# 好感块用的提示时限；这里只是随手取一个够长的窗口，判据本身由调用方给
+ONE_DAY = 24 * 3600
+STRANGER_TO_ACQUAINTED = (AffectionStage.STRANGER.value, AffectionStage.ACQUAINTED.value)
+
+
+@pytest.fixture
+def stage_clock(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """登记用的时钟替身：改 `now` 就是让时间往后走"""
+    clock = SimpleNamespace(now=50000.0)
+    monkeypatch.setattr(affection_store, "stage_change_now", lambda: clock.now)
+    return clock
+
+
+async def seeded_below_acquainted() -> AffectionKey:
+    """播种到「眼熟」门槛的下一分：之后模型 +3 正好跨过去"""
+    key = await resolve_key(_StubChannel(), USER_ID)
+    await set_score(key, score=9, reason="播种", source=AffectionEventSource.MANUAL, operator="admin")
+    return key
+
+
+async def model_gain(key: AffectionKey, delta: int = 3, source: AffectionEventSource = AffectionEventSource.LLM) -> None:
+    await apply_model_delta(key, delta=delta, reason="聊得不错", source=source, chat_key=CHAT_KEY)
+
+
+def filler_key(index: int) -> AffectionKey:
+    return AffectionKey(
+        adapter_key=ADAPTER_KEY,
+        instance_key=INSTANCE_KEY,
+        domain_group_id=0,
+        person_uid=f"filler-{index}",
+        preset_id=PRESET_NONE,
+    )
+
+
+class TestCallNameHistoryIsClearedWithTheCallName:
+    """管理员清掉称呼（重置 / 只清印象）时，流水里留着的旧称呼也清掉；别的流水不动"""
+
+    @pytest.mark.parametrize("action", ["reset", "clear_narrative"])
+    async def test_admin_clear_redacts_earlier_call_name_reasons(self, core_db: None, action: str) -> None:
+        channel = _StubChannel()
+        key = await resolve_key(channel, USER_ID)
+        await apply_delta(
+            key,
+            delta=2,
+            reason="聊得不错",
+            source=AffectionEventSource.LLM,
+            chat_key=CHAT_KEY,
+            nickname=NICKNAME,
+        )
+        await set_call_name(key, call_name="阿明", chat_key=CHAT_KEY, nickname=NICKNAME)
+        await set_call_name(key, call_name="明哥", chat_key=CHAT_KEY, nickname=NICKNAME)
+
+        if action == "reset":
+            await affection_store.set_score(
+                key,
+                score=0,
+                reason="管理员重置",
+                source=AffectionEventSource.RESET,
+                operator="admin",
+                clear_state_text=True,
+            )
+        else:
+            await affection_store.clear_narrative(
+                key,
+                source=AffectionEventSource.NARRATIVE_CLEAR,
+                reason=affection_store.REASON_NARRATIVE_CLEAR,
+                operator="admin",
+                clear_call_name=True,
+            )
+
+        events = await DBAffectionEvent.all().order_by("id")
+        reasons = [event.reason for event in events]
+        assert not any("阿明" in reason or "明哥" in reason for reason in reasons)
+        redacted = [event for event in events if event.deleted_at is not None]
+        assert len(redacted) == 2
+        assert {event.deleted_by for event in redacted} == {"admin"}
+        # 评估那条的理由还在：只清改称呼的那几条
+        assert "聊得不错" in reasons
+
+    async def test_blocked_clear_keeps_the_call_name_and_its_history(self, core_db: None) -> None:
+        """评估被拦后的清理不清称呼，流水里的称呼历史也就不该动"""
+        channel = _StubChannel()
+        key = await resolve_key(channel, USER_ID)
+        await set_call_name(key, call_name="阿明", chat_key=CHAT_KEY, nickname=NICKNAME)
+
+        snapshot = await affection_store.clear_narrative(
+            key,
+            source=AffectionEventSource.BLOCKED_CLEAR,
+            reason=affection_store.REASON_BLOCKED_CLEAR,
+        )
+
+        assert snapshot.call_name == "阿明"
+        events = await DBAffectionEvent.all().order_by("id")
+        assert any("阿明" in event.reason for event in events)
+        assert all(event.deleted_at is None for event in events)
+
+class TestRecentStageChange:
+    @pytest.mark.parametrize("source", [AffectionEventSource.LLM, AffectionEventSource.TOOL], ids=["evaluated", "tool"])
+    async def test_a_model_write_across_a_stage_is_registered(
+        self,
+        core_db: None,
+        stage_clock: SimpleNamespace,
+        source: AffectionEventSource,
+    ) -> None:
+        key = await seeded_below_acquainted()
+        assert recent_stage_change(key, within_seconds=ONE_DAY) is None
+
+        await model_gain(key, source=source)
+
+        assert recent_stage_change(key, within_seconds=ONE_DAY) == (*STRANGER_TO_ACQUAINTED, 50000.0)
+
+    async def test_a_model_write_inside_one_stage_registers_nothing(
+        self,
+        core_db: None,
+        stage_clock: SimpleNamespace,
+    ) -> None:
+        key = await resolve_key(_StubChannel(), USER_ID)
+
+        await model_gain(key)
+
+        assert (await load_snapshot(key, ttl_seconds=0)).score == 3
+        assert recent_stage_change(key, within_seconds=ONE_DAY) is None
+
+    @pytest.mark.parametrize(
+        "source",
+        [AffectionEventSource.MANUAL, AffectionEventSource.MERGE, AffectionEventSource.DOMAIN_MERGE],
+        ids=["manual", "merge", "domain_merge"],
+    )
+    async def test_operator_writes_across_a_stage_register_nothing(
+        self,
+        core_db: None,
+        stage_clock: SimpleNamespace,
+        source: AffectionEventSource,
+    ) -> None:
+        """运营动作不是关系里发生的事：阶段确实变了，但不该提示模型「可以换个称呼了」"""
+        key = await seeded_below_acquainted()
+
+        await apply_delta(key, delta=30, reason="运营动作", source=source, bump_interaction=False)
+
+        assert (await load_snapshot(key, ttl_seconds=0)).stage == AffectionStage.FRIENDLY
+        assert recent_stage_change(key, within_seconds=ONE_DAY) is None
+
+    async def test_a_later_crossing_replaces_the_earlier_one(self, core_db: None, stage_clock: SimpleNamespace) -> None:
+        key = await seeded_below_acquainted()
+        await model_gain(key)
+
+        stage_clock.now += 600
+        await model_gain(key, delta=-5)
+
+        assert recent_stage_change(key, within_seconds=ONE_DAY) == (
+            AffectionStage.ACQUAINTED.value,
+            AffectionStage.STRANGER.value,
+            50600.0,
+        )
+
+    async def test_later_writes_that_cross_nothing_keep_it_as_it_was(
+        self,
+        core_db: None,
+        stage_clock: SimpleNamespace,
+    ) -> None:
+        """登记的是「最近一次阶段变化」：同一档里再涨一点、改个称呼、管理员改两个字，都不该把它挪走或顶掉"""
+        key = await seeded_below_acquainted()
+        await model_gain(key)
+        registered = (*STRANGER_TO_ACQUAINTED, 50000.0)
+
+        stage_clock.now += 600
+        await model_gain(key, delta=1)
+        await set_call_name(key, call_name="阿明", chat_key=CHAT_KEY)
+        await apply_delta(key, delta=1, reason="管理员补一分", source=AffectionEventSource.MANUAL, bump_interaction=False)
+        await edit_narrative(key, state_text="新印象", last_event_text="最近没什么事", operator="admin")
+        await clear_narrative(key, source=AffectionEventSource.BLOCKED_CLEAR, reason="评估被拦后的清理")
+
+        assert recent_stage_change(key, within_seconds=ONE_DAY) == registered
+
+    @pytest.mark.parametrize("action", ["reset", "clear_narrative"])
+    async def test_reset_and_clearing_the_narrative_drop_it(
+        self,
+        core_db: None,
+        stage_clock: SimpleNamespace,
+        action: str,
+    ) -> None:
+        key = await seeded_below_acquainted()
+        await model_gain(key)
+        assert recent_stage_change(key, within_seconds=ONE_DAY) is not None
+
+        if action == "reset":
+            await set_score(
+                key,
+                score=0,
+                reason="管理员重置",
+                source=AffectionEventSource.RESET,
+                operator="admin",
+                clear_state_text=True,
+            )
+        else:
+            await clear_narrative(
+                key,
+                source=AffectionEventSource.NARRATIVE_CLEAR,
+                reason="管理员清空了印象",
+                operator="admin",
+                clear_call_name=True,
+            )
+
+        assert recent_stage_change(key, within_seconds=ONE_DAY) is None
+
+    async def test_it_expires_at_the_time_limit(self, core_db: None, stage_clock: SimpleNamespace) -> None:
+        key = await seeded_below_acquainted()
+        await model_gain(key)
+
+        stage_clock.now += ONE_DAY - 1
+        assert recent_stage_change(key, within_seconds=ONE_DAY) is not None
+        # 时限由调用方给：同一条登记，问得紧一点就已经不算「最近」
+        assert recent_stage_change(key, within_seconds=3600) is None
+
+        stage_clock.now += 1
+        assert recent_stage_change(key, within_seconds=ONE_DAY) is None
+
+    async def test_registrations_are_per_key(self, core_db: None, stage_clock: SimpleNamespace) -> None:
+        channel = _StubChannel()
+        key = await seeded_below_acquainted()
+        other_key = await resolve_key(channel, OTHER_ID)
+        other_persona_key = await resolve_key(_StubChannel(preset_id=7), USER_ID)
+
+        await model_gain(key)
+
+        assert recent_stage_change(key, within_seconds=ONE_DAY) is not None
+        assert recent_stage_change(other_key, within_seconds=ONE_DAY) is None
+        assert recent_stage_change(other_persona_key, within_seconds=ONE_DAY) is None
+
+    async def test_a_write_that_did_not_land_registers_nothing(self, core_db: None, stage_clock: SimpleNamespace) -> None:
+        """登记放在落库之后：被作废的那次写入什么都没改，也就没有阶段变化可言"""
+        key = await seeded_below_acquainted()
+
+        with pytest.raises(AffectionWriteSuperseded):
+            await apply_model_delta(
+                key,
+                delta=3,
+                reason="聊得不错",
+                source=AffectionEventSource.LLM,
+                chat_key=CHAT_KEY,
+                # 这一行从没有过后台写入，拿一个对不上的时间当「评估开始时看到的」
+                guard=AdminWriteGuard(seen=db_now()),
+            )
+
+        assert (await load_snapshot(key, ttl_seconds=0)).score == 9
+        assert recent_stage_change(key, within_seconds=ONE_DAY) is None
+
+    async def test_reset_recent_stage_changes_empties_the_table(self, core_db: None, stage_clock: SimpleNamespace) -> None:
+        key = await seeded_below_acquainted()
+        await model_gain(key)
+
+        reset_recent_stage_changes()
+
+        assert recent_stage_change(key, within_seconds=ONE_DAY) is None
+
+    @pytest.mark.parametrize(
+        ("fillers", "stale", "expect_stale_left"),
+        [(200, 50, 50), (4096, 50, 0)],
+        ids=["not_full", "full"],
+    )
+    async def test_stale_entries_are_dropped_only_once_the_table_is_over_its_cap(
+        self,
+        core_db: None,
+        stage_clock: SimpleNamespace,
+        fillers: int,
+        stale: int,
+        expect_stale_left: int,
+    ) -> None:
+        """表里超过 4096 项时，把 48 小时之前的旧项清掉；没满就不动，刚好 48 小时的也不算过期"""
+        table: Dict[AffectionKey, Any] = affection_store._recent_stage_changes
+        long_ago = stage_clock.now - 48 * 3600 - 1
+        boundary = stage_clock.now - 48 * 3600
+        recent = stage_clock.now - 47 * 3600
+        for index in range(fillers):
+            at = long_ago if index < stale else (boundary if index == stale else recent)
+            table[filler_key(index)] = (*STRANGER_TO_ACQUAINTED, at)
+
+        key = await seeded_below_acquainted()
+        await model_gain(key)
+
+        left_stale = [k for k, (_before, _after, at) in table.items() if at == long_ago]
+        assert len(left_stale) == expect_stale_left
+        assert len(table) == fillers - stale + expect_stale_left + 1
+        assert filler_key(stale) in table, "刚好 48 小时的不算过期"
+        assert filler_key(fillers - 1) in table
+        assert recent_stage_change(key, within_seconds=ONE_DAY) == (*STRANGER_TO_ACQUAINTED, stage_clock.now)

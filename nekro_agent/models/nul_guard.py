@@ -1,10 +1,13 @@
-"""落库前的 NUL 保险：所有写入 `chat_message` / `user` / `chat_channel` 的路径统一清洗
+"""落库前的 NUL 保险：所有写入挂了它的表的路径统一清洗
 
 入口处（`message_service.push_human_message`、`register_platform_user`、
 `DBChatChannel.get_or_create`）已经先清洗了一遍，为的是让触发判断、落库、广播看到同一份数据。
-但写这三张表的路不止入口那几条：Bot 回复、系统消息、工具结果、后台改名都会直接
+但写这些表的路不止入口那几条：Bot 回复、系统消息、工具结果、后台改名、导入文件都会直接
 `create` / `save`。逐个调用点补一遍迟早会漏，所以在这里挂一层 `pre_save` 监听器兜底——
 即使某个调用点漏了，PG 也不会因为一个 NUL 把整条记录丢掉。
+
+挂了它的表：`chat_message` / `user` / `chat_channel`，以及 `wb_book` / `wb_entry` /
+`presets` / `preset_card` / `rp_preset`。
 
 监听器里的日志刻意不写字段内容：NUL 常常出现在群名片与正文里，属于用户数据。
 """

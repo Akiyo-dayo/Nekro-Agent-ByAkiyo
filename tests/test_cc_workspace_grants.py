@@ -177,3 +177,21 @@ def test_start_method_raises_when_start_denied(monkeypatch: pytest.MonkeyPatch) 
 
     with pytest.raises(PermissionError, match="工作区管理页面"):
         asyncio.run(cc_main.start_cc_sandbox(_FakeCtx(None)))
+
+
+# ---------------------------------------------------------------------------
+# 工具说明：调用方式写在最前面
+# ---------------------------------------------------------------------------
+
+
+def test_delegate_to_cc_description_starts_with_how_to_call_it() -> None:
+    """模型先查签名、第一次调用还漏传必填的 `task_prompt`，白跑了两个回合
+
+    把调用方式放在描述的最前面，模型读第一行就知道唯一参数是什么、且必填。
+    """
+    method = next(item for item in cc_main.plugin.sandbox_methods if item.func is cc_main.delegate_to_cc)
+
+    assert method.description.startswith("调用方式：`delegate_to_cc(task_prompt)`")
+    assert "task_prompt" in method.description
+    assert cc_main.delegate_to_cc.__doc__.lstrip().startswith("Delegate a task to the bound CC Workspace")
+    assert "Usage: delegate_to_cc(task_prompt: str)" in cc_main.delegate_to_cc.__doc__

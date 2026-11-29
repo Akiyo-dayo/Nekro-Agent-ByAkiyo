@@ -9,7 +9,8 @@
 
 1. 消息入口按上游的 6 参形状调用命令钩子，照上游写的包装函数能接住；
 2. 包装函数的签名接不住时退回框架实现：命令照常执行，只告警一次；
-3. 包装函数体内自己抛出的 `TypeError` 原样冒出来，不被当成签名不符吞掉。
+3. 包装函数调用时出错（自己的报错，或两个插件先后替换、里层签名不符）也退回框架实现，
+   消息入口不丢消息；框架实现自己的报错照旧冒出。
 
 外加 `get_chat_info_old` 的旧签名：上游只收 `event`，插件照那个形状调用。
 """
@@ -158,16 +159,54 @@ class TestPatchGuard:
         assert calls == [6]
         assert adapter.executed == ["help"]
 
-    async def test_type_error_raised_inside_wrapper_is_not_swallowed(self, db, monkeypatch: pytest.MonkeyPatch) -> None:
-        """签名对得上、函数体内自己抛的 `TypeError` 是插件的报错，原样冒出来"""
+    async def test_error_raised_inside_wrapper_falls_back_to_framework(self, db, monkeypatch: pytest.MonkeyPatch) -> None:
+        """签名对得上、函数体内自己出错：这条消息改由框架实现处理，同一个替换者只告警一次"""
 
         async def buggy(adapter, chat_key, platform_channel, platform_user, platform_message, content_text):
-            raise TypeError("plugin bug")
+            raise RuntimeError("plugin bug")
 
         monkeypatch.setattr(collector, "_try_handle_command", buggy)
-        with pytest.raises(TypeError, match="plugin bug"):
+        adapter = FakeAdapter()
+        for _ in range(3):
+            await collector.collect_message(adapter, *make_inbound())  # type: ignore[arg-type]
+
+        assert adapter.executed == ["help", "help", "help"]
+        assert len(collector._warned_command_hooks) == 1
+
+    async def test_nested_wrappers_with_wrong_inner_signature_keep_the_entry_alive(
+        self, db, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """两个插件先后替换钩子：里层是旧的 5 参写法，外层是正确的 6 参写法并调用里层。
+
+        外层签名能通过预检，调用时在里层抛 `TypeError`；消息入口不能因此丢消息，
+        命令照常由框架执行，非命令的消息照常往下走。
+        """
+
+        async def inner_legacy(adapter, chat_key, platform_user, platform_message, content_text):
+            return False
+
+        async def outer(adapter, chat_key, platform_channel, platform_user, platform_message, content_text):
+            return await inner_legacy(adapter, chat_key, platform_channel, platform_user, platform_message, content_text)  # type: ignore[call-arg]
+
+        monkeypatch.setattr(collector, "_try_handle_command", outer)
+        adapter = FakeAdapter()
+        await collector.collect_message(adapter, *make_inbound())  # type: ignore[arg-type]
+        assert adapter.executed == ["help"]
+
+        channel, user, message = make_inbound("hello")
+        assert await collector._dispatch_try_handle_command(adapter, CHAT_KEY, channel, user, message, "hello") is False
+        assert len(collector._warned_command_hooks) == 1
+
+    async def test_framework_errors_still_propagate(self, db, monkeypatch: pytest.MonkeyPatch) -> None:
+        """没有被替换时，框架实现自己的报错照旧冒出，不被兜底吞掉"""
+
+        async def boom(*_args: Any) -> bool:
+            raise RuntimeError("framework bug")
+
+        monkeypatch.setattr(collector, "_try_handle_command", boom)
+        monkeypatch.setattr(collector, "_FRAMEWORK_TRY_HANDLE_COMMAND", boom)
+        with pytest.raises(RuntimeError, match="framework bug"):
             await collector.collect_message(FakeAdapter(), *make_inbound())  # type: ignore[arg-type]
-        assert not collector._warned_command_hooks
 
 
 class TestGetChatInfoLegacySignature:

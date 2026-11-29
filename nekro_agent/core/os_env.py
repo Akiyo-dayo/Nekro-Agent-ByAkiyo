@@ -169,6 +169,13 @@ class OsEnv:
     """其他配置"""
     RUN_IN_DOCKER: bool = OsEnvTypes.Bool("RUN_IN_DOCKER")
 
+    """内置 NapCat 容器要接入的 Docker 网络（可选）
+
+    不设时由 `services/console/container_manager.py:_resolve_nekro_network` 按 NA 容器实际加入的网络
+    自动选；NA 同时挂在好几张自建网络上、选不出唯一一张时才需要显式指定（值是网络名，必须是 NA 自己也在的那张）。
+    """
+    NAPCAT_NETWORK: str = OsEnvTypes.Str("NAPCAT_NETWORK", default="")
+
     """暴露端口"""
     EXPOSE_PORT: int = OsEnvTypes.Int("EXPOSE_PORT", default=8021)
 

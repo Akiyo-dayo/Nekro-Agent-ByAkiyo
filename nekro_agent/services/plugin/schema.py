@@ -67,9 +67,13 @@ class PromptInjection:
       清洗、截到 1000 字，但它不在不可信块里）。
     - `depth`：`None` 放在历史消息开头（现有位置）；整数表示插进聊天记录倒数第 `depth` 条之前，
       规则与世界书的「深度」相同，同一深度排在世界书之后。
+    - `host_text`：插件自己拼出的可信文字（与直接返回 `str` 同等对待，不清洗、不包裹），放在
+      `preface` 与正文之前。不可信正文因为没有令牌、上一轮被拦而不注入时，它照样注入；插件激活
+      的入口也照样给出它（不指定深度时）。一段注入里既有宿主自己的状态说明、又有外部来源的正文时
+      用它，插件就不必为了包裹那段正文自己去读本轮令牌。
 
     插件激活这类就地取文字的入口（`render_inject_prompt`）不用本轮令牌：结构化返回只有
-    `untrusted=False` 且不指定深度时才给出正文。
+    `untrusted=False` 且不指定深度时才给出正文（`host_text` 见上）。
     """
 
     text: str
@@ -77,6 +81,7 @@ class PromptInjection:
     kind: str = "PluginContext"
     preface: str = ""
     depth: Optional[int] = None
+    host_text: str = ""
 
 
 PromptInjectResult = Union[str, PromptInjection]

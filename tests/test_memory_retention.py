@@ -313,10 +313,10 @@ class TestManualPruneHasItsOwnLabel:
             await maintenance.prune_workspace_memories(3, action="delete")
 
     def test_both_manual_entry_points_pass_the_manual_label(self) -> None:
-        from nekro_agent.routers import workspaces as workspaces_router
+        from nekro_agent.routers import memory_admin
         from nekro_agent.services.command.built_in import ops
 
-        assert "action=MANUAL_PRUNE_ACTION" in inspect.getsource(workspaces_router.prune_memory)
+        assert "action=MANUAL_PRUNE_ACTION" in inspect.getsource(inspect.unwrap(memory_admin.prune_workspace_memory))
         assert "action=MANUAL_PRUNE_ACTION" in inspect.getsource(ops)
         assert "action=AUTO_PRUNE_ACTION" in inspect.getsource(maintenance.prune_all_workspaces)
 

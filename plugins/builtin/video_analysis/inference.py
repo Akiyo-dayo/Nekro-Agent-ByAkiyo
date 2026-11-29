@@ -36,11 +36,7 @@ from nekro_agent.services.agent.model_capability import (
     supports_vision,
 )
 from nekro_agent.services.agent.openai import gen_openai_chat_response
-from nekro_agent.services.model_group_service import (
-    assert_outbound_urls_allowed,
-    get_visible_group,
-    runtime_identity,
-)
+from nekro_agent.services.model_group_service import assert_runtime_group_allowed
 from nekro_agent.services.usage import LLMUsageContext, LLMUsageScene, usage_scope
 from nekro_agent.services.usage.ledger import record_llm_usage
 from nekro_agent.tools.tenant_egress import is_tenant_owned_group, tenant_http_client
@@ -88,19 +84,13 @@ async def assert_group_allowed(name: str, tenant_id: Optional[int]) -> None:
     不可见与不存在同一句话，且不带组名：组名可能来自全局配置，租户本来就不该知道它。
 
     租户自己的组还要过一次出站校验：写入时是公网，不代表现在还是（DNS 变更）。
-    平台组是平台方配的，本机推理地址是正常用法，不判。
+    平台组是平台方配的，本机推理地址是正常用法，不判。判定本身在
+    `model_group_service.assert_runtime_group_allowed`（网页浏览插件也用它），这里只把两种结果翻译成本插件的错误。
     """
-    if tenant_id is None:
-        return
-    identity = runtime_identity(tenant_id)
     try:
-        row = await get_visible_group(name, identity)
+        await assert_runtime_group_allowed(name, tenant_id)
     except ModelGroupNotFoundError as e:
         raise VideoAnalysisError(UNAVAILABLE_GROUP_MESSAGE) from e
-    if row.is_platform_owned:
-        return
-    try:
-        await assert_outbound_urls_allowed(identity, row.base_url, row.chat_proxy)
     except ValidationError as e:
         raise VideoAnalysisError("模型组的接口地址被出站防护拒绝") from e
 
@@ -151,8 +141,23 @@ async def resolve_transcribe_group(configured: str, core_config: CoreConfig, ten
     return ResolvedGroup(name=name, group=await _lookup_group(name, core_config.MODEL_GROUPS, tenant_id))
 
 
-def _usage_context(resolved: ResolvedGroup, chat_key: str) -> LLMUsageContext:
-    return LLMUsageContext(scene=LLMUsageScene.PLUGIN, chat_key=chat_key).with_model_group(resolved.name, resolved.group)
+def usage_context(resolved: ResolvedGroup, chat_key: str) -> LLMUsageContext:
+    """看帧、转写、原视频直传共用的记账归属：插件场景 + 模型组"""
+    return LLMUsageContext(scene=LLMUsageScene.PLUGIN, chat_key=chat_key).with_model_group(
+        resolved.name, resolved.group
+    )
+
+
+def group_http_client(group: ModelConfigGroup, *, subject: str, timeout: httpx.Timeout) -> httpx.AsyncClient:
+    """直接连模型组接口用的客户端，与 `transcribe_audio` 同一分流
+
+    租户建的组：地址与组上的代理都是租户填的，按租户出站连（`tools/tenant_egress.py`）；平台方的组照旧走组上的代理。
+    """
+    if is_tenant_owned_group(group):
+        return tenant_http_client(
+            proxy=group.CHAT_PROXY or None, proxy_is_tenant=True, subject=subject, timeout=timeout
+        )
+    return httpx.AsyncClient(timeout=timeout, proxy=group.CHAT_PROXY or None)
 
 
 async def _ask_model(
@@ -170,7 +175,7 @@ async def _ask_model(
     """
     group = resolved.group
     try:
-        with usage_scope(_usage_context(resolved, chat_key)):
+        with usage_scope(usage_context(resolved, chat_key)):
             response = await gen_openai_chat_response(
                 model=group.CHAT_MODEL,
                 messages=messages,
@@ -270,7 +275,7 @@ async def transcribe_audio(resolved: ResolvedGroup, audio_path: Path, *, chat_ke
     与 `gen_openai_embeddings` 同一个形态：`CancelledError` 不是 `Exception`，要单列一支。
     """
     group = resolved.group
-    context = _usage_context(resolved, chat_key)
+    context = usage_context(resolved, chat_key)
     started = time.time()
     token_input = token_output = token_total = 0
 

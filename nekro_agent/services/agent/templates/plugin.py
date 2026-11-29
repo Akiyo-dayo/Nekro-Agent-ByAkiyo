@@ -1,3 +1,4 @@
+import time
 from dataclasses import dataclass, field
 from typing import Any, List, Optional, Tuple
 
@@ -12,6 +13,7 @@ from nekro_agent.services.plugin.prompt_activation import (
     get_plugin_brief,
 )
 
+from .. import stage_clock
 from .base import PromptTemplate, env, register_template
 
 
@@ -163,8 +165,12 @@ async def _enrich_units_with_inject(
         if states is None or unit.state in states:
             plugin = plugin_map.get(unit.module_name)
             if plugin:
+                # 插件注入是插件自己的代码，逐个串行等：慢的那个单独记进本轮分段计时
+                inject_started = time.perf_counter()
+                raw_injection = await _raw_injection(plugin, ctx)
+                stage_clock.note(f"插件 {unit.module_name}", time.perf_counter() - inject_started)
                 rendered = render_injection(
-                    await _raw_injection(plugin, ctx),
+                    raw_injection,
                     one_time_code=one_time_code,
                     module_name=unit.module_name,
                     suppress_untrusted=suppress_untrusted,
@@ -193,6 +199,10 @@ async def render_plugins_prompt_legacy(
         if len(plugin.support_adapter) != 0 and ctx.adapter_key not in plugin.support_adapter:
             continue
 
+        method_prompt = await plugin.render_sandbox_methods_prompt(ctx)
+        if getattr(plugin, "hide_without_methods", False) is True and not method_prompt.strip():
+            # 只在授权成立的那一轮才露面的插件：本轮没有方法就整块不渲染，与插件未启用时一致
+            continue
         units.append(
             PluginPromptRenderUnit(
                 plugin_name=plugin.name,
@@ -200,7 +210,7 @@ async def render_plugins_prompt_legacy(
                 call_priority=get_plugin_call_priority(plugin.module_name),
                 state="always_awake",
                 plugin_brief=get_plugin_brief(plugin),
-                plugin_method_prompt=await plugin.render_sandbox_methods_prompt(ctx),
+                plugin_method_prompt=method_prompt,
             ),
         )
     units = _sort_plugin_units_for_cache(units)

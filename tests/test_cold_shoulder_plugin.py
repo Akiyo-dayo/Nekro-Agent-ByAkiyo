@@ -27,6 +27,7 @@ from nekro_agent.schemas.agent_ctx import AgentCtx
 from nekro_agent.schemas.chat_message import ChatMessage, ChatType
 from nekro_agent.schemas.signal import MsgSignal
 from nekro_agent.services.message_service import message_service
+from nekro_agent.services.user import super_users as super_users_mod
 from plugins.builtin import cold_shoulder as cs
 
 ADAPTER = "onebot_v11"
@@ -105,6 +106,31 @@ async def stored_state(chat_key: str = CHAT_KEY) -> cs.ColdShoulderState:
     raw = await cs.store.get(chat_key=chat_key, store_key=cs.STORE_KEY)
     assert raw, "名单应该已经落库"
     return cs.ColdShoulderState.model_validate_json(raw)
+
+
+async def add_channel(chat_key: str = CHAT_KEY) -> DBChatChannel:
+    """建频道行：超级用户判定要按它取实例标识"""
+    return await DBChatChannel.create(
+        adapter_key=ADAPTER,
+        instance_key=chat_key.split("-")[1] if "-" in chat_key else "",
+        channel_id=chat_key.rsplit("-", maxsplit=1)[-1],
+        channel_type=ChatType.GROUP.value,
+        channel_name="",
+        chat_key=chat_key,
+        is_active=True,
+        observe_mode=False,
+        data="{}",
+    )
+
+
+async def seed_ignored(chat_key: str = CHAT_KEY, user_id: str = TARGET) -> None:
+    """直接把某人放进冷处理名单，绕开 ignore_user 里的管理员与活跃校验"""
+    now = int(time.time())
+    await cs._save_state(
+        chat_key,
+        cs.ColdShoulderState(users={user_id: cs.IgnoredEntry(until=now + 600, since=now)}),
+    )
+    cs._cache.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -194,6 +220,11 @@ class TestIgnoreUserRefusals:
 
     async def test_super_users_are_refused_without_naming_why(self, db, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(core_config, "SUPER_USERS", [TARGET])
+
+        async def trusted_instance(*_args: Any) -> bool:
+            return True
+
+        monkeypatch.setattr(super_users_mod, "is_super_user_source_trusted_for_display", trusted_instance)
         await seed_recent()
         with pytest.raises(ValueError) as excinfo:
             await cs.ignore_user(ctx_of(CHAT_KEY), CHAT_KEY, TARGET, 30, "刷屏")
@@ -209,6 +240,11 @@ class TestIgnoreUserRefusals:
             await cs.ignore_user(ctx_of(CHAT_KEY), CHAT_KEY, BYSTANDER, 30, "刷屏")
 
         monkeypatch.setattr(core_config, "SUPER_USERS", [TARGET])
+
+        async def trusted_instance(*_args: Any) -> bool:
+            return True
+
+        monkeypatch.setattr(super_users_mod, "is_super_user_source_trusted_for_display", trusted_instance)
         with pytest.raises(ValueError) as listed:
             await cs.ignore_user(ctx_of(CHAT_KEY), CHAT_KEY, TARGET, 30, "刷屏")
 
@@ -277,6 +313,38 @@ class TestIgnoreUserSuccess:
         state = await stored_state()
         assert state.users[TARGET].until >= now + 12 * 60
         assert "12 分钟" in result
+
+
+class TestIgnoreUserSuperUserScope:
+    """沙盒方法只判实例一侧：不可信实例不保护名单里的人，可信实例才保护"""
+
+    async def test_an_untrusted_instance_does_not_protect_a_listed_user(self, db, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(core_config, "SUPER_USERS", [TARGET])
+
+        async def untrusted_instance(*_args: Any) -> bool:
+            return False
+
+        monkeypatch.setattr(super_users_mod, "is_super_user_source_trusted_for_display", untrusted_instance)
+        await seed_recent()
+
+        await cs.ignore_user(ctx_of(CHAT_KEY), CHAT_KEY, TARGET, 30, "刷屏")
+
+        assert TARGET in (await stored_state()).users
+
+    async def test_a_trusted_instance_protects_a_listed_user(self, db, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(core_config, "SUPER_USERS", [TARGET])
+
+        async def trusted_instance(*_args: Any) -> bool:
+            return True
+
+        monkeypatch.setattr(super_users_mod, "is_super_user_source_trusted_for_display", trusted_instance)
+        await seed_recent()
+
+        with pytest.raises(ValueError) as excinfo:
+            await cs.ignore_user(ctx_of(CHAT_KEY), CHAT_KEY, TARGET, 30, "刷屏")
+
+        assert str(excinfo.value) == "这个人不能被冷处理"
+        assert await cs.store.get(chat_key=CHAT_KEY, store_key=cs.STORE_KEY) is None
 
 
 class TestRepeatCallsOnlyExtend:
@@ -378,13 +446,56 @@ class TestOnUserMessage:
         assert await cs.on_user_message(ctx_of(), human_message()) is None
 
     async def test_a_newly_promoted_super_user_passes(self, db, monkeypatch: pytest.MonkeyPatch):
+        await add_channel()
         await seed_recent()
         await cs.ignore_user(ctx_of(CHAT_KEY), CHAT_KEY, TARGET, 60, "刷屏")
         cs._cache.clear()
 
         monkeypatch.setattr(core_config, "SUPER_USERS", [TARGET])
 
+        async def trusted_source(*_args: Any) -> bool:
+            return True
+
+        monkeypatch.setattr(super_users_mod, "is_trusted_super_user_source", trusted_source)
+
         assert await cs.on_user_message(ctx_of(), human_message()) is None
+
+    async def test_an_untrusted_source_is_blocked_even_when_listed(self, db, monkeypatch: pytest.MonkeyPatch):
+        """名单匹配不等于管理员：来源不可信时照样冷处理"""
+        monkeypatch.setattr(core_config, "SUPER_USERS", [TARGET])
+
+        async def untrusted_source(*_args: Any) -> bool:
+            return False
+
+        monkeypatch.setattr(super_users_mod, "is_trusted_super_user_source", untrusted_source)
+        await add_channel()
+        await seed_ignored()
+
+        assert await cs.on_user_message(ctx_of(), human_message()) == MsgSignal.BLOCK_TRIGGER
+
+    async def test_a_trusted_source_passes(self, db, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(core_config, "SUPER_USERS", [TARGET])
+
+        async def trusted_source(*_args: Any) -> bool:
+            return True
+
+        monkeypatch.setattr(super_users_mod, "is_trusted_super_user_source", trusted_source)
+        await add_channel()
+        await seed_ignored()
+
+        assert await cs.on_user_message(ctx_of(), human_message()) is None
+
+    async def test_a_missing_channel_row_is_not_a_super_user(self, db, monkeypatch: pytest.MonkeyPatch):
+        """拿不到频道行就不知道消息来自哪个实例，即使名单与来源替身都指向管理员也照样拦"""
+        monkeypatch.setattr(core_config, "SUPER_USERS", [TARGET])
+
+        async def trusted_source(*_args: Any) -> bool:
+            return True
+
+        monkeypatch.setattr(super_users_mod, "is_trusted_super_user_source", trusted_source)
+        await seed_ignored()
+
+        assert await cs.on_user_message(ctx_of(), human_message()) == MsgSignal.BLOCK_TRIGGER
 
     async def test_a_broken_store_fails_open(self, db, monkeypatch: pytest.MonkeyPatch):
         async def broken(*_args: Any, **_kwargs: Any) -> cs.ColdShoulderState:

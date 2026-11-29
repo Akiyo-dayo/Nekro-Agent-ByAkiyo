@@ -99,9 +99,13 @@ PlatformMessageExt # 扩展数据：ref_msg_id (引用消息), ref_sender_id, re
 
 ```python
 PlatformSendRequest       # 发送请求：chat_key, segments[], ref_msg_id
-PlatformSendSegment       # 消息段：type (TEXT/AT/IMAGE/FILE), content, at_info, file_path
+PlatformSendSegment       # 消息段：type (TEXT/AT/IMAGE/FILE/VIDEO), content, at_info, file_path
 PlatformSendResponse      # 发送响应：success, error_message, message_id
 ```
+
+`VIDEO` 段表示「以可播放的视频消息发送」。只有 `supports_video_segments()` 返回 `True` 的适配器才会收到它；
+默认实现返回 `False`，通用消息服务会在调用 `forward_message()` 之前把 VIDEO 统一换成 FILE，所以不实现视频的适配器
+什么都不用改，视频会作为文件发出。声明支持的适配器要自己处理发不出视频时的退路（OneBot v11 在协议端明确拒绝时退回按文件上传）。
 
 ### chat_key 聊天标识
 

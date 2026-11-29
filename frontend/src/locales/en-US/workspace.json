@@ -1763,6 +1763,8 @@
       "uploadFailed": "Upload failed: {{message}}",
       "reindexSuccess": "File reindex queued",
       "reindexFailed": "Reindex failed: {{message}}",
+      "updateSuccess": "File metadata updated",
+      "updateFailed": "Failed to update file metadata: {{message}}",
       "bulkReindexSelectedSuccess": "Queued reindex for {{count}} file(s)",
       "bulkReindexSelectedPartial": "Batch reindex finished: {{queued}} queued, {{failed}} failed",
       "deleteSuccess": "File deleted",

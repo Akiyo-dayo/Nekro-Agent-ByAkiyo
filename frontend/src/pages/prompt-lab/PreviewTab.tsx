@@ -252,7 +252,10 @@ function PreviewResult({ result }: { result: TavernPreviewResponse }) {
   // 宽屏目录与窄屏分段选择共用这一个值；观察器还没跑起来时先按概览高亮
   const currentSection: PreviewSection = activeSection ?? 'overview'
   const rpSystemCount = rpPreset?.used.filter(item => item.where === 'system').length ?? 0
-  const rpTailCount = rpPreset?.used.filter(item => item.where === 'tail').length ?? 0
+  // 「聊天记录后」包括并进聊天记录那条消息的段，和其后各自成条的段
+  const rpTailCount =
+    rpPreset?.used.filter(item => item.where === 'tail' || item.where.startsWith('message:'))
+      .length ?? 0
   const rpDepthCount =
     rpPreset?.used.filter(item => item.where.startsWith('depth:')).length ?? 0
   const slots = asRecord(meta.slots)
@@ -278,6 +281,7 @@ function PreviewResult({ result }: { result: TavernPreviewResponse }) {
       return t('lab.preview.sourceExample', { n: number })
     }
     if (message.source === 'history') return t('lab.preview.sourceHistory')
+    if (message.source === 'preset') return t('lab.preview.sourcePreset')
     return t('lab.preview.sourceSystem')
   }
 
@@ -534,7 +538,11 @@ function PreviewResult({ result }: { result: TavernPreviewResponse }) {
                           display="block"
                           sx={{ mb: 0.5 }}
                         >
-                          {t('lab.preview.rpPrefill')}
+                          {t(
+                            rpPreset.prefill_sent
+                              ? 'lab.preview.rpPrefill'
+                              : 'lab.preview.rpPrefillNotSent'
+                          )}
                         </Typography>
                         <Box
                           component="pre"

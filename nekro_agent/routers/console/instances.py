@@ -389,6 +389,8 @@ async def _build_claim_result(outcome: InstanceAdoptOutcome) -> InstanceClaimRes
     deleted_overrides = counts.get("config_overrides_deleted", 0)
     if deleted_plugins or deleted_overrides:
         message += f"；删除了 {deleted_plugins} 个插件的设置、{deleted_overrides} 个配置覆盖文件"
+    if outcome.reconnect_requested:
+        message += "；已断开协议端的旧连接让它重连，几秒后超级用户命令就在本实例上生效"
 
     return InstanceClaimResult(
         ok=not failed,

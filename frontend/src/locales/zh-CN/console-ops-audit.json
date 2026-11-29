@@ -36,7 +36,8 @@
   },
   "source": {
     "agent": "Agent 工具",
-    "na_ops": "/na_ops 命令"
+    "na_ops": "/na_ops 命令",
+    "admin_tool": "管理类工具"
   },
   "value": {
     "empty": "没有符合条件的记录",

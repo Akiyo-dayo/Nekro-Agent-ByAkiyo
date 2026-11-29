@@ -93,7 +93,7 @@ from nekro_agent.services.tavern import importer as importer_service
 from nekro_agent.services.tavern import preview as preview_service
 from nekro_agent.services.tavern import remote_books as remote_books_service
 from nekro_agent.services.tavern import trial as trial_service
-from nekro_agent.services.tavern.assemble import assemble_content, content_sha256
+from nekro_agent.services.tavern.assemble import assemble_content, content_is_assembled, content_sha256
 from nekro_agent.services.tavern.card_format import CardFileRejected
 from nekro_agent.services.tavern.limits import (
     MAX_CLEANUP_RULES,
@@ -432,7 +432,7 @@ def _card_response(
         nickname=card.nickname,
         source_fields=card.source_fields if isinstance(card.source_fields, dict) else {},
         assembled_sha256=card.assembled_sha256,
-        content_assembled=bool(card.assembled_sha256) and content_sha256(preset.content) == card.assembled_sha256,
+        content_assembled=content_is_assembled(preset.content, card),
         macros_enabled=card.macros_enabled,
         greetings=list(card.greetings or []),
         group_greetings=list(card.group_greetings or []),

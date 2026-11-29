@@ -6,8 +6,7 @@
 就能读走并删掉别的租户投喂给自己 Claude Code 的资料。
 这是 `routers/workspaces.py` 那 72 个端点同一个洞的第二块。
 
-守卫收在 `_get_workspace_or_404` / `_get_document_or_404` 两个函数里，
-沿用 `routers/workspaces.py` 的 `_get_memory_target` 那种收口方式：
+守卫收在 `_get_workspace_or_404` / `_get_document_or_404` 两个函数里：
 每个端点本来就只经由它们拿目标，新增端点照常调用即自动带上作用域。
 """
 
@@ -101,8 +100,7 @@ async def _get_workspace_or_404(user: DBUser, workspace_id: int) -> DBWorkspace:
     """取工作区，同时校验当前身份能否访问它
 
     本模块的端点全部只经由这个函数与 `_get_document_or_404` 拿到目标，
-    守卫收在这两处而不是撒在每个端点里 —— 这与 `routers/workspaces.py` 的
-    `_get_memory_target` 是同一种收口方式，新增端点只要照常调用就自动带上作用域。
+    守卫收在这两处而不是撒在每个端点里，新增端点只要照常调用就自动带上作用域。
 
     越权与不存在都抛 404 且文案逐字相同，理由见 `assert_workspace_accessible`。
     """

@@ -582,7 +582,12 @@ class TestLegitimateConnectionsSurvive:
         assert not real.closed.is_set()
 
     async def test_builtin_napcat_first_login_on_an_empty_deployment_token(self, monkeypatch, clients) -> None:
-        """部署级令牌为空时握手不校验，但内置 NapCat 照样带着自己的令牌：归属推导之后也不该被断开"""
+        """部署级令牌为空时握手不校验，但内置 NapCat 照样带着自己的令牌：归属推导之后不会被当成令牌不符断开
+
+        握手时账号还没绑定，握手记录里没有实例，这条连接上超级用户命令判不可信。所以归属推导回写账号之后
+        **主动断开一次让它重连**（关闭原因是「绑定变了、请重连」，不是令牌不符）：触发推导的这条消息照常派发，
+        重连凭同一枚令牌连回来，之后不再被断。
+        """
         platform = await add_instance(PLATFORM, provider="builtin_napcat", token=PLATFORM_TOKEN)
         stack = Stack(monkeypatch, "")
 
@@ -590,14 +595,27 @@ class TestLegitimateConnectionsSurvive:
             return ACCOUNT if instance.id == platform.id else ""
 
         monkeypatch.setattr(container_manager, "read_container_login_account", logged_in)
+        real_request = gate.request_reconnect_for_binding
+
+        def short_delay(account: str, instance_key: str, token: str, **_kwargs: Any) -> int:
+            return real_request(account, instance_key, token, delay=0.05)
+
+        monkeypatch.setattr(gate, "request_reconnect_for_binding", short_delay)
 
         real = open_client(clients, stack, PLATFORM_TOKEN)
         assert await real.connect()
         await real.group_message(1001)
-        await settle()
+        await asyncio.wait_for(real.closed.wait(), timeout=5)
 
         assert len(stack.dispatched_as(PLATFORM, 1001)) == 1
-        assert not real.closed.is_set()
+        assert real.close_reason == gate.RECONNECT_CUT_REASON
+
+        again = open_client(clients, stack, PLATFORM_TOKEN)
+        assert await again.connect(), f"重连被拒：{again.close_reason}"
+        await again.group_message(1002)
+        await settle()
+        assert len(stack.dispatched_as(PLATFORM, 1002)) == 1
+        assert not again.closed.is_set()
 
     async def test_instance_relying_on_the_deployment_token_keeps_its_connection(self, monkeypatch, clients) -> None:
         """实例没有自己的令牌、协议端凭部署级令牌连上来：绑定之后期望令牌就是它出示的那枚"""

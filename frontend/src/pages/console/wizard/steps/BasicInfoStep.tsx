@@ -36,6 +36,11 @@ export default function BasicInfoStep({
 
   const nativeAdapters = adapters.filter(adapter => adapter.key !== 'onebot_v11')
 
+  // 两个输入框都带占位示例，标签一直浮在上面：标签在框里躺着时，浏览器自动填充的预览、
+  // 不经 React 写进去的值都会和它叠在一起（「实例标识」就出现过）。
+  // 实例标识不是账号，不让浏览器拿登录名去填。
+  const textSlotProps = { inputLabel: { shrink: true } }
+
   return (
     <Stack spacing={2.5}>
       <TextField
@@ -46,6 +51,7 @@ export default function BasicInfoStep({
         placeholder={t('basic.displayNamePlaceholder')}
         value={displayName}
         onChange={event => onDisplayNameChange(event.target.value)}
+        slotProps={textSlotProps}
       />
 
       <TextField
@@ -57,6 +63,8 @@ export default function BasicInfoStep({
         onChange={event => onInstanceKeyChange(event.target.value)}
         error={Boolean(instanceKeyError)}
         helperText={instanceKeyError ?? t('basic.instanceKeyHint')}
+        autoComplete="off"
+        slotProps={{ ...textSlotProps, htmlInput: { spellCheck: false, autoCapitalize: 'none' } }}
       />
 
       <Alert severity="info">{t('basic.immutableNotice')}</Alert>

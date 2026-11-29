@@ -14,7 +14,7 @@ export default function AtlasEmptyState({
   children,
 }: {
   title?: string
-  description?: string
+  description?: ReactNode
   action?: ReactNode
   /** 错误态时放 `QueryErrorState` 之类，替代标题与说明 */
   children?: ReactNode
@@ -23,8 +23,11 @@ export default function AtlasEmptyState({
     <Box
       sx={{
         ...(CARD_VARIANTS.default.styles as object),
-        maxWidth: 360,
-        width: '100%',
+        // 宽度封顶在画布以内：min-width 不能按内容撑开，否则窄屏上居中时会两边溢出
+        width: 'min(360px, 100%)',
+        minWidth: 0,
+        boxSizing: 'border-box',
+        overflowWrap: 'anywhere',
         px: 2.5,
         py: 2,
         textAlign: 'center',

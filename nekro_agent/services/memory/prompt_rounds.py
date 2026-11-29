@@ -260,6 +260,22 @@ def begin(code: str, channel: "DBChatChannel") -> None:
         logger.debug(f"提示词明细开始记录失败（已忽略）: code={code}, error={e}")
 
 
+def note_speaker(code: str, preset_id: int) -> None:
+    """明细里的人设记本轮说话人：客串那一轮记客串，其余记组装提示词时的主演
+
+    记忆块渲染时也会按召回分区写一次（同一个值）；这里保证记忆没注入的轮次同样记对。
+    主演也要在一轮开头记下：一轮中途换了人设（`switch_preset`、后台改绑）时，收尾才去现查
+    频道人设会把这一轮记成新人设，而这一轮的提示词是按旧人设组装的。
+    """
+    try:
+        draft = _rounds.get(code)
+        if draft is None:
+            return
+        draft.preset_id = int(preset_id)
+    except Exception as e:
+        logger.debug(f"提示词明细记说话人失败（已忽略）: code={code}, error={e}")
+
+
 def note_memory(
     code: str,
     *,
@@ -758,13 +774,15 @@ async def _summary_detail(row: DBMemPromptRound) -> dict[str, Any]:
     正文就是这一轮注入的那一版（截断之前的全文）：后台要能点开看「这一轮 Bot 看到的摘要」，
     而版号本身不说明任何事。摘要只留最近几版，那一版已经不保留时只有版号。
 
-    纵深防御：明细行的可见性已经按频道判过，但摘要行是按主键取的；它的频道或人设与这一轮
-    对不上（不该发生，比如脏数据）时按「已不保留」处理，不把别处的正文带出来。
+    纵深防御：明细行的可见性已经按频道判过，但摘要行是按主键取的；它的频道与这一轮对不上
+    （不该发生，比如脏数据）时按「已不保留」处理，不把别的频道的正文带出来。
+    人设不比：客串轮的明细记的是客串人设，注入的却是主演的摘要（同一频道），
+    按人设比会把这一轮 Bot 真看到的那一版显示成「已不保留」。
     """
     if row.summary_id is None:
         return {"id": None, "version": None, "state": "none", "is_latest": False, "create_time": None, "content": ""}
     summary = await DBMemChannelSummary.get_or_none(id=row.summary_id)
-    if summary is not None and (summary.chat_key != row.chat_key or summary.preset_id != row.preset_id):
+    if summary is not None and summary.chat_key != row.chat_key:
         summary = None
     if summary is None:
         return {

@@ -276,12 +276,6 @@ if _driver is not None:
 
         apply_default_on_plugins_at_startup()
 
-        # 世界书预算从「每轮字数上限」换成按 token 计：旧值迁移一次（全局层只改内存，同样由下面那次
-        # 常规落盘写回；覆盖层文件各自原子写回）。见 `services/worldbook/budget_migration.py`
-        from nekro_agent.services.worldbook.budget_migration import migrate_worldbook_budget_at_startup
-
-        migrate_worldbook_budget_at_startup()
-
         # 世界书语义触发的后台准备：回填旧条目 `ext.vectorized`、确保向量集合、起同步看护。
         # 放在迁移之后（表结构已就绪），失败只记 WARNING，不影响启动。
         await _init_worldbook_vectors()
@@ -604,6 +598,14 @@ if _driver is not None:
         logger.debug("[shutdown] stopping memory scheduler")
         await memory_scheduler.stop()
         logger.debug(f"[shutdown] memory scheduler stopped in {time.perf_counter() - step_started_at:.3f}s")
+
+        # 还没被取走的记忆召回预取直接取消：它们只服务于马上要开的那一轮
+        try:
+            from nekro_agent.services.memory import recall_prefetch
+
+            recall_prefetch.cancel_all()
+        except Exception as e:
+            logger.warning(f"[shutdown] 记忆召回预取取消失败（非致命）: {e}")
 
         # 关停前把还没发出去的额度告警发一次，剩下的积压随进程结束丢弃（见启动处的说明）
         step_started_at = time.perf_counter()

@@ -26,6 +26,7 @@ from nekro_agent.core.logger import get_sub_logger
 from nekro_agent.models.db_wb_book import DBWbBook
 from nekro_agent.models.db_wb_entry import DBWbEntry
 from nekro_agent.schemas.chat_message import ChatType
+from nekro_agent.services import persona_stage
 from nekro_agent.services.affection.suppression import is_narrative_suppressed
 from nekro_agent.services.identity_scope import resolve_preset_id
 from nekro_agent.services.memory import prompt_rounds
@@ -35,10 +36,11 @@ from nekro_agent.tools.untrusted_content import defang_boundary_tags, sanitize_b
 
 from . import purpose as wb_purpose
 from . import service as wb_service
-from . import template_lite, tokens
+from . import template_lite, tokens, vectors
 from . import variables as wb_variables
 from .budget import WorldbookBudget, resolve_budget
 from .runtime import effective_books, load_window
+from .types import WindowMessage
 
 if TYPE_CHECKING:  # pragma: no cover - 只在类型检查时需要，运行时不把 schema 拖进这条链路
     from nekro_agent.schemas.agent_ctx import AgentCtx
@@ -71,6 +73,13 @@ MAX_SCOPE_CACHE_CHARS = 20_000_000
 
 # 模板预算的条数名额：与运行时同一个口径（4 × 条数上限），每次调用新建一份。
 ANALYSES_PER_ENTRY = 4
+# 倒数排名融合的平滑常数：越大越削弱「第一名」的优势，取业界常用的 60。
+RRF_K = 60
+# 查询工具的「带上最近几句」那一路上，取窗口里最后几条非空消息。2 条够看出「刚才在聊
+# 什么」，再多就会把上一轮跑题的内容也拖进来、把查询词本身的意图冲淡。
+LOOKUP_CONTEXT_MESSAGES = 2
+# 这一路里查询词自己最多留多少字：它必须排在最前面，不能被后面附的闲聊挤掉。
+QUERY_HEAD_CHARS = 500
 
 
 @dataclass(frozen=True)
@@ -117,6 +126,9 @@ class LookupScope:
         variables: 这一轮模板读变量的来源。
         expand: 这一轮正文的宏展开函数（`record=False`，不重复记宏统计）。
         content_chars: 这些条目正文的总字数，作用域缓存按它封顶。
+        window: 这一轮已读到的扫描窗口（`_round_gate` 为判生效书单读过一次，见
+            `_RoundGate.window`）；查询工具的「带上最近几句」那一路用它。缓存出来的作用域
+            拿不到窗口时为空元组，那一路就不做，行为与没有它时一致。
     """
 
     channel: Any
@@ -128,6 +140,7 @@ class LookupScope:
     variables: template_lite.VariableProvider
     expand: Callable[[str], str] = field(default=lambda text: text)
     content_chars: int = 0
+    window: tuple[WindowMessage, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -320,6 +333,9 @@ class _RoundGate:
     code: str
     preset_id: int
     books: tuple[DBWbBook, ...]
+    # 判生效书单时已经读过这一轮的扫描窗口（`load_window`），作用域加载直接带过去：
+    # 查询工具的「带上最近几句」那一路要用，没必要为了它再查一次库。
+    window: tuple[WindowMessage, ...] = ()
 
 
 async def _round_gate(ctx: "AgentCtx") -> "_RoundGate | LookupDenied":
@@ -361,13 +377,22 @@ async def _round_gate(ctx: "AgentCtx") -> "_RoundGate | LookupDenied":
         getattr(core_config, "AI_CHAT_CONTEXT_EXPIRE_SECONDS", global_config.AI_CHAT_CONTEXT_EXPIRE_SECONDS),
     )
     window = await load_window(channel, expire_seconds=expire_seconds)
-    preset_id = await resolve_preset_id(channel)
+    # 客串说话的那一轮查她的人设书（K7，与注入那一侧同一口径）；人设 ID 按本轮令牌从舞台状态取
+    cameo_preset_id = persona_stage.cameo_preset_id(code)
+    preset_id = cameo_preset_id if cameo_preset_id is not None else await resolve_preset_id(channel)
     effective = await effective_books(channel, preset_id=preset_id, window=window)
     # `push` 的书只能被动推送，模型不能查；`lookup` / `both` 都可以。
     books = tuple(book for book in effective.books if str(book.inject_mode or "") != "push")
     if not books:
         return LookupDenied("no_books", "本频道没有可查的世界书。")
-    return _RoundGate(channel=channel, config=core_config, code=code, preset_id=preset_id, books=books)
+    return _RoundGate(
+        channel=channel,
+        config=core_config,
+        code=code,
+        preset_id=preset_id,
+        books=books,
+        window=tuple(window),
+    )
 
 
 async def availability(ctx: "AgentCtx") -> Optional[LookupDenied]:
@@ -472,6 +497,7 @@ async def _resolve_scope_uncached(ctx: "AgentCtx") -> "LookupScope | LookupDenie
         variables=variables,
         expand=tavern_runtime.expander(gate.code, record=False),
         content_chars=sum(len(str(row.content or "")) for row in entries),
+        window=gate.window,
     )
 
 
@@ -552,6 +578,20 @@ def _entry_text(entry: DBWbEntry) -> EntryText:
         content="" if is_template else content.casefold(),
         is_template=is_template,
     )
+
+
+def _context_query(raw_query: str, window: Sequence[WindowMessage]) -> str:
+    """「查询词 + 最近几句」的检索文本；窗口里没有可用消息时返回空串
+
+    查询词放在最前面并先截到 `QUERY_HEAD_CHARS`，再附上 `LOOKUP_CONTEXT_MESSAGES` 句最近
+    的闲聊，整段截到向量那一路的 `QUERY_MAX_CHARS`。顺序不能反：截断是从尾部切的，附在
+    前面的话，长一点的闲聊会把查询词自己切掉，检索就变成「只按闲聊找」。
+    """
+    context = vectors.query_text(window, LOOKUP_CONTEXT_MESSAGES)
+    if not context:
+        return ""
+    head = str(raw_query or "").strip()[:QUERY_HEAD_CHARS]
+    return f"{head}\n{context}"[: vectors.QUERY_MAX_CHARS]
 
 
 def _query_terms(query: str) -> tuple[str, list[str]]:
@@ -792,6 +832,20 @@ async def search(ctx: "AgentCtx", query: str, limit: int = DEFAULT_SEARCH_LIMIT)
     需要时可以先用 `read_worldbook_entries` 按编号读取。这是不让模板原文参与打分的代价：
     没走到的分支也就不会被查询词命中、拿来探测剧透。
 
+    语义一路：这个频道的生效配置打开 `WORLDBOOK_VECTOR_ENABLED` 时才做。候选只有
+    `scope.entries` 里的**非模板**条目（模板原文不参与任何打分，语义检索同样遵守），查询是
+    原始查询文本，交给 `vectors.lookup_hits` 一次检索全部候选书。
+
+    再走一路「查询词 + 最近几句」（见 :func:`_context_query`）：模型写的查询词往往已经贴着
+    本题，把闲聊直接拼进同一个查询会把它冲淡，因此另起一路、只在闲聊确实相关时才把召回
+    的条目抬进融合。作用域是从缓存里取的（拿不到窗口）时这一路不做。
+
+    语义两路拿到结果时，各路按名次折算 `1 / (RRF_K + 名次)` 后相加做倒数排名融合（同一
+    条目多路命中就多份相加），再按融合分降序、`order` 降序、条目 id 升序取前 `limit`；
+    只出现在语义那两路的条目这时才渲染正文。关键词一路只有标题与关键词命中的模板条目会
+    进候选，语义那两路不会把它们带进来。两路都为空（开关关着、没有候选、没命中、超时或
+    出错）时不进融合，结果与纯关键词完全一致。
+
     token 上限按顺序累加：放得下的给全文；放不下的那条及之后只给 200 字预览并标
     `truncated`，预览也放不下就不再给，结果里写明还剩几条。
     """
@@ -838,7 +892,71 @@ async def search(ctx: "AgentCtx", query: str, limit: int = DEFAULT_SEARCH_LIMIT)
             continue
         reranked.append((total, prepared.order, entry_id, entry, text))
     reranked.sort(key=lambda row: (-row[0], -row[1], row[2]))
-    candidates: list[tuple[DBWbEntry, str]] = [(row[3], row[4]) for row in reranked[:resolved_limit]]
+    keyword_rows = reranked[:resolved_limit]
+    candidates: list[tuple[DBWbEntry, str]] = [(row[3], row[4]) for row in keyword_rows]
+    semantic_hits: list[tuple[int, float]] = []
+    context_hits: list[tuple[int, float]] = []
+
+    # 语义一路：只在这个频道打开语义开关时做。候选排除模板条目——模板原文不能参与任何
+    # 打分，否则没走到的分支也能被语义命中，等于剧透。
+    if getattr(scope.config, "WORLDBOOK_VECTOR_ENABLED", False):
+        template_ids = {text.id for text in scope.entry_texts if text.is_template}
+        semantic_entries = [entry for entry_id, entry in scope.entries.items() if entry_id not in template_ids]
+        requester = (scope.channel.adapter_key, scope.channel.instance_key)
+        semantic_hits = await vectors.lookup_hits(
+            list(scope.books.values()),
+            semantic_entries,
+            raw_query,
+            limit=resolved_limit * 3,
+            requester=requester,
+        )
+        # 再走一路「查询词 + 最近几句」：模型自己写的查询词通常已经贴着本题，把闲聊直接拼进
+        # 同一个查询会把它冲淡（同一段向量里多出来的字既拉低与条目的相似度，也改变了检索方向）。
+        # 单独一路只在闲聊确实相关时才把它召回的条目抬进融合，两路的分数不会互相污染。
+        context_query = _context_query(raw_query, scope.window)
+        if context_query:
+            context_hits = await vectors.lookup_hits(
+                list(scope.books.values()),
+                semantic_entries,
+                context_query,
+                limit=resolved_limit * 3,
+                requester=requester,
+            )
+
+    fused = False
+    if semantic_hits or context_hits:
+        keyword_rank = {row[2]: rank for rank, row in enumerate(keyword_rows, start=1)}
+        semantic_rank = {entry_id: rank for rank, (entry_id, _score) in enumerate(semantic_hits, start=1)}
+        context_rank = {entry_id: rank for rank, (entry_id, _score) in enumerate(context_hits, start=1)}
+        rendered = {row[2]: row for row in reranked}
+        fused_rows: list[tuple[float, int, int, DBWbEntry, str]] = []
+        seen_ids: set[int] = set()
+        for entry_id in (*keyword_rank, *semantic_rank, *context_rank):
+            if entry_id in seen_ids:
+                continue
+            seen_ids.add(entry_id)
+            entry = scope.entries.get(entry_id)
+            prepared = prepared_by_id.get(entry_id)
+            if entry is None or prepared is None:
+                continue
+            if entry_id in rendered:
+                text = rendered[entry_id][4]
+            else:
+                # 只在语义一路命中、关键词分为 0 的条目：到这里才渲染正文，失败就跳过。
+                text = _render_entry(entry, scope, template_budget)
+                if text is None:
+                    continue
+            total = 0.0
+            if entry_id in keyword_rank:
+                total += 1.0 / (RRF_K + keyword_rank[entry_id])
+            if entry_id in semantic_rank:
+                total += 1.0 / (RRF_K + semantic_rank[entry_id])
+            if entry_id in context_rank:
+                total += 1.0 / (RRF_K + context_rank[entry_id])
+            fused_rows.append((total, prepared.order, entry_id, entry, text))
+        fused_rows.sort(key=lambda row: (-row[0], -row[1], row[2]))
+        candidates = [(row[3], row[4]) for row in fused_rows[:resolved_limit]]
+        fused = True
 
     items: list[LookupItem] = []
     used = 0
@@ -869,6 +987,14 @@ async def search(ctx: "AgentCtx", query: str, limit: int = DEFAULT_SEARCH_LIMIT)
     if dropped:
         note_parts.append(f"还有 {dropped} 条没放下。")
     result = LookupResult(items=tuple(items), note="".join(note_parts))
+
+    # 只记条数，不记查询原文、标题与正文：语义一路加进来之后更要守住这条。
+    logger.debug(
+        f"世界书查询融合: keyword_candidates={len(reranked)}, semantic_hits={len(semantic_hits)}, "
+        f"context_hits={len(context_hits)}, "
+        f"both={len(set(row[2] for row in keyword_rows) & {entry_id for entry_id, _score in semantic_hits})}, "
+        f"fused={fused}, items={len(result.items)}",
+    )
 
     _note_lookup(scope, result)
     logger.info(
@@ -974,6 +1100,7 @@ def _note_lookup(scope: LookupScope, result: LookupResult) -> None:
 
 __all__ = [
     "DEFAULT_SEARCH_LIMIT",
+    "LOOKUP_CONTEXT_MESSAGES",
     "MAX_PREVIEW_CHARS",
     "MAX_QUERY_CHARS",
     "MAX_READ_IDS",

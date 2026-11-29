@@ -306,8 +306,13 @@ def login_recorder(monkeypatch: pytest.MonkeyPatch) -> List[str]:
         reached.append(f"quick-login:{instance.instance_key}")
         return "已触发快速登录"
 
+    async def fake_refresh(instance: DBAdapterInstance) -> str:
+        reached.append(f"qrcode-refresh:{instance.instance_key}")
+        return "已请 NapCat 重新出码"
+
     monkeypatch.setattr(container_manager, "get_login_qrcode", fake_qrcode)
     monkeypatch.setattr(container_manager, "quick_login", fake_quick_login)
+    monkeypatch.setattr(container_manager, "refresh_login_qrcode", fake_refresh)
     return reached
 
 
@@ -348,7 +353,7 @@ class TestTenantCanOperateItsOwnProtocolEndpoint:
         assert info.state == ContainerState.RUNNING
         assert info.name == container_manager.build_container_name(ACME_INSTANCE)
 
-    @pytest.mark.parametrize("action", ["qrcode", "quick-login"])
+    @pytest.mark.parametrize("action", ["qrcode", "quick-login", "qrcode-refresh"])
     async def test_login_recovery_is_reachable(
         self,
         here: Path,  # noqa: ARG002
@@ -359,6 +364,8 @@ class TestTenantCanOperateItsOwnProtocolEndpoint:
         """掉登录态时重启治不好，扫码 / 快速登录是自愈的另一半"""
         if action == "qrcode":
             await containers_router.get_login_qrcode(instance_key=ACME_INSTANCE, _current_user=acme_admin())
+        elif action == "qrcode-refresh":
+            await containers_router.refresh_login_qrcode(instance_key=ACME_INSTANCE, _current_user=acme_admin())
         else:
             await containers_router.quick_login(instance_key=ACME_INSTANCE, _current_user=acme_admin())
 
@@ -397,7 +404,7 @@ class TestTenantCanOperateItsOwnProtocolEndpoint:
 class TestTenantCannotTouchSomebodyElses:
     """越权一律 404：403 会告诉租户"这个 instance_key 确实存在"，等于把实例清单变成可枚举的"""
 
-    ENDPOINTS: Tuple[str, ...] = ("container", "restart", "qrcode", "quick-login")
+    ENDPOINTS: Tuple[str, ...] = ("container", "restart", "qrcode", "quick-login", "qrcode-refresh")
 
     @staticmethod
     async def _drive(action: str, instance_key: str, user: DBUser) -> None:
@@ -409,6 +416,8 @@ class TestTenantCannotTouchSomebodyElses:
             await containers_router.get_login_qrcode(instance_key=instance_key, _current_user=user)
         elif action == "quick-login":
             await containers_router.quick_login(instance_key=instance_key, _current_user=user)
+        elif action == "qrcode-refresh":
+            await containers_router.refresh_login_qrcode(instance_key=instance_key, _current_user=user)
         else:  # pragma: no cover - 参数化表里没有别的取值
             raise AssertionError(action)
 

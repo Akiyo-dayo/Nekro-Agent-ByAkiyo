@@ -67,6 +67,9 @@ class DBChatMessage(Model):
     ext_data = fields.TextField(description="扩展数据")
 
     send_timestamp = fields.IntField(index=True, description="发送时间戳")
+    # 说这句话的人设（只有 Bot 消息写）。NULL = 不知道：老数据、系统消息、人类消息。
+    # 不建索引：只在渲染历史、后台评估与沉淀时随整行读出来，不按它查询。
+    speaker_preset_id = fields.IntField(null=True, description="说这句话的人设 ID（Bot 消息）")
     create_time = fields.DatetimeField(auto_now_add=True, description="创建时间")
     update_time = fields.DatetimeField(auto_now=True, description="更新时间")
 
@@ -79,6 +82,8 @@ class DBChatMessage(Model):
         config: "CoreConfig",
         ref_mode: bool = False,
         travel_mode: bool = False,
+        speaker_preset_id: Optional[int] = None,
+        unknown_speaker_is_other: bool = False,
     ) -> str:
         """解析聊天历史记录生成提示词
 
@@ -88,6 +93,13 @@ class DBChatMessage(Model):
                 文件、@ 与工具结果都被渲染成没有令牌的裸文。
             travel_mode: 漫游记录用的渲染（调用方没有本轮令牌，传空串），资源段不带令牌；
                 不可信内容的边界在任何模式下都保留。
+            speaker_preset_id: 本轮说话人的人设 ID（客串功能开着时由 `persona_stage` 给）。给了时，
+                记着别的人设说的 Bot 行前缀里多一个 `by:other_persona`；不给、或这一行说话人不明
+                （老数据）时与改造前逐字相同。
+            unknown_speaker_is_other: 本轮说话人是客串时传真：说话人不明的 Bot 发言（主演是没有 ID 的内置
+                默认人设、或迁移前的老行）一定不是她说的，同样标 `by:other_persona`，与客串好感评估
+                （`is_other_persona(unknown_is_self=False)`）同一口径。SYSTEM 消息不是哪个人设说的，不标。
+                主演轮不传，说话人不明的行照旧算主演自己的。
         """
         # 长度上限必须**先限正文再包裹**：整条消息渲染完再做首尾截断，会把开标签（含 `trust:untrusted`）
         # 与闭标签切掉，正文尾部就以裸文的形态留在提示词里（合并转发、工具结果、视频分析都中招）。
@@ -117,7 +129,16 @@ class DBChatMessage(Model):
             else ""
         )
 
-        parts: List[str] = [p for p in [additional_info, ref_str, tome_str] if p]
+        line_speaker = getattr(self, "speaker_preset_id", None)
+        if speaker_preset_id is None or not is_bot_message:
+            is_other = False
+        elif line_speaker is not None:
+            is_other = int(line_speaker) != int(speaker_preset_id)
+        else:
+            is_other = unknown_speaker_is_other and str(self.sender_name or "") != "SYSTEM"
+        other_str: str = "by:other_persona" if is_other else ""
+
+        parts: List[str] = [p for p in [other_str, additional_info, ref_str, tome_str] if p]
         prefix_str: str = f"({', '.join(parts)})" if parts else ""
 
         return f'{prefix_str}[{time_str} id:{self.platform_userid}] "{self.sender_nickname}" 说: {content or self.content_text}'

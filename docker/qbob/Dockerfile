@@ -5,8 +5,8 @@
 # 不要在这里打补丁改 qbob 的代码——改了就要按 AGPL 公开补丁并向其用户提供源码。
 # 设计与许可边界见 docs/qbob-integration.md §4、§5。
 
-# 用完整的提交 SHA：qbob 没有发布标签，分支名会漂移。默认 0.1.5
-ARG QBOB_REF=9c36d577bae36f205c0ad04b88afe11588fe56aa
+# 用完整的提交 SHA：qbob 没有发布标签，分支名会漂移。默认 0.2.5
+ARG QBOB_REF=0c605d4381336bc657290c5c50c819d7767996fc
 
 # ---- 构建阶段：拉源码、装依赖 ----
 # 锁文件里的 pilk（silk 编解码，C 扩展）在 PyPI 上只有 Windows 轮子和源码包，Linux 上必须现场编译，
@@ -41,8 +41,11 @@ RUN if [ -z "$PIP_INDEX_URL" ]; then unset PIP_INDEX_URL; fi \
 FROM python:3.12-slim
 
 ARG QBOB_REF
-# 长文本转图片要 chromium（另带 CJK 字体，镜像大约多 400MB）；不装时 qbob 照常发文字
-ARG WITH_CHROMIUM=false
+# 长文本转图片：qbob 0.2.5 起用 Pillow 直接画，不再要浏览器，但要中文字体（fonts-noto-cjk）。
+# 其他文字按 fontconfig 找字体（fc-match），阿拉伯文等的整形要 FriBiDi（Pillow 的 raqm 运行时加载它），
+# 彩色 emoji 用 Noto Color Emoji，代码块用 DejaVu Sans Mono。合计镜像约多 150MB；
+# 关掉时 qbob 找不到中文字体就照常发文字
+ARG WITH_TEXTIMG_FONTS=true
 
 LABEL org.opencontainers.image.title="qbob (local build for NekroAgent)" \
       org.opencontainers.image.source="https://github.com/Loping151/qbob" \
@@ -51,8 +54,10 @@ LABEL org.opencontainers.image.title="qbob (local build for NekroAgent)" \
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
-    && if [ "$WITH_CHROMIUM" = "true" ]; then \
-           apt-get install -y --no-install-recommends chromium fonts-noto-cjk; \
+    && if [ "$WITH_TEXTIMG_FONTS" = "true" ]; then \
+           apt-get install -y --no-install-recommends \
+               fontconfig fonts-noto-cjk fonts-noto-color-emoji fonts-dejavu-core libfribidi0 \
+           && fc-cache -f; \
        fi \
     && rm -rf /var/lib/apt/lists/*
 

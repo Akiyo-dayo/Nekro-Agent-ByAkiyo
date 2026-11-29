@@ -1,9 +1,9 @@
 """后台记忆页的图谱：段落、事件、实体、关系，加上「涉及的人」
 
-组装照搬工作区记忆页的图谱接口（`routers/workspaces.py` 的 `get_memory_graph`：节点四类、边六类、
-权重与大小的算法都一样），差别只在取数：那边只按 `workspace_id` 过滤，域记忆（`workspace_id = 0`）
-与好感里程碑一条都看不到；这里四张表都走 `AdminMemoryScope.apply`，与段落列表同一个范围起点，
-筛选（分区、频道、人设、人）也是同一套。
+节点四类、边六类，权重与大小的算法沿用早先工作区记忆页那张图（那个接口已经并到这里，
+按 `workspace_id` 筛就是原来那张图）。取数四张表都走 `AdminMemoryScope.apply`，与段落列表
+同一个范围起点，所以域记忆（`workspace_id = 0`）与好感里程碑也在图上；筛选（分区、频道、
+人设、人）也是同一套。
 
 另加两样：
 
@@ -40,6 +40,10 @@ GRAPH_LIMIT_DEFAULT = 240
 
 # 事件的读时衰减半衰期，与工作区图谱接口相同（30 天）
 _EPISODE_HALF_LIFE_SECONDS = 30 * 24 * 3600
+
+# 一个人节点最多带几个实例：没选实例时前端要据此让人挑一个去打开人物卡，
+# 列全了菜单会长得没边，而一个人同时出现在八个以上实例里已经很少见。
+_PERSON_INSTANCES_LIMIT = 8
 
 
 @dataclass
@@ -88,6 +92,7 @@ async def build_admin_memory_graph(
     time_to: Optional[datetime] = None,
     limit: int = GRAPH_LIMIT_DEFAULT,
     domain: Optional[ScopeDomain] = None,
+    people_pairs: Optional[frozenset[tuple[str, str]]] = None,
 ) -> MemoryGraph:
     """按范围与筛选组装图谱
 
@@ -345,7 +350,15 @@ async def build_admin_memory_graph(
                     ),
                 )
 
-    await _add_person_nodes(graph, paragraphs, domain)
+    # 「人」节点的名字取自段落所在实例的好感记录与来源频道的发言。`people_pairs` 非空时
+    # （租户按工作区授权），只对行上实例在这个集合里的段落画人：别的段落的「涉及的人」
+    # 属于别的租户，不查也不画。
+    people_paragraphs = (
+        paragraphs
+        if people_pairs is None
+        else [row for row in paragraphs if (row.adapter_key, row.instance_key) in people_pairs]
+    )
+    await _add_person_nodes(graph, people_paragraphs, domain)
     return graph
 
 
@@ -369,6 +382,9 @@ async def _add_person_nodes(
     all_accounts = sorted({account for accounts in accounts_by_paragraph.values() for account in accounts})
     if not all_accounts:
         return
+    # 段落已经按可见范围筛过，行上的实例就是这个人出现过的实例：没选实例时前端靠这份
+    # 清单挑一个实例打开人物卡。段落对象就在手边，不为此再查一次库。
+    instances_of_paragraph = {row.id: (str(row.adapter_key or ""), str(row.instance_key or "")) for row in paragraphs}
     person_of: dict[str, str] = {account: account for account in all_accounts}
     if domain is not None:
         person_of = await resolve_person_uids(domain, all_accounts)
@@ -378,10 +394,14 @@ async def _add_person_nodes(
     for paragraph in sorted(paragraphs, key=lambda row: row.id):
         for label in labels.get(paragraph.id, []):
             person = person_of.get(label.account, label.account)
-            entry = people.setdefault(person, {"accounts": set(), "paragraphs": {}, "label": label})
+            entry = people.setdefault(
+                person,
+                {"accounts": set(), "paragraphs": {}, "label": label, "instances": set()},
+            )
             entry["accounts"].add(label.account)
             # 同一段里两个账号是同一个人时只算一次、只连一条边
             entry["paragraphs"][paragraph.id] = None
+            entry["instances"].add(instances_of_paragraph[paragraph.id])
             # 按段落 ID 升序走，最后留下的是最新那一段上的名字；那一段查不到名字时不覆盖已有的
             if label.display_name or label.call_name or not (entry["label"].display_name or entry["label"].call_name):
                 entry["label"] = label
@@ -409,6 +429,13 @@ async def _add_person_nodes(
                     # 名字从哪来：`chat` / `affection`（好感域共用，可能是在别的群或私聊里看到的）/ 空
                     "name_source": label.name_source,
                     "paragraph_count": count,
+                    # 这个人出现过的实例，按 `(adapter_key, instance_key)` 去重排序；组域段落与
+                    # 单实例适配器的这两列是空串，选不出一个具体实例，不收
+                    "instances": [
+                        {"adapter_key": adapter_key, "instance_key": instance_key}
+                        for adapter_key, instance_key in sorted(entry["instances"])
+                        if adapter_key and instance_key
+                    ][:_PERSON_INSTANCES_LIMIT],
                 },
             ),
         )

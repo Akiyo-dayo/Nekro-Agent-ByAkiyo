@@ -1,5 +1,8 @@
 import { useState } from 'react'
 import {
+  Accordion,
+  AccordionDetails,
+  AccordionSummary,
   Alert,
   Box,
   Chip,
@@ -15,10 +18,12 @@ import {
   type SxProps,
   type Theme,
 } from '@mui/material'
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import ActionButton from '../../components/common/ActionButton'
 import FilterSelect from '../../components/common/FilterSelect'
+import NekroDialog from '../../components/common/NekroDialog'
 import QueryErrorState from '../../components/common/QueryErrorState'
 import { WorldbookScopeChip, WorldbookTrustChip } from '../../components/worldbook/chips'
 import BudgetExplain from '../../components/worldbook/BudgetExplain'
@@ -26,13 +31,16 @@ import {
   worldbookDropReasonText,
   worldbookPositionText,
 } from '../../components/worldbook/display'
+import { memoryErrorMessage } from '../../components/memory/errorMessage'
 import { useWorldbookScopeOptions } from '../../components/worldbook/useWorldbookScopeOptions'
 import WorldbookNotFoundState from '../../components/worldbook/WorldbookNotFoundState'
+import { useNotification } from '../../hooks/useNotification'
 import { isNotFoundError } from '../../services/api/axios'
 import {
   WORLDBOOK_TRIGGER_TEXT_MAX_LENGTH,
   worldbookApi,
   type WorldbookScopeParams,
+  type WorldbookSemanticProbeSentence,
   type WorldbookTriggerHitItem,
   type WorldbookTriggerTestResponse,
 } from '../../services/api/worldbook'
@@ -50,20 +58,41 @@ const BOOKS_TABLE_MIN_WIDTH = 480
 const HITS_TABLE_MIN_WIDTH = 760
 // 「前面占掉预算的」最多列几个标题，多的写「等 N 条」
 const AHEAD_SHOWN = 5
+// 阈值校准：两类文本各自的行数上限。后端同样限 20 句，这里先在输入框上挡住。
+const PROBE_MAX_LINES = 20
+// 校准结果两张表的最小宽度
+const PROBE_TABLE_MIN_WIDTH = 520
 
 interface TriggerTestTabProps {
   scope: WorldbookScopeParams
   isScopeReady: boolean
 }
 
+/** 多行输入拆成句子：一行一句，丢掉空行，最多留 `PROBE_MAX_LINES` 句 */
+function probeLines(value: string): string[] {
+  return value
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+    .slice(0, PROBE_MAX_LINES)
+}
+
 export default function TriggerTestTab({ scope, isScopeReady }: TriggerTestTabProps) {
   const theme = useTheme()
   const { t } = useTranslation('worldbook')
+  const { t: tCommon } = useTranslation('common')
+  const notification = useNotification()
+  const queryClient = useQueryClient()
   const { data: options } = useWorldbookScopeOptions(scope)
 
   const [chatKey, setChatKey] = useState('')
   const [presetId, setPresetId] = useState('')
   const [text, setText] = useState('')
+
+  const [probeBookId, setProbeBookId] = useState('')
+  const [probeOffTopic, setProbeOffTopic] = useState('')
+  const [probeOnTopic, setProbeOnTopic] = useState('')
+  const [applyThreshold, setApplyThreshold] = useState(false)
 
   const mutation = useMutation({
     mutationFn: () =>
@@ -73,6 +102,39 @@ export default function TriggerTestTab({ scope, isScopeReady }: TriggerTestTabPr
         use_recent: !text.trim(),
         preset_id: presetId ? Number(presetId) : undefined,
       }),
+  })
+
+  // 校准要选一本具体的书，书单与图谱页用的是同一个列表接口
+  const booksQuery = useQuery({
+    queryKey: ['worldbook', 'books', 'probe-picker', scope.adapter_key ?? '', scope.instance_key ?? ''],
+    queryFn: () => worldbookApi.listBooks({ ...scope, page: 1, page_size: 100 }),
+    enabled: isScopeReady,
+    retry: false,
+  })
+
+  const probeMutation = useMutation({
+    mutationFn: () =>
+      worldbookApi.probeSemanticThreshold(Number(probeBookId), {
+        off_topic: probeLines(probeOffTopic),
+        on_topic: probeLines(probeOnTopic),
+      }),
+  })
+
+  const applyMutation = useMutation({
+    mutationFn: (threshold: number) =>
+      worldbookApi.updateBook(Number(probeBookId), { vector_threshold: threshold }),
+    onSuccess: (_data, threshold) => {
+      notification.success(t('test.probe.applied', { threshold: threshold.toFixed(2) }))
+      setApplyThreshold(false)
+      void queryClient.invalidateQueries({ queryKey: ['worldbook'] })
+    },
+    onError: (applyError: unknown) =>
+      notification.error(
+        memoryErrorMessage(applyError, {
+          notFound: t('errors.notFoundHint'),
+          fallback: tCommon('messages.operationFailed'),
+        })
+      ),
   })
 
   const channelOptions = [
@@ -182,6 +244,199 @@ export default function TriggerTestTab({ scope, isScopeReady }: TriggerTestTabPr
         ))}
       </TableRow>
     </TableHead>
+  )
+
+  const probe = probeMutation.data
+  const probeBooks = booksQuery.data?.items ?? []
+  const probeBook = probeBooks.find(book => String(book.id) === probeBookId)
+  const scoreText = (value: number | null | undefined) =>
+    value === null || value === undefined ? '—' : value.toFixed(2)
+
+  /** 校准结果的一张表：每句一行，写这一句最像哪条、多少分 */
+  const renderProbeSentences = (
+    title: string,
+    rows: WorldbookSemanticProbeSentence[],
+    emptyText: string
+  ) => (
+    <Box>
+      <Typography variant="caption" fontWeight={600} display="block" sx={{ mb: 0.5 }}>
+        {title}
+      </Typography>
+      {rows.length === 0 ? (
+        <Typography variant="body2" color="text.secondary">
+          {emptyText}
+        </Typography>
+      ) : (
+        <Box sx={{ overflowX: 'auto' }}>
+          <Table size="small" sx={{ minWidth: PROBE_TABLE_MIN_WIDTH }}>
+            {tableHeader([
+              t('test.probe.columns.sentence'),
+              t('test.probe.columns.best'),
+              t('test.probe.columns.top'),
+            ])}
+            <TableBody>
+              {rows.map((row, index) => (
+                <TableRow key={`${index}-${row.text}`} sx={UNIFIED_TABLE_STYLES.row}>
+                  <TableCell sx={UNIFIED_TABLE_STYLES.cell}>{row.text}</TableCell>
+                  <TableCell sx={UNIFIED_TABLE_STYLES.cell}>{scoreText(row.best)}</TableCell>
+                  <TableCell sx={UNIFIED_TABLE_STYLES.cell}>
+                    {row.top.length === 0
+                      ? '—'
+                      : row.top
+                          .map(
+                            hit =>
+                              `${hit.comment || `#${hit.entry_id}`} (${hit.score.toFixed(2)})`
+                          )
+                          .join('、')}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </Box>
+      )}
+    </Box>
+  )
+
+  /**
+   * 「阈值校准」：贴几句闲聊与几句该命中的话，看分数落在哪、建议把门槛设成多少
+   *
+   * 放在测试结果之后、默认收起：它是一次调参，不是每次排查都要看的东西。书下拉只列
+   * 当前作用域里的书（与图谱页同一个列表接口），平台方提供的只读书照样能校准，只是
+   * 不能在这里改它的门槛。
+   */
+  const renderProbeSection = () => (
+    <Accordion disableGutters elevation={0} sx={{ bgcolor: 'transparent', '&:before': { display: 'none' } }}>
+      <AccordionSummary expandIcon={<ExpandMoreIcon />} sx={{ px: 0 }}>
+        <Typography variant="subtitle2" fontWeight={700}>
+          {t('test.probe.title')}
+        </Typography>
+      </AccordionSummary>
+      <AccordionDetails sx={{ px: 0, pt: 0 }}>
+        <Stack spacing={2}>
+          <Typography variant="caption" color="text.secondary">
+            {t('test.probe.hint')}
+          </Typography>
+
+          <FilterSelect
+            label={t('test.probe.book')}
+            value={probeBookId}
+            options={[
+              { value: '', label: t('test.probe.bookPlaceholder') },
+              ...probeBooks.map(book => ({ value: String(book.id), label: book.name })),
+            ]}
+            onChange={value => {
+              setProbeBookId(value)
+              setApplyThreshold(false)
+              probeMutation.reset()
+            }}
+            fullWidth={false}
+            sx={{ minWidth: { xs: '100%', sm: 260 } }}
+          />
+
+          <TextField
+            label={t('test.probe.offTopic')}
+            value={probeOffTopic}
+            onChange={event => setProbeOffTopic(event.target.value)}
+            placeholder={t('test.probe.offTopicPlaceholder')}
+            helperText={t('test.probe.linesHelper', { max: PROBE_MAX_LINES })}
+            multiline
+            minRows={3}
+            fullWidth
+          />
+          <TextField
+            label={t('test.probe.onTopic')}
+            value={probeOnTopic}
+            onChange={event => setProbeOnTopic(event.target.value)}
+            placeholder={t('test.probe.onTopicPlaceholder')}
+            helperText={t('test.probe.onTopicHelper', { max: PROBE_MAX_LINES })}
+            multiline
+            minRows={3}
+            fullWidth
+          />
+
+          <Box>
+            <ActionButton
+              tone="primary"
+              onClick={() => probeMutation.mutate()}
+              disabled={
+                !probeBookId ||
+                probeLines(probeOffTopic).length === 0 ||
+                !isScopeReady ||
+                probeMutation.isPending
+              }
+            >
+              {t('test.probe.run')}
+            </ActionButton>
+          </Box>
+
+          {probeMutation.error ? (
+            <QueryErrorState error={probeMutation.error} compact />
+          ) : null}
+
+          {probe && (
+            <Stack spacing={2}>
+              <Typography variant="caption" color="text.secondary" display="block">
+                {t('test.probe.summary', {
+                  offMax: scoreText(probe.off_topic_max),
+                  onMin: scoreText(probe.on_topic_min),
+                  current: probe.current_threshold.toFixed(2),
+                  suggested: scoreText(probe.suggested_threshold),
+                })}
+              </Typography>
+
+              {probe.pending > 0 && (
+                <Alert severity="info">
+                  {t('test.probe.pending', { count: probe.pending })}
+                </Alert>
+              )}
+              {(probe.failed ?? 0) > 0 && (
+                <Alert severity="info">
+                  {t('test.probe.failed', { count: probe.failed ?? 0 })}
+                </Alert>
+              )}
+              {probe.separable === false && (
+                <Alert severity="warning">
+                  {t('test.probe.unseparable')}
+                </Alert>
+              )}
+              {probe.gap_too_narrow && (
+                <Alert severity="warning">
+                  {t('test.probe.gapTooNarrow')}
+                </Alert>
+              )}
+
+              {renderProbeSentences(
+                t('test.probe.offTopicTitle'),
+                probe.off_topic,
+                t('test.probe.empty')
+              )}
+              {probe.on_topic.length > 0 &&
+                renderProbeSentences(
+                  t('test.probe.onTopicTitle'),
+                  probe.on_topic,
+                  t('test.probe.empty')
+                )}
+
+              {/* 间隙太窄时建议值会漏掉最弱的相关问法：不给一键应用，让管理员自己取舍 */}
+              {probe.suggested_threshold !== null && !probe.gap_too_narrow && !probeBook?.read_only && (
+                <Box>
+                  <ActionButton
+                    tone="secondary"
+                    onClick={() => setApplyThreshold(true)}
+                    disabled={applyMutation.isPending}
+                  >
+                    {t('test.probe.apply', {
+                      threshold: probe.suggested_threshold.toFixed(2),
+                    })}
+                  </ActionButton>
+                </Box>
+              )}
+            </Stack>
+          )}
+        </Stack>
+      </AccordionDetails>
+    </Accordion>
   )
 
   return (
@@ -413,6 +668,48 @@ export default function TriggerTestTab({ scope, isScopeReady }: TriggerTestTabPr
             </Typography>
           </Box>
         </Stack>
+      )}
+
+      <Box sx={sectionSx}>
+        {renderProbeSection()}
+      </Box>
+
+      {applyThreshold && probe && probe.suggested_threshold !== null && (
+        <NekroDialog
+          open
+          onClose={() => setApplyThreshold(false)}
+          title={t('test.probe.applyTitle')}
+          maxWidth="sm"
+          actions={
+            <>
+              <ActionButton
+                tone="ghost"
+                onClick={() => setApplyThreshold(false)}
+                disabled={applyMutation.isPending}
+              >
+                {tCommon('actions.cancel')}
+              </ActionButton>
+              <ActionButton
+                tone="primary"
+                onClick={() => {
+                  if (probe.suggested_threshold !== null) {
+                    applyMutation.mutate(probe.suggested_threshold)
+                  }
+                }}
+                disabled={applyMutation.isPending}
+              >
+                {tCommon('actions.confirm')}
+              </ActionButton>
+            </>
+          }
+        >
+          <Typography variant="body2">
+            {t('test.probe.applyDescription', {
+              book: probeBook?.name ?? '',
+              threshold: probe.suggested_threshold?.toFixed(2) ?? '—',
+            })}
+          </Typography>
+        </NekroDialog>
       )}
     </Box>
   )

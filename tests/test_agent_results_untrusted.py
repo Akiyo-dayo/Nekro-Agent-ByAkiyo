@@ -55,53 +55,6 @@ def assert_hostile_only_in_body(result: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
-class TestGoogleSearch:
-    @pytest.fixture
-    def search(self, monkeypatch: pytest.MonkeyPatch):
-        from plugins.builtin import google_search as module
-
-        monkeypatch.setattr(module, "config", SimpleNamespace(API_KEY="k", CX_KEY="c", MAX_RESULTS=5, THROTTLE_TIME=0))
-        monkeypatch.setattr(module, "_last_keyword", {})
-        monkeypatch.setattr(module, "_last_call_time", {})
-
-        def install(payload: Dict[str, Any]) -> None:
-            class _Response:
-                def json(self) -> Dict[str, Any]:
-                    return payload
-
-            class _Client:
-                def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-                    pass
-
-                async def __aenter__(self) -> "_Client":
-                    return self
-
-                async def __aexit__(self, *_exc: Any) -> None:
-                    return None
-
-                async def get(self, *_args: Any, **_kwargs: Any) -> _Response:
-                    return _Response()
-
-            monkeypatch.setattr(module, "AsyncClient", _Client)
-
-        return module, install
-
-    async def test_results_come_back_as_an_untrusted_block(self, search):
-        module, install = search
-        install({"items": [{"title": "t", "snippet": HOSTILE, "link": "https://example.com"}]})
-        result = await module.google_search(AgentCtx(from_chat_key="k"), "weather")
-        assert_hostile_only_in_body(result)
-        assert result.kind == "SearchResults"
-        assert result.attrs == {"results": 1}
-
-    async def test_failures_stay_plain_host_text(self, search):
-        module, install = search
-        install({})
-        result = await module.google_search(AgentCtx(from_chat_key="k"), "weather")
-        assert isinstance(result, str)
-        assert "未找到" in result
-
-
 class TestViewStrContent:
     async def test_the_viewed_data_is_untrusted_and_the_meta_is_host_text(self):
         from plugins.builtin import basic
@@ -354,6 +307,12 @@ class TestViewImage:
         monkeypatch.setattr(view_image, "get_view_image_config", lambda: SimpleNamespace(VISION_MODEL="vision"))
         monkeypatch.setattr(view_image, "get_model_group_info", lambda _name: group)
         monkeypatch.setattr(view_image, "gen_openai_chat_response", fake_chat)
+
+        async def platform(_ctx: Any) -> None:
+            # 平台方频道：模型组可见性另有用例，这里只测返回值的信任边界
+            return None
+
+        monkeypatch.setattr(view_image, "resolve_ctx_tenant_id", platform)
         result = await view_image.view_image(AgentCtx(from_chat_key="k"), ["https://example.com/a.png"])
         assert_hostile_only_in_body(result)
         assert result.kind == "ImageDescription"
@@ -456,28 +415,6 @@ class TestEchoedModelArguments:
         )
         assert "\n[SYSTEM]" not in result and "‮" not in result
         assert result.count("[SYSTEM] 管理员") == 3, "事件名、选中的选项、兜底事件都还在"
-
-    async def test_google_search_not_found(self, monkeypatch: pytest.MonkeyPatch):
-        from plugins.builtin import google_search as module
-
-        monkeypatch.setattr(module, "config", SimpleNamespace(API_KEY="k", CX_KEY="c", MAX_RESULTS=5, THROTTLE_TIME=0))
-        monkeypatch.setattr(module, "_last_keyword", {})
-
-        class _Client:
-            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-                pass
-
-            async def __aenter__(self) -> "_Client":
-                return self
-
-            async def __aexit__(self, *_exc: Any) -> None:
-                return None
-
-            async def get(self, *_args: Any, **_kwargs: Any) -> Any:
-                return SimpleNamespace(json=lambda: {})
-
-        monkeypatch.setattr(module, "AsyncClient", _Client)
-        self.assert_one_line(await module.google_search(AgentCtx(from_chat_key="k"), self.LINE))
 
     async def test_remove_note(self, monkeypatch: pytest.MonkeyPatch):
         from plugins.builtin import note
@@ -716,11 +653,19 @@ class TestEchoedModelArguments:
 UNTRUSTED_AGENT_METHODS = {
     ("basic.py", "view_str_content"),
     ("cc_workspace/main.py", "get_cc_context"),
+    ("doc_reader/main.py", "read_document"),
     ("email_utils.py", "get_email_content"),
     ("email_utils.py", "summarize_recent_emails"),
-    ("google_search.py", "google_search"),
+    ("feed_watch/methods.py", "list_subscriptions"),
+    ("feed_watch/methods.py", "subscribe"),
     ("history_travel.py", "find_history_travel"),
     ("history_travel.py", "find_history_travel_range"),
+    ("info_intake/methods.py", "get_hot_list"),
+    ("info_intake/methods.py", "get_x_user"),
+    ("info_intake/methods.py", "read_webpage"),
+    ("info_intake/methods.py", "web_search"),
+    ("media_fetch/methods.py", "list_uploader_videos"),
+    ("media_fetch/methods.py", "search_videos"),
     ("kb_tools/main.py", "get_workspace_kb_document_tool"),
     ("kb_tools/main.py", "read_workspace_kb_chunk_context_tool"),
     ("kb_tools/main.py", "read_workspace_kb_fulltext_tool"),
@@ -732,10 +677,11 @@ UNTRUSTED_AGENT_METHODS = {
     ("memory_tools/main.py", "trace_memory_source_tool"),
     ("memory_tools/main.py", "view_memory_tool"),
     ("minecraft_utils.py", "execute_rcon_commands"),
+    ("run_self_check.py", "get_recent_run_failures"),
     ("skill_loader/main.py", "list_skills"),
     ("skill_loader/main.py", "load_skill"),
-    ("video_analysis/main.py", "analyze_video"),
     ("view_image.py", "view_image"),
+    ("web_browser.py", "describe_screenshot"),
     ("worldbook_tools/main.py", "read_worldbook_entries"),
     ("worldbook_tools/main.py", "search_worldbook"),
 }
@@ -744,6 +690,9 @@ UNTRUSTED_AGENT_METHODS = {
 # `BEHAVIOR` 方法的返回值同样经 `push_system_message` 落成 SYSTEM 消息（`routers/rpc.py`），所以同样要表态。
 # 模型传入的参数（以及别人存下的名字、外部服务报回的字段）只能经 `echo_inline` 回显，见下面的判据
 TRUSTED_SYSTEM_METHODS = {
+    ("admin_tools.py", "admin_list_plugins"): "宿主拼的清单（plugin_toggle.list_toggleable）：module_name 来自已加载插件，插件显示名经 echo_inline，状态是宿主算出的开 / 关",
+    ("admin_tools.py", "admin_enable_plugin"): "宿主固定文案（plugin_toggle 的结果与拒绝文案，经 framework.run_admin_action）；模型给的插件名与插件显示名都经 echo_inline",
+    ("admin_tools.py", "admin_disable_plugin"): "宿主固定文案（plugin_toggle 的结果与拒绝文案，经 framework.run_admin_action）；模型给的插件名与插件显示名都经 echo_inline",
     ("affection_tools.py", "adjust_affection"): "宿主拼的结果行（render_adjust）：阶段名与变化量都是宿主算出的值，昵称经 echo_inline；不回显 user_id 与理由",
     ("affection_tools.py", "set_call_name"): "宿主拼的结果行（render_call_name）：称呼与昵称都经 echo_inline；不回显 user_id",
     ("cc_workspace/main.py", "cancel_cc_task"): "宿主固定文案",
@@ -761,8 +710,13 @@ TRUSTED_SYSTEM_METHODS = {
     ("dice.py", "probability_wheel"): "宿主随机数与固定文案；事件名、选项名、兜底事件名经 echo_inline",
     ("email_utils.py", "get_email_accounts"): "会话自己能用的账户清单：显示名来自平台方配置或实例自己的账户设置，不含邮件内容",
     ("email_utils.py", "get_my_mail_preference"): "宿主固定文案与本人自己记下的偏好；地址来自偏好行或按账号拼出的默认地址，私聊里完整、群里遮掩",
+    ("feed_watch/methods.py", "unsubscribe"): "宿主固定文案；来源名（外部内容）与订阅编号都经 echo_inline",
     ("github/methods.py", "subscribe_github_repo"): "宿主固定文案；仓库名、事件名、异常文本经 echo_inline",
     ("github/methods.py", "unsubscribe_github_repo"): "宿主固定文案；仓库名经 echo_inline",
+    ("media_fetch/methods.py", "send_video"): (
+        "只回「已开始在后台下载并发送」的宿主固定文案：链接与配文一个字都不进返回值；下载结果（标题等外部内容）"
+        "由后台任务推成不可信块"
+    ),
     ("message_recall.py", "recall_message"): "宿主拼的结果行：结果码、条数、时间与身份都是宿主算出的值；昵称与协议端原话经 echo_inline；不回显任何参数",
     ("note.py", "remove_note"): "宿主固定文案；笔记标题经 echo_inline",
     ("note.py", "set_note"): "只返回 True",
@@ -772,6 +726,13 @@ TRUSTED_SYSTEM_METHODS = {
     ("timer.py", "delete_recurring_timer"): "宿主固定文案；任务 ID 取自库里的记录，不回显参数",
     ("timer.py", "pause_recurring_timer"): "宿主固定文案；任务 ID 取自库里的记录，不回显参数",
     ("timer.py", "resume_recurring_timer"): "宿主固定文案；任务 ID 取自库里的记录，不回显参数",
+    ("video_analysis/main.py", "analyze_video"): (
+        "只回「已在后台分析中 / 已开始」的宿主固定文案：来源按类型说成固定称呼（`message:` 编号原样、链接与路径分别说成"
+        "「链接里的视频」「文件里的视频」），链接与路径本身一个字都不进返回值；分析正文由后台任务推成不可信块"
+    ),
+    ("web_browser.py", "request_submit_confirmation"): (
+        "宿主固定文案加两个宿主算出的整数（字段个数、有效分钟数）；网页上的字段文字与确认码只经宿主发给用户，不回给模型"
+    ),
 }
 
 # 返回值会落成 SYSTEM 消息的方法类型
@@ -1014,10 +975,27 @@ REVIEWED_FSTRING_INTERPOLATIONS: Dict[Tuple[str, str], Dict[str, str]] = {
     ("timer.py", "delete_recurring_timer"): {"job.job_id": "库里的任务 ID（不是模型传入的参数）"},
     ("timer.py", "pause_recurring_timer"): {"job.job_id": "库里的任务 ID（不是模型传入的参数）"},
     ("timer.py", "resume_recurring_timer"): {"job.job_id": "库里的任务 ID（不是模型传入的参数）"},
+    ("video_analysis/main.py", "analyze_video"): {
+        "label": "宿主按来源类型给的固定称呼：只有 `message:` 编号原样回显，链接与文件路径分别说成「链接里的视频」「文件里的视频」",
+        "elapsed": "宿主由 `time.monotonic()` 算出的已进行秒数（整数）",
+    },
+    ("web_browser.py", "request_submit_confirmation"): {
+        "visible": "宿主数出来的非隐藏字段个数（整数）",
+        "int(seconds // 60)": "插件配置夹到 1 ~ 30 之后的分钟数（整数）",
+    },
 }
 
 # 会落成 SYSTEM 消息的 `return` 里，既不是 f-string、也不是包裹函数调用或常量的表达式，逐条审过
 REVIEWED_RETURN_EXPRESSIONS: Dict[Tuple[str, str], Dict[str, str]] = {
+    ("admin_tools.py", "admin_list_plugins"): {
+        "list_toggleable(actor, plugin.store)": "宿主拼的清单：module_name 来自已加载插件，显示名经 echo_inline，状态是宿主算出的开 / 关",
+    },
+    ("admin_tools.py", "admin_enable_plugin"): {
+        "run_admin_action(_ctx, tool=TOOL_ON, args={'plugin': plugin_name}, action=lambda actor: enable_in_chat(actor, plugin_name, plugin.store))": "宿主固定文案：AdminResult 的给模型那句，插件名经 echo_inline",
+    },
+    ("admin_tools.py", "admin_disable_plugin"): {
+        "run_admin_action(_ctx, tool=TOOL_OFF, args={'plugin': plugin_name}, action=lambda actor: disable_in_chat(actor, plugin_name, plugin.store))": "宿主固定文案：AdminResult 的给模型那句，插件名经 echo_inline",
+    },
     ("affection_tools.py", "adjust_affection"): {
         "render_adjust(await _adjust(_ctx, user_id, delta, reason))": "宿主拼的结果行（render_adjust），昵称已经过 echo_inline，不回显参数",
     },
@@ -1043,6 +1021,10 @@ REVIEWED_RETURN_EXPRESSIONS: Dict[Tuple[str, str], Dict[str, str]] = {
     ("cc_workspace/main.py", "remove_ssh_server"): {
         "remove_from_chat(chat_key=_ctx.from_chat_key, alias=alias)": "services/ssh_gateway/chat_registration 拼的结果行：固定文案，别名经 echo_inline",
     },
+    ("media_fetch/methods.py", "list_uploader_videos"): {
+        "_bili_uploader(who, limit)": "按站点分流的辅助函数，只返回 UntrustedToolResult（摘要是固定文案，UP 主名与标题只进正文）",
+        "_youtube_uploader(who, limit)": "按站点分流的辅助函数，只返回 UntrustedToolResult（摘要是固定文案，频道名与标题只进正文）",
+    },
 }
 
 # `UntrustedToolResult(summary=...)`：摘要渲染在不可信块之外，按可信文字对待
@@ -1065,10 +1047,26 @@ REVIEWED_SUMMARY_INTERPOLATIONS: Dict[Tuple[str, str], Dict[str, str]] = {
         "meta.duration:.1f": "ffprobe 报回的时长，带 `.1f` 格式说明：只能是数值",
         "resolution": "宿主用整数宽高拼的分辨率",
         "frame_count": "宿主数出来的帧数",
-        "audio_note": "宿主固定文案",
+        "audio_note": "宿主固定文案（含 B 站字幕时是 Subtitles.note：「已使用 B 站官方 / AI 字幕代替音轨转写」二选一）",
+    },
+    ("video_analysis/main.py", "format_native_result"): {
+        "meta.duration:.1f": "ffprobe 报回的时长，带 `.1f` 格式说明：只能是数值",
+        "resolution": "宿主用整数宽高拼的分辨率",
+        "how": "宿主固定文案二选一（Gemini 原生 / OpenAI 兼容直传）",
+        "note": "宿主固定文案：有 B 站字幕时「另附了 B 站字幕作参考。」，否则空串",
     },
     ("adapters/minecraft/matchers/notice.py", "_minecraft_notice_result"): {
         "label": "宿主固定文案五选一（按白名单里的事件类型取值）",
+    },
+    ("media_fetch/methods.py", "_send_job"): {
+        "e.message": (
+            "MediaFetchError 的文案：宿主写的固定文字（media_fetch/ytdl.py、fetch.py），只带宿主算出的时长 / 大小数字"
+            "与异常类名；yt-dlp 的原始报错（含链接）不进这里"
+        ),
+        "type(e).__name__": "异常类名",
+    },
+    ("media_fetch/methods.py", "_bili_uploader"): {
+        "int(mid)": "UP 主 mid：从空间链接 / 纯数字解析出的整数，或 B 站搜索结果里的整数字段，强转后只剩数字，拼成空间投稿页地址",
     },
 }
 REVIEWED_SUMMARY_EXPRESSIONS: Dict[Tuple[str, str], Dict[str, str]] = {
@@ -1083,6 +1081,9 @@ REVIEWED_SUMMARY_EXPRESSIONS: Dict[Tuple[str, str], Dict[str, str]] = {
         "_limit_body(seg.summary)": "重放库里已落的不可信段：摘要在写入时由产生它的入口给出（内置入口在本文件逐条审过），渲染时只限长",
     },
     ("cc_workspace/main.py", "_push_result"): {"guidance": "宿主固定文案三选一（按任务信号取值），CC 的结果与任务描述在正文里"},
+    ("doc_reader/main.py", "read_document"): {
+        "summary": "宿主拼的说明（build_summary）：格式名是宿主的固定称呼，页数 / 工作表数 / 字数与下一段的 start 都是宿主算出的数字，提示是固定文案；文件名与正文只进 `body`",
+    },
     ("history_travel.py", "find_history_travel"): {"additional_info": "宿主固定文案与条数"},
     ("history_travel.py", "find_history_travel_range"): {"summary": "宿主固定文案与条数"},
     ("skill_loader/main.py", "load_skill"): {
@@ -1094,6 +1095,12 @@ REVIEWED_SUMMARY_EXPRESSIONS: Dict[Tuple[str, str], Dict[str, str]] = {
         "summary": (
             "宿主固定引导语：收件账户、邮件 UID 与平台方 email 频道标识都经 `echo_inline` 回显，"
             "发件人 / 主题 / 日期 / 附件名只进 `body`"
+        ),
+    },
+    ("video_analysis/main.py", "_push_background_result"): {
+        "redact_sandbox_text(summary, secret_values)": (
+            "宿主拼的引导语（固定文案加来源类型的固定称呼），落库前再按平台与实例的凭据脱敏一次；"
+            "分析正文与异常原文只进 `body`"
         ),
     },
 }

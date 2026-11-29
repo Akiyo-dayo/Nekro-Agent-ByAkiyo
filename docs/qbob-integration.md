@@ -61,13 +61,24 @@ QQ 开放平台 ⇄ nekro_qbob 容器 ──────────────
 
 | 文件 | 作用 |
 |---|---|
-| `docker/qbob/Dockerfile` | 两阶段。构建阶段：`python:3.12-slim` + `git` + `gcc` / `libc6-dev`，按提交拉上游（`QBOB_REF`，默认 0.1.5 = `9c36d57`，拉完删 `.git`），按上游带哈希的锁文件装依赖到 `/install`——锁文件里的 `pilk` 在 PyPI 上只有 Windows 轮子与源码包，Linux 上必须现场编译。运行阶段：只拷依赖与源码，装 `ffmpeg`，`chromium` 由构建参数 `WITH_CHROMIUM` 控制（长文本转图用，默认关，关时 qbob 照常发文字）；以 uid 10001 的 `qbob` 用户运行 |
+| `docker/qbob/Dockerfile` | 两阶段。构建阶段：`python:3.12-slim` + `git` + `gcc` / `libc6-dev`，按提交拉上游（`QBOB_REF`，默认 0.2.5 = `0c605d4`，拉完删 `.git`），按上游带哈希的锁文件装依赖到 `/install`——锁文件里的 `pilk` 在 PyPI 上只有 Windows 轮子与源码包，Linux 上必须现场编译。运行阶段：只拷依赖与源码，装 `ffmpeg`；长文本转图要的字体由构建参数 `WITH_TEXTIMG_FONTS` 控制（默认开：`fontconfig`、`fonts-noto-cjk`、`fonts-noto-color-emoji`、`fonts-dejavu-core`、`libfribidi0`，再 `fc-cache -f`；0.2.5 起 qbob 用 Pillow 画图、不再要浏览器，关掉时找不到中文字体就发文字）；以 uid 10001 的 `qbob` 用户运行 |
 | `docker/qbob/qbob_entry.py` | 入口（只用标准库，不 import qbob）：首启按环境变量生成 `config.json`（qbob 的配置文件不展开环境变量），已存在则不覆盖，只按 `QBOB_PUBLIC_BASE_URL`（设了的话）同步那一个键；把数据目录交给 `qbob` 用户、收紧到 0700、umask 077 后降权启动 |
-| `docker/qbob/docker-compose.qbob.yml` | **附加文件**（`-f docker-compose.yml -f qbob/docker-compose.qbob.yml`）：新增 `nekro_qbob` 服务，镜像名 `nekro-qbob:<QBOB_REF>`（本机没有才构建；改 `QBOB_REF` 镜像名跟着变，下次 `up` 自动重建），给 `nekro_agent` 补 `NEKRO_QBOB_ADMIN_URL`。放在 `qbob/` 下而不是 `docker-compose-x-*.yml`：它不是完整的 NA 定义，不应落进「每份定义 NA 服务的 compose」那组用例 |
-| `docker/install.sh` | `--with-qbob` 选项与交互询问（默认否；`.env` 的 `COMPOSE_FILE` 已带 qbob 时沿用）；从仓库的 `docker/qbob/` 复制三份文件到数据目录；`pull --ignore-buildable` 跳过本地构建的镜像；**`up` 成功后**才写 `COMPOSE_FILE`（失败时不写，免得之后每次 `up` 都去构建一个起不来的镜像；已有其他附加文件时只追加，不整行覆盖）；放开数据目录权限时跳过 `qbob_data/`、`qbob_state/` 与 `qbob/`（构建上下文） |
-| `docker/.env.example` | `QBOB_REF`、`QBOB_WITH_CHROMIUM`、`QBOB_PIP_INDEX_URL`、`QBOB_ADMIN_EXPOSE_PORT`、`QBOB_PUBLIC_BASE_URL` |
+| `docker/qbob/docker-compose.qbob.yml` | **附加文件**（`-f docker-compose.yml -f qbob/docker-compose.qbob.yml`）：新增 `nekro_qbob` 服务，镜像名 `nekro-qbob:<QBOB_REF>`（本机没有才构建；`QBOB_REF` 一变镜像名跟着变，下次 `up` 自动重建。`.env` 没设 `QBOB_REF` 时取本文件里的默认提交，所以换上新版的附加文件就会升级；`.env` 里设了值则以它为准），给 `nekro_agent` 补 `NEKRO_QBOB_ADMIN_URL`。放在 `qbob/` 下而不是 `docker-compose-x-*.yml`：它不是完整的 NA 定义，不应落进「每份定义 NA 服务的 compose」那组用例 |
+| `docker/install.sh` | `--with-qbob` 选项与交互询问（默认否；`.env` 的 `COMPOSE_FILE` 已带 qbob 时沿用）；从仓库的 `docker/qbob/` 复制三份文件到数据目录；`pull --ignore-buildable` 跳过本地构建的镜像；**`up` 成功后**才写 `COMPOSE_FILE`（失败时不写，免得之后每次 `up` 都去构建一个起不来的镜像；已有其他附加文件时只追加，不整行覆盖）；放开数据目录权限时跳过 `qbob_data/`、`qbob_state/` 与 `qbob/`（构建上下文）；附带 qbob 时把 `.env` 里**正好等于旧版模板默认值**的 `QBOB_REF` 行注释掉，运维自己钉的其他提交不动、只提示与本版默认不同 |
+| `docker/.env.example` | `QBOB_REF`（**注释行**：不设就跟随 compose 附加文件里的默认提交）、`QBOB_WITH_TEXTIMG_FONTS`（旧的 `QBOB_WITH_CHROMIUM` 不再生效）、`QBOB_PIP_INDEX_URL`、`QBOB_ADMIN_EXPOSE_PORT`、`QBOB_PUBLIC_BASE_URL` |
+
+**0.1.5 → 0.2.5**：对照上游 `9c36d57...0c605d4` 的改动核过——NA 用到的管理接口（登录、用户、bot 增删改查、
+`/api/status`、扫码 `qrconnect`）路径与语义都没变，新增的只有聊天室移出、转发预览、选项里的重复消息闸与瞬时故障重试；
+虚拟号（`self_id`）仍按 AppID 与 openid 哈希生成，只多存了头像；配置文件里入口写的键都还在。
+对 NA 有用的上游变化：群被动回复窗口从 5 分钟放宽到 60 分钟（每条 5 次），私聊没有自己的凭据时借对方 60 分钟内的群消息回复；
+长文本转图改用 Pillow，不再要 Chromium；同一会话 120 秒内同一条消息最多发 10 次（防后端死循环刷屏，超出回 1429）。
 
 **升级**：qbob 镜像在本机构建，不在任何仓库里。手工升级要先 `docker compose pull --ignore-buildable`（普通的 `pull` 会尝试拉取 `nekro-qbob` 并以非零退出），再 `docker compose up -d`。改 `QBOB_REF` 后同理：镜像名跟着变，`up` 时才会按新提交构建。
+
+**从 0.4.7 及更早升级**：那时的 `.env.example` 把 `QBOB_REF=9c36d577bae36f205c0ad04b88afe11588fe56aa`（qbob 0.1.5）写成了生效行，
+`.env` 里有值就压过 compose 的新默认，镜像名不变、`up` 不重建，qbob 会停在 0.1.5，总后台显示的「所用提交」也还是旧的。
+重跑 `install.sh` 会自动把这一行注释掉；手工升级的话，先删掉或注释掉 `.env` 里的这一行（`QBOB_WITH_CHROMIUM` 已不再生效，也可以删），
+再 `docker compose pull --ignore-buildable` 与 `docker compose up -d`。`.env` 里钉的是别的提交时，以它为准，不会自动换版本。
 
 ### 5.2 qbob 生成的配置（与上游默认值的差异）
 
@@ -144,7 +155,9 @@ qbob 管理 API 只有 cookie 会话（`POST /api/login` → `qqob_session`，�
 4. 把 `self_id` 写进实例 `provider_account_id`（走既有的 `update_instance`：查重、路由缓存失效、状态对齐）。
 5. 实例元数据记 `qbob_appid`。
 6. `PUT /api/bots/{appid}`：`onebot_endpoints = [{url: ws://{NA主机名}:{NA监听端口}/onebot/v11/ws, access_token: 实例令牌}]`。
-   主机名与令牌复用 `resolve_self_hostname()` / `resolve_access_token()`，与内置 NapCat 的托管条目同一来源；
+   主机名与令牌复用 `reverse_connect_hostname()` / `resolve_access_token()`，与内置 NapCat 的托管条目同一来源
+   （先探测 NA 实际所在的网络；配置的主机名在那张网络上解析不到时改用 NA 的容器名，探测不出来时按配置）；
+   状态页把「探测结果」与「配置的主机名」两种写法的端点都认作 NA 写的，免得 NA 重启后、探测之前误报端点被改过；
    端口是 NA **进程实际监听**的端口（与 CC 中继同一判据 `relay_listen_port()`，容器内恒为 8021），
    不是 `NEKRO_EXPOSE_PORT`——那是发布到宿主的端口，改过它的部署（同机多部署）在容器网络里连它连不上。
 
@@ -167,18 +180,37 @@ qbob 管理 API 只有 cookie 会话（`POST /api/login` → `qqob_session`，�
 | 重载 | `POST /api/bots/{appid}/reload` |
 | markdown / 自身消息上报 | `PUT /api/bots/{appid}` |
 | 重新接线（端点被人改过） | `PUT /api/bots/{appid}` 写回托管端点；状态接口发现端点与期望不一致时提示 |
+| 刷新群状态（群主改了主动发言 / 接收全部消息之后） | 先 `GET /api/bots/{appid}/groups` 取群列表，再对每个群 `POST /api/bots/{appid}/refresh_group_state`（请求体 `{"openid": 群 openid}`）；见 §7.4 |
 | 解绑（从 qbob 删除 bot） | `DELETE /api/bots/{appid}`，清 `qbob_appid` 与账号绑定；实例本身不删，可重新接入。qbob 里的 bot 不带本实例标记时**拒绝解绑**：它多半还配着本实例令牌的端点，只清 NA 侧会让实例回到「等待绑账号」，那枚令牌被握手放行，bot 重连时就成了未认领实例 |
 
 删除实例不自动删 qbob 里的 bot（`purge_instance` 不改，避免与并行改动撞车）；实例列表的删除确认框对已接入 bot 的 qbob 实例给出提示，引导先「解绑」。
 
 给租户管理员的状态与错误说明不带 qbob 的内部地址，也不提只有平台方才有的设置入口；平台方看到原因。
 
+### 7.4 刷新群状态
+
+**问题**：qbob 会缓存每个群的权限状态（群主有没有给机器人打开「主动发言」与「接收全部消息」），
+并按它执行自己的合规闸——默认 `require_recv_all = true`，没开全量接收的群收不到也发不出消息。
+群主在 QQ 里改了这两个开关后，QQ 开放平台会推一条授权变更事件；qbob 0.2.5 不认这条事件里的开关字段，
+缓存就停在旧值上：群主明明已经打开了，整个群仍被 qbob 挡着，NA 这边什么也收不到。
+
+**怎么用**：平台方在实例详情的协议端页（qbob 面板）点「刷新群状态」。NA 用自己的 qbob 服务账号调 qbob
+管理台同名功能的接口，让 qbob 重新读取这个 bot 各群的权限，不需要知道 qbob 管理台的口令。
+qbob 的刷新接口是按群的：NA 先取这个 bot 的群列表，再逐个群刷新（请求体带群 openid；
+空请求体 qbob 会报 500），完成后提示刷新了几个群、几个已满足「主动发言 + 接收全部消息」、几个群机器人已不在。
+某个群刷新失败不影响其他群，提示里带 qbob 返回的状态码与原因。
+刷新后在群里再发一条消息确认。群主之后每次改开关，都可能要再点一次，直到 qbob 上游修好这个事件的处理。
+
+- 只给平台方（`Role.Super`）：走的是能管全部 bot 的服务账号。
+- 和重载、重新接线一样，只对带本实例归属标记的 bot 生效；本部署没附带 qbob、qbob 连不上、服务账号不可用时给出明确原因。
+- qbob 版本里没有这个接口（返回 404 / 405）时，提示升级 qbob 或到 qbob 管理台操作。
+
 ## 8. 权限分档（对照 `routers/console/containers.py`）
 
 | 档 | 接口 | 要求 |
 |---|---|---|
 | 部署级 | qbob 服务状态、手工设置服务账号 | `Role.Super` |
-| 接入拓扑 | 接入（扫码开始/轮询、手填）、重新接线、解绑 | `Role.Super` |
+| 接入拓扑 | 接入（扫码开始/轮询、手填）、重新接线、刷新群状态、解绑 | `Role.Super` |
 | 自助运维 | 读状态、启用/停用、重载、markdown / 自身消息开关 | `Role.Admin` + 实例归属校验（复用 `_resolve_accessible_instance` 同一判据） |
 
 接入归 Super：它决定「哪个 QQ 机器人接到哪个实例」，并写入带实例令牌的出站端点，属于接入拓扑，与 NapCat 的 `network-config` 同档。
@@ -194,6 +226,7 @@ qbob 管理 API 只有 cookie 会话（`POST /api/login` → `qqob_session`，�
 | GET | `/instances/{key}/qbob/qrconnect/{task_id}` | Super |
 | POST | `/instances/{key}/qbob/attach` | Super（手填 AppID/Secret） |
 | POST | `/instances/{key}/qbob/rewire` | Super |
+| POST | `/instances/{key}/qbob/refresh-group-state` | Super（刷新群状态，§7.4） |
 | DELETE | `/instances/{key}/qbob` | Super（解绑） |
 | PATCH | `/instances/{key}/qbob` | Admin+归属（`enabled` / `markdown_enabled` / `report_self_message`） |
 | POST | `/instances/{key}/qbob/reload` | Admin+归属 |
@@ -205,7 +238,7 @@ qbob 管理 API 只有 cookie 会话（`POST /api/login` → `qqob_session`，�
 - `ProviderStep`：新增「内置 qbob（QQ 官方机器人）」；`NEKRO_QBOB_ADMIN_URL` 未配置时置灰并说明。
 - 向导新增 `BuiltinQbobStep`：扫码 / 手填两个页签（切换页签即放弃进行中的扫码），成功后显示绑定的 15 位 ID；
   qbob 连得上却没有服务账号时，给平台方一张「提供 qbob 服务账号」表单。
-- 实例详情页新增 `QbobPanel`：状态、启停、重载、两项开关、重新接线、解绑；同样在需要时给平台方服务账号表单；
+- 实例详情页新增 `QbobPanel`：状态、启停、重载、两项开关、重新接线、刷新群状态、解绑；同样在需要时给平台方服务账号表单；
   「高级管理台」只给说明（端口映射或 SSH 隧道），不做反代。
 - 展示 qbob 的界面都标明「qbob 是 AGPL-3.0 的独立项目」并给出上游地址（§4 第 5 条）。
 - 实例列表的删除确认框：已接入 bot 的 qbob 实例提示先解绑。
@@ -240,8 +273,9 @@ NA 会按 `qbob_data/initial_admin_password.txt` 重新引导（该文件也不�
 
 ## 13. 已知限制
 
-- **平台限制**（openclaw 同样受限）：群被动回复 5 分钟内 5 条、私聊 60 分钟内 4 条；超窗且未开主动消息 → qbob 返回 1503。NA 的定时任务、跨频道发送、WebUI 主动发送会受影响。
+- **平台限制**（openclaw 同样受限）：被动回复要有凭据——qbob 0.2.4 起群里 60 分钟内的消息都能当凭据（每条 5 次，群通知事件仍是 5 分钟），私聊 60 分钟内每条 4 次；超窗且未开主动消息 → qbob 返回 1503。NA 的定时任务、跨频道发送、WebUI 主动发送会受影响。
 - 群里需由群主打开「主动发言」与「接收全部消息」；qbob 默认 `require_recv_all = true`，未开全量接收的群会被自动停用。
+  群主改了开关而 qbob 没跟上时，用 §7.4 的「刷新群状态」。
 - 用户 / 群 ID 是每 bot 不同的 15 位虚拟号；NA 里的超级用户等配置要填虚拟号（向 bot 发「获取信息」取得）。
 - 待另一路 `onebot_v11` 改动合入后再做：15 位 ID 头像走 `get_additional_user_detail`、戳一戳降级、`fetch_ptt_text` 不支持时的文案、私聊自身消息（qbob 不带 `target_id`，目前按「无可归属频道」跳过）。
 - 无真实 QQ 机器人凭据，端到端只能由用户验收。
@@ -263,11 +297,11 @@ NA 会按 `qbob_data/initial_admin_password.txt` 重新引导（该文件也不�
 - 前端：`tsc`、`eslint --max-warnings 0`。
 - compose：`docker compose -f docker-compose.yml -f qbob/docker-compose.qbob.yml config` 能解析（本机无 Docker 时以 YAML 结构用例代替：附加文件只给 `nekro_agent` 加环境变量、不改镜像与容器名；`nekro_qbob` 端口只绑回环、数据目录同路径挂载、接在 `nekro_network`），以及既有 compose 用例。
 - 入口脚本：`build_config` 的取值、配置已存在时不覆盖、`QBOB_PUBLIC_BASE_URL` 后填也生效、收紧权限的顺序（用例里按路径加载，不需要 Docker）。
-- Dockerfile：构建阶段带编译器、运行阶段不带；三处默认提交一致。
+- Dockerfile：构建阶段带编译器、运行阶段不带；三处默认提交一致；运行阶段按 `WITH_TEXTIMG_FONTS` 装字体与 fontconfig，不再装 chromium。
 - `install.sh`：`bash -n`；`obtain_qbob_files` / `env_has_qbob` / `open_data_dir_permissions` 用真 bash 跑；`COMPOSE_FILE` 只在 `up` 成功后写。
 
 ## 15. 风险与待定
 
-- qbob 0.1.x，管理 API 可能变动：版本固定在 `QBOB_REF`，升级前对照本文 §7 的接口表复核。
+- qbob 0.x，管理 API 可能变动：版本固定在 `QBOB_REF`，升级前对照本文 §7 的接口表复核（0.2.5 的复核见 §5.1 末尾）。
 - qbob 会话在其进程内存里，qbob 重启后第一次请求必然 401 → 重登（已覆盖）。
 - 上游若发布官方镜像，可把 Dockerfile 换成直接引用上游镜像，与 NapCat 完全同构。

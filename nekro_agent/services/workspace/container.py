@@ -2,7 +2,6 @@ import asyncio
 import contextlib
 import os
 import random
-import re
 import secrets
 import stat
 from datetime import timedelta
@@ -72,14 +71,19 @@ def effective_sandbox_image(workspace: DBWorkspace) -> Tuple[str, str]:
 
 _resolved_nekro_network: str = ""  # 模块级缓存，避免每次创建容器都重复探测
 _resolve_network_lock: asyncio.Lock = asyncio.Lock()  # 并发保护，确保只探测一次
-_CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{64}$")  # Docker 容器 ID 格式：64 位十六进制
+DEFAULT_NEKRO_NETWORK = "nekro_network"
 
 
 async def resolve_nekro_network(docker: aiodocker.Docker) -> str:
-    """解析 NA 所在的 nekro_network 网络名。
+    """解析 CC 工作区容器要接入的网络：NA 自己实际所在的那张
 
-    通过 Docker API inspect 当前 NA 容器自身，取其所连接的以 'nekro_network'
-    结尾的网络名。结果缓存于模块变量，同一进程内只探测一次；并发调用由 asyncio.Lock 保护。
+    与内置 NapCat 共用同一套探测（`console.container_manager._resolve_nekro_network`）：按 mountinfo /
+    主机名 / cgroup 认出 NA 自己的容器，在它实际加入的网络里选唯一一张（`NEKRO_NAPCAT_NETWORK` 同样生效）。
+    之前这里只认 64 位十六进制的 `/etc/hostname`（Docker 默认写的是 12 位短 ID，几乎总落空）和
+    `nekro_network` 后缀（dev compose 的 `nekro_dev_network` 等对不上），落空就回落到写死的名字。
+
+    成功的结果缓存在模块变量里；探测不出来时本次按 `nekro_network` 建（与之前的兜底一致，
+    不让已经能用的部署因此建不了工作区），但不缓存，下次再探。
     """
     global _resolved_nekro_network
 
@@ -92,32 +96,26 @@ async def resolve_nekro_network(docker: aiodocker.Docker) -> str:
         if _resolved_nekro_network:
             return _resolved_nekro_network
 
-        # 通过 Docker API inspect 自身容器，取实际所属的 nekro_network
+        # 延迟导入：container_manager 体量大，且只有建容器时才用得到
+        from nekro_agent.services.console.container_manager import (
+            NekroNetworkUnresolvedError,
+            _resolve_nekro_network,
+        )
+
         try:
-            container_id = Path("/etc/hostname").read_text().strip()
-            if not _CONTAINER_ID_RE.match(container_id):
-                logger.warning(
-                    f"[网络自动探测] /etc/hostname 内容 {container_id!r} 不是有效容器 ID"
-                    "（非 64 位十六进制），跳过 Docker inspect"
-                )
-            else:
-                self_container = await docker.containers.get(container_id)
-                info = await self_container.show()
-                networks: dict = info.get("NetworkSettings", {}).get("Networks", {})
-                for network_name in networks:
-                    if network_name.endswith("nekro_network"):
-                        _resolved_nekro_network = network_name
-                        logger.info(f"[网络自动探测] 已发现 nekro_network: {network_name!r}")
-                        return _resolved_nekro_network
+            target = await _resolve_nekro_network(docker)
+        except NekroNetworkUnresolvedError as e:
+            logger.warning(f"[网络自动探测] {e}；本次按默认网络名 {DEFAULT_NEKRO_NETWORK} 建工作区容器")
+            return DEFAULT_NEKRO_NETWORK
         except Exception as e:
             logger.warning(
-                f"[网络自动探测] Docker API 探测失败，回退至默认网络名: {e}",
+                f"[网络自动探测] Docker API 探测失败，本次按默认网络名 {DEFAULT_NEKRO_NETWORK} 建工作区容器: {e}",
                 exc_info=True,
             )
+            return DEFAULT_NEKRO_NETWORK
 
-        # 最终兜底：无前缀的默认名
-        _resolved_nekro_network = "nekro_network"
-        logger.warning("[网络自动探测] 未找到匹配网络，使用默认值: nekro_network")
+        _resolved_nekro_network = target.network
+        logger.info(f"[网络自动探测] 工作区容器接入 NA 所在网络: {target.network!r}")
         return _resolved_nekro_network
 
 

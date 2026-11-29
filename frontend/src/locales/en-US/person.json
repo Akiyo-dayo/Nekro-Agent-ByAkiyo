@@ -7,6 +7,8 @@
   "copyFailed": "Copy failed",
   "retry": "Retry",
   "error": "Failed to load",
+  "noInstance": "This person isn't tied to a specific instance. If they only appear in an instance group, pick one of the group's instances in the top bar first. Users from sessions without an instance (such as web test chats) have no person card.",
+  "noInstanceInstanceless": "Users from sessions without an instance (such as web test chats) have no person card: it loads affection, memory and notes per instance.",
   "affection": {
     "title": "Affection",
     "empty": "No affection record yet",
@@ -15,6 +17,7 @@
   },
   "state": {
     "title": "State profile",
+    "hint": "This person's profiles across presets, showing the 3 most recently updated",
     "empty": "No state profile",
     "open": "Go to state page"
   },

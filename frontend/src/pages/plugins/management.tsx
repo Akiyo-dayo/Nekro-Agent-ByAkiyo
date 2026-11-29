@@ -83,13 +83,15 @@ import ActionButton from '../../components/common/ActionButton'
 import IconActionButton from '../../components/common/IconActionButton'
 import { getLocalizedText } from '../../services/api/types'
 import { copyText } from '../../utils/clipboard'
-import { pluginsManagementPath } from '../../router/routes'
+import { pluginsManagementPath, statePath } from '../../router/routes'
+import { STATE_PLUGIN_ID } from '../../config/domainSettings'
 import { PageTabs } from '../../components/common/NekroTabs'
 import InstanceScopeBanner from '../../components/common/InstanceScopeBanner'
 import ScopeOverrideControl from '../../components/common/ScopeOverrideControl'
 import { useInstanceScope } from '../../hooks/useInstanceScope'
 import { useAuthStore } from '../../stores/auth'
 import {
+  createPluginInstanceConfigService,
   instanceScopeApi,
   isScopeEndpointUnavailable,
   type PluginScopeStatus,
@@ -212,20 +214,7 @@ function PluginDetails({
     if (!scopeInstanceKey) {
       return createConfigService(`plugin_${plugin.id}`)
     }
-    return {
-      getConfigList: () => instanceScopeApi.getPluginInstanceConfig(plugin.id, scopeInstanceKey),
-      getModelGroups: unifiedConfigApi.getModelGroups,
-      getModelTypes: unifiedConfigApi.getModelTypes,
-      batchUpdateConfig: async (
-        _key: string,
-        configs: Record<string, string>,
-        base?: Record<string, unknown>
-      ) => {
-        await instanceScopeApi.savePluginInstanceConfig(plugin.id, scopeInstanceKey, configs, base)
-      },
-      saveConfig: async () => {},
-      reloadConfig: async () => {},
-    }
+    return createPluginInstanceConfigService(plugin.id, scopeInstanceKey)
   }, [plugin.id, scopeInstanceKey])
 
   // 获取插件文档
@@ -1034,6 +1023,25 @@ function PluginDetails({
         {/* 配置项 */}
         {plugin.hasConfig && activeTab === 'config' && (
           <Box sx={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+            {plugin.id === STATE_PLUGIN_ID && (
+              // 这个插件的配置已经和角色状态的核心设置混排在状态页的设置抽屉里，
+              // 这里保留通用配置页，但要指回去，免得用户在两处各改一半。
+              <Alert
+                severity="info"
+                sx={{ mb: 2 }}
+                action={
+                  <ActionButton
+                    tone="ghost"
+                    size="small"
+                    onClick={() => navigate(statePath('channels', { settings: 'open' }))}
+                  >
+                    {t('config.stateHintAction')}
+                  </ActionButton>
+                }
+              >
+                {t('config.stateHint')}
+              </Alert>
+            )}
             {pluginConfig && pluginConfig.length > 0 ? (
               <ConfigTable
                 configKey={`plugin_${plugin.id}`}

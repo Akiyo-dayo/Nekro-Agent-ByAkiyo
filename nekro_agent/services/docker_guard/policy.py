@@ -1032,7 +1032,7 @@ def labels_indicate_ownership(labels: Any) -> bool:
     `services/sandbox/network_guard.py:resolve_self_container`（取自身镜像去起 iptables 临时
     容器；认不出就退化成告警，网络隔离静默失效）、
     `services/console/container_manager.py:_resolve_nekro_network`（探测自身所在网络，
-    认不出就回落到硬编码的 `nekro_network`，NapCat 会被接到错的网络上）。
+    认不出就建不了内置 NapCat）。
     所以**硬化部署的 compose 必须给 NA 服务本身打上 `nekro.owner.scope` 标签**
     （见 docker/docker-compose-x-hardened.yml 与 docs/docker-guard.md），
     否则归属门会把 NA 对自己的这三次调用一并挡掉。

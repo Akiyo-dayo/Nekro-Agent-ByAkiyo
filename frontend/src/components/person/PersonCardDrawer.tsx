@@ -27,15 +27,12 @@ import { withDeepLinkInstance } from '../../hooks/useDeepLinkInstance'
 import { statePath } from '../../router/routes'
 import { affectionApi, type AffectionItem } from '../../services/api/affection'
 import { memoryApi } from '../../services/api/memory'
-import {
-  stateTableApi,
-  type StatePersonDetail,
-  type StateScope,
-} from '../../services/api/stateTable'
+import type { StateScope } from '../../services/api/stateTable'
 import { CARD_VARIANTS, CHIP_VARIANTS, MONO_CAPTION_STYLES } from '../../theme/variants'
 import { formatListTime } from '../../utils/listTime'
 import { affectionStageColor } from '../affection/affectionAtlasConfig'
 import PersonMemorySection from './PersonMemorySection'
+import { usePersonStateProfiles, type PersonStateProfile } from './usePersonStateProfiles'
 
 /**
  * 公共的右侧「人物卡」
@@ -44,7 +41,8 @@ import PersonMemorySection from './PersonMemorySection'
  * 不新增聚合接口：四段各自调现成接口，各自加载、各自失败——一段挂了只在它自己那张卡片里
  * 给一行错误和「重试」，别的段照常显示。
  *
- * 只处理「拿得到适配器 + 实例 + 账号」的情形；入口那边三样不全就不显示。
+ * 只处理「拿得到账号」的情形；实例由入口那边定好（全局视图下可能要先让人选一个），
+ * 入口用 `PersonCardButton` 统一处理那一步。
  */
 
 export interface PersonCardDrawerProps {
@@ -56,15 +54,8 @@ export interface PersonCardDrawerProps {
 }
 
 const AFFECTION_PAGE_SIZE = 20
-const MAX_STATE_PRESETS = 3
 const MAX_STATE_FIELDS = 6
 const MAX_FIELD_VALUE_LENGTH = 40
-
-interface StateProfile {
-  id: number
-  presetName: string
-  data: Record<string, unknown>
-}
 
 /** 档案字段的值：标量截断，对象 / 数组不展开；空值给破折号 */
 function fieldValue(value: unknown): string {
@@ -136,53 +127,12 @@ export default function PersonCardDrawer({
   const affectionRows = useMemo(() => affectionQuery.data?.items ?? [], [affectionQuery.data])
   // 状态档案按「人」存（主账号）；入口给的可能是副账号，好感那一段返回的行里已经是主账号
   const stateUid = affectionRows[0]?.platform_userid || account
-
-  const stateTargets = useMemo(() => {
-    const seen = new Set<string>()
-    const targets: Array<{ presetId: number; presetName: string; domainGroupId: number }> = []
-    for (const row of affectionRows) {
-      const key = `${row.preset_id}:${row.domain_group_id}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      targets.push({
-        presetId: row.preset_id,
-        presetName: row.preset_name || `#${row.preset_id}`,
-        domainGroupId: row.domain_group_id,
-      })
-      if (targets.length === MAX_STATE_PRESETS) break
-    }
-    return targets
-  }, [affectionRows])
-
+  // 状态插件没有全局视图：取它必须带一个具体实例，这里用的就是抽屉当前这个
   const stateScope = useMemo<StateScope>(
     () => ({ adapter_key: adapterKey, instance_key: instanceKey }),
     [adapterKey, instanceKey]
   )
-
-  // 一个档案都没有、插件没启用、接口报错，对人物卡来说都是同一句话：没有状态档案。
-  // 因此这里把失败吞成空列表，不把错误样式带进这一段。
-  const stateQuery = useQuery({
-    queryKey: ['person-card', 'state', adapterKey, instanceKey, stateUid, stateTargets],
-    queryFn: async (): Promise<StateProfile[]> => {
-      const profiles: StateProfile[] = []
-      for (const target of stateTargets) {
-        try {
-          const lookup = await stateTableApi.lookupPerson(stateScope, {
-            preset_id: target.presetId,
-            uid: stateUid,
-            domain_group_id: target.domainGroupId,
-          })
-          const detail: StatePersonDetail = await stateTableApi.getPerson(stateScope, lookup.id)
-          profiles.push({ id: detail.id, presetName: target.presetName, data: detail.data ?? {} })
-        } catch {
-          // 这个人设下没有档案（或插件没启用）：跳过，不做第二种解释
-        }
-      }
-      return profiles
-    },
-    enabled: enabled && stateTargets.length > 0,
-    retry: false,
-  })
+  const stateQuery = usePersonStateProfiles(stateScope, stateUid)
 
   const displayName = useMemo(() => {
     for (const row of affectionRows) {
@@ -212,9 +162,10 @@ export default function PersonCardDrawer({
     }
   }
 
-  const openStateProfile = (profile: StateProfile) => {
+  const openStateProfile = (profile: PersonStateProfile) => {
     onClose()
-    navigate(statePath('people', { person: String(profile.id) }))
+    // 状态页没有全局视图，这一份档案又只在这个实例里：跳过去必须把这层作用域带上
+    navigate(withDeepLinkInstance(statePath('people', { person: String(profile.id) }), instanceKey))
   }
 
   const sectionCardSx = {
@@ -370,22 +321,26 @@ export default function PersonCardDrawer({
               )}
             </Card>
 
-            {/* 状态档案：跟着好感那一段里出现的人设走，最多前 3 个 */}
+            {/* 状态档案：这个人在各人设下的档案，最多显示最近更新的 3 个 */}
             <Card sx={sectionCardSx}>
               <Typography variant="subtitle2" fontWeight={700}>
                 {t('state.title')}
               </Typography>
-              {affectionQuery.isPending || (stateTargets.length > 0 && stateQuery.isPending) ? (
+              {/* 一进来就是按更新时间倒序的前几条，说一句免得以为这里能翻页 */}
+              <Typography variant="caption" color="text.secondary">
+                {t('state.hint')}
+              </Typography>
+              {stateQuery.isPending ? (
                 <Box sx={{ display: 'flex', justifyContent: 'center', py: 1 }}>
                   <CircularProgress size={20} />
                 </Box>
-              ) : (stateQuery.data ?? []).length === 0 ? (
+              ) : stateQuery.profiles.length === 0 ? (
                 <Typography variant="body2" color="text.secondary">
                   {t('state.empty')}
                 </Typography>
               ) : (
                 <Stack spacing={1.25} divider={<Divider flexItem />}>
-                  {(stateQuery.data ?? []).map(profile => (
+                  {stateQuery.profiles.map(profile => (
                     <Box key={profile.id}>
                       <Stack direction="row" alignItems="center" spacing={1}>
                         <Typography variant="caption" color="text.secondary" sx={{ flex: 1 }}>

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Mapping
+from typing import Any, Mapping
 
 # 卡片字段占位；顺序也是拼装模板里默认出现的顺序。
 CARD_FIELDS = ("system", "description", "personality", "scenario", "mes_example")
@@ -56,3 +56,20 @@ def assemble_content(template: str, fields: Mapping[str, str]) -> str:
 def content_sha256(text: str) -> str:
     """拼装结果的摘要，用来判断正文有没有被手改过"""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def content_is_assembled(content: str, card: Any) -> bool:
+    """人设正文是不是就是上次按卡片字段拼出来的那份（没被手改过）
+
+    导出、扩展页与角色扮演预设的排布共用这一个判据：只有相等时，卡片的五个来源字段才
+    代表这个人设；不等（正文在人设页改过）、从没拼装过（`assembled_sha256` 为空，NA 原生
+    人设的扩展行就是这样）或者没有扩展行，正文才是人设实际在用的那一份。
+
+    `content` 必须是库里的原文（宏展开之前），否则开着宏展开的卡永远会被判成手改过。
+    """
+    if card is None:
+        return False
+    digest = getattr(card, "assembled_sha256", "")
+    if not isinstance(digest, str) or not digest:
+        return False
+    return content_sha256(content or "") == digest

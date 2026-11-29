@@ -13,14 +13,12 @@ import {
 } from '@mui/material'
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined'
-import PersonOutlineIcon from '@mui/icons-material/PersonOutline'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import ActionButton from '../common/ActionButton'
-import IconActionButton from '../common/IconActionButton'
 import QueryErrorState from '../common/QueryErrorState'
 import { SimpleTooltip } from '../common/ThemedTooltip'
-import PersonCardDrawer from '../person/PersonCardDrawer'
+import PersonCardButton from '../person/PersonCardButton'
 import { isNotFoundError } from '../../services/api/axios'
 import {
   memoryApi,
@@ -62,6 +60,8 @@ interface ParagraphGroupsViewProps {
   onOpenParagraph: (id: number) => void
   /** 「在列表里看这一组」：切回平铺列表并带上这一组的筛选 */
   onShowInList: (patch: Partial<MemoryFilterState>) => void
+  /** 一组都没有时多说的一句（嵌进别的页面时由宿主给） */
+  emptyNote?: string
 }
 
 /** 组内的前几段：展开时才取，按创建时间倒序 */
@@ -178,16 +178,15 @@ function GroupParagraphs({
 
 function PersonGroupHeader({
   item,
-  canOpenCard,
-  onOpenCard,
+  scopeAdapterKey,
+  scopeInstanceKey,
 }: {
   item: MemoryPersonItem
-  /** 组头拿不到适配器或实例时不给入口 */
-  canOpenCard: boolean
-  onOpenCard: (account: string) => void
+  /** 页面当前作用域；全局视图时为空，从行上的实例清单里挑 */
+  scopeAdapterKey?: string
+  scopeInstanceKey?: string
 }) {
   const { t } = useTranslation('memory')
-  const { t: tPerson } = useTranslation('person')
   return (
     <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0, width: '100%' }}>
       <Box sx={{ minWidth: 0, flex: 1 }}>
@@ -205,24 +204,14 @@ function PersonGroupHeader({
       <Typography variant="caption" color="text.secondary" sx={{ flexShrink: 0 }}>
         {t('groups.paragraphCount', { count: item.paragraph_count })}
       </Typography>
-      {canOpenCard && (
-        <SimpleTooltip title={tPerson('entry')}>
-          <span>
-            <IconActionButton
-              size="small"
-              aria-label={tPerson('entry')}
-              onClick={event => {
-                // 组头也是 AccordionSummary：别让开人物卡顺手把这一组收起 / 展开
-                event.stopPropagation()
-                onOpenCard(item.account)
-              }}
-              onMouseDown={event => event.stopPropagation()}
-            >
-              <PersonOutlineIcon fontSize="small" />
-            </IconActionButton>
-          </span>
-        </SimpleTooltip>
-      )}
+      <PersonCardButton
+        account={item.account}
+        scopeAdapterKey={scopeAdapterKey}
+        scopeInstanceKey={scopeInstanceKey}
+        instances={item.instances}
+        variant="icon"
+        stopPropagation
+      />
     </Stack>
   )
 }
@@ -282,15 +271,13 @@ export default function ParagraphGroupsView({
   channelLabel,
   onOpenParagraph,
   onShowInList,
+  emptyNote,
 }: ParagraphGroupsViewProps) {
   const { t } = useTranslation('memory')
   const [page, setPage] = useState(1)
   const [expanded, setExpanded] = useState<string | null>(null)
-  // 人物卡：组头点开的是某个人，实例取页面当前作用域
-  const [cardAccount, setCardAccount] = useState<string | null>(null)
   const adapterKey = scope.adapter_key ?? ''
   const instanceKey = scope.instance_key ?? ''
-  const canOpenCard = Boolean(adapterKey && instanceKey)
   const groupQuery = useMemo(() => filtersToGroupQuery(filters, by), [filters, by])
   // 按内容比较：地址栏里与筛选无关的参数变了（打开详情之类），不该把展开的组收起来
   const groupKey = JSON.stringify(groupQuery)
@@ -346,6 +333,11 @@ export default function ParagraphGroupsView({
           <Typography variant="body2" color="text.secondary">
             {by === 'person' ? t('groups.emptyPersons') : t('empty.itemsHint')}
           </Typography>
+          {emptyNote && (
+            <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+              {emptyNote}
+            </Typography>
+          )}
         </Box>
       )
     }
@@ -358,8 +350,8 @@ export default function ParagraphGroupsView({
             header: (
               <PersonGroupHeader
                 item={item}
-                canOpenCard={canOpenCard}
-                onOpenCard={setCardAccount}
+                scopeAdapterKey={adapterKey}
+                scopeInstanceKey={instanceKey}
               />
             ),
             patch: { person: item.account } as Partial<MemoryFilterState>,
@@ -425,15 +417,6 @@ export default function ParagraphGroupsView({
             }}
           />
         </Box>
-      )}
-      {canOpenCard && (
-        <PersonCardDrawer
-          open={cardAccount !== null}
-          onClose={() => setCardAccount(null)}
-          adapterKey={adapterKey}
-          instanceKey={instanceKey}
-          account={cardAccount ?? ''}
-        />
       )}
     </Box>
   )

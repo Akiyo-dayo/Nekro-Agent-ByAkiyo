@@ -187,6 +187,9 @@ class NekroPlugin:
         # 个别内置插件的措辞要随运行时开关变，又不能动开关关着时的那份文字，就设这个。
         # `get_plugin_brief` 优先取它返回的非空文字，取不到（未设置、返回空、抛错）时回落到原来的规则。
         self.brief_resolver: Optional[Callable[[], str]] = None
+        # 本轮 `collect_methods` 一个方法都没交出来时，全量披露模式下也整块不渲染（激活调度器开着时
+        # 常驻插件本来就是这样）。给「只在授权成立的那一轮才露面」的插件用，默认关、其他插件行为不变
+        self.hide_without_methods: bool = False
         self.webui_path = _normalize_webui_path(webui_path)
         self._is_enabled = True
         self._key = f"{self.author}.{self.module_name}"
@@ -1205,23 +1208,38 @@ class NekroPlugin:
         agent_messages: Union[str, List["AgentMessageSegment"]],
         trigger_agent: bool = False,
         db_chat_channel: Optional["DBChatChannel"] = None,
+        *,
+        bot_notice: bool = False,
     ) -> bool:
         """以插件身份推送系统消息
 
         先判「插件在这个频道是否生效」，不生效直接返回 `False`、不调下游。
         生效时转给 `message_service.push_system_message` 并返回 `True`（下游没有返回值；
         需要下游结果时直接调 `message_service`，不要绕过这里的判定）。
+
+        `bot_notice` 只给「Bot 发消息时同步推的固定提示」用（例如 basic 的重复 / 相似提醒）：正文必须是
+        插件写死的文案，不能含外部内容或别人说的话。带上后这一行不算管理类动作的插话；默认不带，
+        插件推的系统消息照旧算插话。
         """
         if not await self._allow_plugin_push(chat_key, "push_system_message"):
             return False
         from nekro_agent.services.message_service import message_service
 
-        await message_service.push_system_message(
-            chat_key=chat_key,
-            agent_messages=agent_messages,
-            trigger_agent=trigger_agent,
-            db_chat_channel=db_chat_channel,
-        )
+        if bot_notice:
+            await message_service.push_system_message(
+                chat_key=chat_key,
+                agent_messages=agent_messages,
+                trigger_agent=trigger_agent,
+                db_chat_channel=db_chat_channel,
+                bot_notice=True,
+            )
+        else:
+            await message_service.push_system_message(
+                chat_key=chat_key,
+                agent_messages=agent_messages,
+                trigger_agent=trigger_agent,
+                db_chat_channel=db_chat_channel,
+            )
         return True
 
     async def push_untrusted_message(
@@ -1340,6 +1358,27 @@ class NekroPlugin:
         await send_file(chat_key, file_path, ctx, record=record, ref_msg_id=ref_msg_id)
         return True
 
+    async def send_video(
+        self,
+        chat_key: str,
+        video_path: str,
+        ctx: AgentCtx,
+        *,
+        caption: str = "",
+        record: bool = True,
+    ) -> bool:
+        """以插件身份往频道发视频（支持视频消息的适配器发成可播放的视频，其余作为文件发）
+
+        先判「插件在这个频道是否生效」，不生效直接返回 `False`、不调下游。
+        生效时转给 `nekro_agent.api.message.send_video` 并返回 `True`。
+        """
+        if not await self._allow_plugin_push(chat_key, "send_video"):
+            return False
+        from nekro_agent.api.message import send_video
+
+        await send_video(chat_key, video_path, ctx, caption=caption, record=record)
+        return True
+
     async def send_segments(
         self,
         chat_key: str,
@@ -1348,18 +1387,35 @@ class NekroPlugin:
         *,
         record: bool = True,
         ref_msg_id: Optional[str] = None,
+        as_forward: bool = False,
     ) -> bool:
         """以插件身份往频道发图文混合消息
 
         先判「插件在这个频道是否生效」，不生效直接返回 `False`、不调下游。
         生效时转给 `nekro_agent.api.message.send_segments` 并返回 `True`。
+
+        `as_forward=True` 时整条消息由适配器打包成一条合并转发；适配器不支持时下游会抛
+        `ValueError`，这里不先判一遍（判两遍会让「支持与否」有两个口径）。
         """
         if not await self._allow_plugin_push(chat_key, "send_segments"):
             return False
         from nekro_agent.api.message import send_segments
 
-        await send_segments(chat_key, segments, ctx, record=record, ref_msg_id=ref_msg_id)
+        await send_segments(
+            chat_key,
+            segments,
+            ctx,
+            record=record,
+            ref_msg_id=ref_msg_id,
+            as_forward=as_forward,
+        )
         return True
+
+    async def supports_forward(self, ctx: AgentCtx) -> bool:
+        """这个频道所用的适配器能不能把多段图文打包成一条合并转发发出"""
+        from nekro_agent.api.message import supports_forward
+
+        return await supports_forward(ctx)
 
     def _update_plugin_type(self, is_builtin: bool, is_package: bool) -> None:
         if is_builtin:

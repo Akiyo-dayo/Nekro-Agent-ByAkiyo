@@ -2,7 +2,7 @@
 
 ## 由来
 
-一次部署里 `WORLDBOOK_MAX_CHARS` 被设成了 200000（字段上限 20000），NA 重启后直接起不来。
+一次部署里一个有上下界的整数项被设成了 200000（远超字段上限），NA 重启后直接起不来。
 读配置一律 `model_validate`，一个字段越界整份配置抛异常：全局配置在模块导入时加载，失败就
 `exit(1)`；实例 / 频道覆盖文件失败时整份被丢掉（那一层所有覆盖悄悄失效）；插件的实例覆盖整份
 回落到全局。写入侧只做类型转换、直接 `setattr`（配置模型不开赋值校验），所以后台能把越界值
@@ -20,6 +20,8 @@
   生效的是上一层的值，不是代码默认值（否则「租户只能调低」的项会被悄悄放宽）；越界的仍截到边界。
 - **写回前备份**：全局配置加载时做过修正，先把原文件逐字节备份成仅属主可访问的
   `nekro-agent.yaml.pre-repair-<时间>`，ERROR 日志里写出备份路径；没修正就不备份。
+
+样本字段用 `WORLDBOOK_BUDGET_PERCENT`（1 ~ 100，默认 25）：有上下界、可按层覆盖、租户只能调低的整数项。
 """
 
 from __future__ import annotations
@@ -61,7 +63,8 @@ from nekro_agent.services.user.role import Role
 from nekro_agent.tools import private_file
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-WORLDBOOK_MAX = 20000
+PERCENT_MAX = 100
+PERCENT_DEFAULT = 25
 INSTANCE_KEY = "instance_override_onebot_v11__cfgval"
 
 
@@ -118,7 +121,7 @@ class TestGlobalConfigFile:
         path = _write_yaml(
             tmp_path / "nekro-agent.yaml",
             {
-                "WORLDBOOK_MAX_CHARS": 200000,
+                "WORLDBOOK_BUDGET_PERCENT": 200000,
                 "AI_CHAT_CONTEXT_MAX_LENGTH": 15,
                 "AI_DEBOUNCE_WAIT_SECONDS": "not-a-number",
                 "MODEL_GROUPS": {"default": {"CHAT_MODEL": "m1", "MODEL_TYPE": "bogus"}},
@@ -127,12 +130,12 @@ class TestGlobalConfigFile:
 
         loaded = CoreConfig.load_from_path(path)
 
-        assert loaded.WORLDBOOK_MAX_CHARS == WORLDBOOK_MAX
+        assert loaded.WORLDBOOK_BUDGET_PERCENT == PERCENT_MAX
         assert loaded.AI_CHAT_CONTEXT_MAX_LENGTH == 15
         assert loaded.AI_DEBOUNCE_WAIT_SECONDS == CoreConfig.model_fields["AI_DEBOUNCE_WAIT_SECONDS"].default
         assert loaded.MODEL_GROUPS["default"].MODEL_TYPE == "chat"
         assert loaded.MODEL_GROUPS["default"].CHAT_MODEL == "m1"
-        _assert_logged(error_logs, str(path), "WORLDBOOK_MAX_CHARS", "200000", str(WORLDBOOK_MAX))
+        _assert_logged(error_logs, str(path), "WORLDBOOK_BUDGET_PERCENT", "200000", f"已改用 {PERCENT_MAX}")
         _assert_logged(error_logs, str(path), "AI_DEBOUNCE_WAIT_SECONDS", "not-a-number")
         _assert_logged(error_logs, str(path), "MODEL_GROUPS.default.MODEL_TYPE", "bogus", "'chat'")
 
@@ -140,7 +143,7 @@ class TestGlobalConfigFile:
         path = tmp_path / "nekro-agent.yaml"
         path.write_text("", encoding="utf-8")
 
-        assert CoreConfig.load_from_path(path).WORLDBOOK_MAX_CHARS == CoreConfig().WORLDBOOK_MAX_CHARS
+        assert CoreConfig.load_from_path(path).WORLDBOOK_BUDGET_PERCENT == CoreConfig().WORLDBOOK_BUDGET_PERCENT
 
     @staticmethod
     def _import_config_in_a_subprocess(tmp_path: Path, data_dir: Path) -> subprocess.CompletedProcess:
@@ -154,7 +157,7 @@ class TestGlobalConfigFile:
                 sys.executable,
                 "-c",
                 "from nekro_agent.core.config import config; "
-                "print('LIMIT', config.WORLDBOOK_MAX_CHARS, 'CTX', config.AI_CHAT_CONTEXT_MAX_LENGTH)",
+                "print('LIMIT', config.WORLDBOOK_BUDGET_PERCENT, 'CTX', config.AI_CHAT_CONTEXT_MAX_LENGTH)",
             ],
             cwd=tmp_path,
             env=env,
@@ -174,7 +177,7 @@ class TestGlobalConfigFile:
         data_dir = tmp_path / "data"
         config_file = _write_yaml(
             data_dir / "configs" / "nekro-agent.yaml",
-            {"WORLDBOOK_MAX_CHARS": 200000, "AI_CHAT_CONTEXT_MAX_LENGTH": 15},
+            {"WORLDBOOK_BUDGET_PERCENT": 200000, "AI_CHAT_CONTEXT_MAX_LENGTH": 15},
         )
         original_bytes = config_file.read_bytes()
 
@@ -182,10 +185,10 @@ class TestGlobalConfigFile:
         output = result.stdout + result.stderr
 
         assert result.returncode == 0, output
-        assert f"LIMIT {WORLDBOOK_MAX} CTX 15" in result.stdout, output
-        assert "WORLDBOOK_MAX_CHARS" in output and "200000" in output, "没有记下修正的 ERROR"
+        assert f"LIMIT {PERCENT_MAX} CTX 15" in result.stdout, output
+        assert "WORLDBOOK_BUDGET_PERCENT" in output and "200000" in output, "没有记下修正的 ERROR"
         # 导入期那次落盘写回的是修正后的值：下次启动不再报
-        assert yaml.safe_load(config_file.read_text(encoding="utf-8"))["WORLDBOOK_MAX_CHARS"] == WORLDBOOK_MAX
+        assert yaml.safe_load(config_file.read_text(encoding="utf-8"))["WORLDBOOK_BUDGET_PERCENT"] == PERCENT_MAX
         (backup,) = _pre_repair_backups(config_file)
         assert backup.read_bytes() == original_bytes, "备份的应是修正前的原文件"
         assert str(backup) in output, "ERROR 日志里要写出备份路径"
@@ -201,8 +204,8 @@ class TestOverrideFiles:
         path = _write_yaml(
             tmp_path / "overrides.yaml",
             {
-                "enable_WORLDBOOK_MAX_CHARS": True,
-                "WORLDBOOK_MAX_CHARS": 200000,
+                "enable_WORLDBOOK_BUDGET_PERCENT": True,
+                "WORLDBOOK_BUDGET_PERCENT": 200000,
                 "enable_AI_CHAT_CONTEXT_MAX_LENGTH": True,
                 "AI_CHAT_CONTEXT_MAX_LENGTH": 15,
             },
@@ -210,11 +213,11 @@ class TestOverrideFiles:
 
         loaded = OverridableConfig.load_from_path(path)
 
-        assert loaded.enable_WORLDBOOK_MAX_CHARS is True
-        assert loaded.WORLDBOOK_MAX_CHARS == WORLDBOOK_MAX
+        assert loaded.enable_WORLDBOOK_BUDGET_PERCENT is True
+        assert loaded.WORLDBOOK_BUDGET_PERCENT == PERCENT_MAX
         assert loaded.enable_AI_CHAT_CONTEXT_MAX_LENGTH is True
         assert loaded.AI_CHAT_CONTEXT_MAX_LENGTH == 15
-        _assert_logged(error_logs, str(path), "WORLDBOOK_MAX_CHARS", "200000")
+        _assert_logged(error_logs, str(path), "WORLDBOOK_BUDGET_PERCENT", "200000")
 
     def test_a_channel_override_file_with_a_bad_value_still_takes_effect(
         self,
@@ -228,8 +231,8 @@ class TestOverrideFiles:
         _write_yaml(
             tmp_path / "onebot_v11" / f"{chat_key}.yaml",
             {
-                "enable_WORLDBOOK_MAX_CHARS": True,
-                "WORLDBOOK_MAX_CHARS": 200000,
+                "enable_WORLDBOOK_BUDGET_PERCENT": True,
+                "WORLDBOOK_BUDGET_PERCENT": 200000,
                 "enable_AI_CHAT_CONTEXT_MAX_LENGTH": True,
                 "AI_CHAT_CONTEXT_MAX_LENGTH": 15,
             },
@@ -241,7 +244,7 @@ class TestOverrideFiles:
             ConfigManager.unregister_config(config_key)
 
         assert isinstance(layer, OverridableConfig)
-        assert layer.WORLDBOOK_MAX_CHARS == WORLDBOOK_MAX
+        assert layer.WORLDBOOK_BUDGET_PERCENT == PERCENT_MAX
         assert layer.AI_CHAT_CONTEXT_MAX_LENGTH == 15
 
 
@@ -274,6 +277,20 @@ class TestPluginConfig:
         assert merged.LIMIT == 1
         assert merged.NAME == "instance"
         _assert_logged(error_logs, "LIMIT", "与全局配置合并后")
+
+    def test_no_instance_uses_the_global_config_without_reading_overrides(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """网页聊天不属于任何实例：直接用全局配置，不去读覆盖（以前会报「标识不合法」WARNING）"""
+
+        def _must_not_read(*_args: object) -> dict:
+            raise AssertionError("实例标识为空时不该读实例覆盖")
+
+        monkeypatch.setattr(plugin_scope, "load_instance_config_overrides", _must_not_read)
+        global_config = _PluginLikeConfig()
+
+        assert plugin_scope.resolve_scoped_config("cfgval.plugin", _PluginLikeConfig, global_config, "") is global_config
 
 
 class _FakePlugin:
@@ -428,8 +445,8 @@ class TestCoreOverrideLayerInheritsTheUpperLayer:
                 "OUTPUT_FILTER_MODE": "everything",
                 "enable_AI_CHAT_CONTEXT_MAX_LENGTH": True,
                 "AI_CHAT_CONTEXT_MAX_LENGTH": "lots",
-                "enable_WORLDBOOK_MAX_CHARS": True,
-                "WORLDBOOK_MAX_CHARS": 200000,
+                "enable_WORLDBOOK_BUDGET_PERCENT": True,
+                "WORLDBOOK_BUDGET_PERCENT": 200000,
             },
         )
         instance_layer = OverridableConfig(enable_AI_CHAT_CONTEXT_MAX_LENGTH=True, AI_CHAT_CONTEXT_MAX_LENGTH=40)
@@ -439,14 +456,14 @@ class TestCoreOverrideLayerInheritsTheUpperLayer:
         assert channel_layer.enable_OUTPUT_FILTER_MODE is False
         assert channel_layer.enable_AI_CHAT_CONTEXT_MAX_LENGTH is False
         # 截到边界的不受影响：截完的值合法，覆盖照常生效
-        assert channel_layer.enable_WORLDBOOK_MAX_CHARS is True
-        assert channel_layer.WORLDBOOK_MAX_CHARS == WORLDBOOK_MAX
+        assert channel_layer.enable_WORLDBOOK_BUDGET_PERCENT is True
+        assert channel_layer.WORLDBOOK_BUDGET_PERCENT == PERCENT_MAX
         effective = config_resolver._merge(  # noqa: SLF001
             [(ConfigLayer.CHANNEL, channel_layer), (ConfigLayer.INSTANCE, instance_layer)],
         )
         assert effective["OUTPUT_FILTER_MODE"] == "whole", "频道层停用后继承全局配置，而不是代码默认值 fragment"
         assert effective["AI_CHAT_CONTEXT_MAX_LENGTH"] == 40, "上一层是实例层，继承它的 40"
-        assert effective["WORLDBOOK_MAX_CHARS"] == WORLDBOOK_MAX
+        assert effective["WORLDBOOK_BUDGET_PERCENT"] == PERCENT_MAX
         _assert_logged(error_logs, str(path), "OUTPUT_FILTER_MODE", "everything", "enable_OUTPUT_FILTER_MODE 已关闭")
         _assert_logged(error_logs, str(path), "AI_CHAT_CONTEXT_MAX_LENGTH", "lots", "继承上一层")
 
@@ -456,7 +473,7 @@ class TestCoreOverrideLayerInheritsTheUpperLayer:
         on_disk = yaml.safe_load(saved.read_text(encoding="utf-8"))
         assert "OUTPUT_FILTER_MODE" not in on_disk and "enable_OUTPUT_FILTER_MODE" not in on_disk
         assert "AI_CHAT_CONTEXT_MAX_LENGTH" not in on_disk
-        assert on_disk["WORLDBOOK_MAX_CHARS"] == WORLDBOOK_MAX
+        assert on_disk["WORLDBOOK_BUDGET_PERCENT"] == PERCENT_MAX
 
     def test_an_instance_override_file_through_the_real_loader(
         self,
@@ -499,7 +516,7 @@ class TestGlobalConfigIsBackedUpBeforeTheRepairedRewrite:
     def _bad_file(tmp_path: Path) -> Path:
         path = tmp_path / "nekro-agent.yaml"
         # 带注释与 CRLF：备份必须与原文件逐字节一致，不是重新序列化出来的
-        path.write_bytes("# 手写的注释\r\nWORLDBOOK_MAX_CHARS: 200000\r\nOUTPUT_FILTER_MODE: everything\r\n".encode())
+        path.write_bytes("# 手写的注释\r\nWORLDBOOK_BUDGET_PERCENT: 200000\r\nOUTPUT_FILTER_MODE: everything\r\n".encode())
         return path
 
     def test_a_repaired_load_backs_up_the_original_and_names_it_in_the_log(
@@ -516,11 +533,11 @@ class TestGlobalConfigIsBackedUpBeforeTheRepairedRewrite:
         assert backup.name.startswith("nekro-agent.yaml.pre-repair-")
         assert backup.read_bytes() == original
         assert path.read_bytes() == original, "加载本身不改原文件，写回是导入期那次 dump 的事"
-        _assert_logged(error_logs, "WORLDBOOK_MAX_CHARS", str(backup))
+        _assert_logged(error_logs, "WORLDBOOK_BUDGET_PERCENT", str(backup))
         _assert_logged(error_logs, "OUTPUT_FILTER_MODE", str(backup))
 
     def test_a_clean_load_makes_no_backup(self, tmp_path: Path, error_logs: List[str]) -> None:
-        path = _write_yaml(tmp_path / "nekro-agent.yaml", {"WORLDBOOK_MAX_CHARS": 4000})
+        path = _write_yaml(tmp_path / "nekro-agent.yaml", {"WORLDBOOK_BUDGET_PERCENT": 40})
 
         CoreConfig.load_from_path(path)
 
@@ -531,7 +548,7 @@ class TestGlobalConfigIsBackedUpBeforeTheRepairedRewrite:
         """覆盖层、插件配置加载后不会立刻整份写回：不备份，免得每加载一次攒一份"""
         overrides = _write_yaml(
             tmp_path / "overrides.yaml",
-            {"enable_WORLDBOOK_MAX_CHARS": True, "WORLDBOOK_MAX_CHARS": 200000},
+            {"enable_WORLDBOOK_BUDGET_PERCENT": True, "WORLDBOOK_BUDGET_PERCENT": 200000},
         )
         plugin = _write_yaml(tmp_path / "plugin.yaml", {"LIMIT": 1000})
 
@@ -554,9 +571,9 @@ class TestGlobalConfigIsBackedUpBeforeTheRepairedRewrite:
 
         loaded = CoreConfig.load_from_path(path)
 
-        assert loaded.WORLDBOOK_MAX_CHARS == WORLDBOOK_MAX
+        assert loaded.WORLDBOOK_BUDGET_PERCENT == PERCENT_MAX
         assert _pre_repair_backups(path) == []
-        _assert_logged(error_logs, "WORLDBOOK_MAX_CHARS", "没能备份", "PermissionError")
+        _assert_logged(error_logs, "WORLDBOOK_BUDGET_PERCENT", "没能备份", "PermissionError")
 
     def test_the_backup_is_created_0600_and_never_overwrites(
         self,
@@ -609,7 +626,7 @@ class TestGlobalConfigIsBackedUpBeforeTheRepairedRewrite:
 
         (backup,) = _pre_repair_backups(path)
         assert len(fake.calls) == (1 if windows else 0)
-        (message,) = [m for m in error_logs if "WORLDBOOK_MAX_CHARS" in m and str(backup) in m]
+        (message,) = [m for m in error_logs if "WORLDBOOK_BUDGET_PERCENT" in m and str(backup) in m]
         assert expected in message and absent not in message, message
 
     @pytest.mark.skipif(sys.platform == "win32", reason="Windows 的 st_mode 不反映真实权限")
@@ -652,22 +669,22 @@ class TestGlobalConfigIsBackedUpBeforeTheRepairedRewrite:
 class TestConfigServiceWrites:
     def test_out_of_range_is_rejected_with_the_range(self) -> None:
         cfg = CoreConfig()
-        before = cfg.WORLDBOOK_MAX_CHARS
+        before = cfg.WORLDBOOK_BUDGET_PERCENT
 
-        success, message = ConfigService.set_config_value(cfg, "WORLDBOOK_MAX_CHARS", "200000")
+        success, message = ConfigService.set_config_value(cfg, "WORLDBOOK_BUDGET_PERCENT", "200000")
 
         assert success is False
-        assert "无效" in message and "允许范围 0 ~ 20000" in message
-        assert cfg.WORLDBOOK_MAX_CHARS == before
+        assert "无效" in message and "允许范围 1 ~ 100" in message
+        assert cfg.WORLDBOOK_BUDGET_PERCENT == before
 
     def test_in_range_still_works(self) -> None:
         cfg = CoreConfig()
 
-        assert ConfigService.set_config_value(cfg, "WORLDBOOK_MAX_CHARS", "20000") == (True, "")
-        assert cfg.WORLDBOOK_MAX_CHARS == WORLDBOOK_MAX
+        assert ConfigService.set_config_value(cfg, "WORLDBOOK_BUDGET_PERCENT", str(PERCENT_MAX)) == (True, "")
+        assert cfg.WORLDBOOK_BUDGET_PERCENT == PERCENT_MAX
 
     def test_a_non_number_is_rejected_as_invalid(self) -> None:
-        success, message = ConfigService.set_config_value(CoreConfig(), "WORLDBOOK_MAX_CHARS", "abc")
+        success, message = ConfigService.set_config_value(CoreConfig(), "WORLDBOOK_BUDGET_PERCENT", "abc")
 
         assert success is False
         assert "无效" in message and "需要整数" in message
@@ -678,11 +695,11 @@ class TestConfigServiceWrites:
 
         success, message = ConfigService.batch_update_config(
             cfg,
-            {"AI_CHAT_CONTEXT_MAX_LENGTH": str(before + 7), "WORLDBOOK_MAX_CHARS": "200000"},
+            {"AI_CHAT_CONTEXT_MAX_LENGTH": str(before + 7), "WORLDBOOK_BUDGET_PERCENT": "200000"},
         )
 
         assert success is False
-        assert message is not None and "WORLDBOOK_MAX_CHARS" in message
+        assert message is not None and "WORLDBOOK_BUDGET_PERCENT" in message
         assert cfg.AI_CHAT_CONTEXT_MAX_LENGTH == before, "前面那一项不该先被写进去"
 
     def test_override_layer_is_checked_too(self) -> None:
@@ -690,12 +707,12 @@ class TestConfigServiceWrites:
 
         success, message = ConfigService.batch_update_config(
             layer,
-            {"enable_WORLDBOOK_MAX_CHARS": "true", "WORLDBOOK_MAX_CHARS": "200000"},
+            {"enable_WORLDBOOK_BUDGET_PERCENT": "true", "WORLDBOOK_BUDGET_PERCENT": "200000"},
         )
 
         assert success is False
-        assert "允许范围 0 ~ 20000" in (message or "")
-        assert layer.enable_WORLDBOOK_MAX_CHARS is False
+        assert "允许范围 1 ~ 100" in (message or "")
+        assert layer.enable_WORLDBOOK_BUDGET_PERCENT is False
 
 
 class _RouterHarness:
@@ -734,14 +751,14 @@ class TestRouterWrites:
         with pytest.raises(ConfigInvalidError) as excinfo:
             await config_router.batch_update_config(
                 "system",
-                config_router.BatchUpdateConfig(configs={"WORLDBOOK_MAX_CHARS": "200000"}),
+                config_router.BatchUpdateConfig(configs={"WORLDBOOK_BUDGET_PERCENT": "200000"}),
                 _current_user=platform_owner(),
             )
 
         assert excinfo.value.http_status == 400
-        assert "允许范围 0 ~ 20000" in str(excinfo.value.params["reason"])
+        assert "允许范围 1 ~ 100" in str(excinfo.value.params["reason"])
         assert harness.saved == []
-        assert cfg.WORLDBOOK_MAX_CHARS == CoreConfig().WORLDBOOK_MAX_CHARS
+        assert cfg.WORLDBOOK_BUDGET_PERCENT == CoreConfig().WORLDBOOK_BUDGET_PERCENT
 
     async def test_batch_save_of_an_instance_override_is_400(self, monkeypatch: pytest.MonkeyPatch) -> None:
         layer = OverridableConfig()
@@ -751,13 +768,13 @@ class TestRouterWrites:
             await config_router.batch_update_config(
                 INSTANCE_KEY,
                 config_router.BatchUpdateConfig(
-                    configs={"enable_WORLDBOOK_MAX_CHARS": "true", "WORLDBOOK_MAX_CHARS": "200000"},
+                    configs={"enable_WORLDBOOK_BUDGET_PERCENT": "true", "WORLDBOOK_BUDGET_PERCENT": "200000"},
                 ),
                 _current_user=platform_owner(),
             )
 
         assert harness.saved == []
-        assert layer.enable_WORLDBOOK_MAX_CHARS is False
+        assert layer.enable_WORLDBOOK_BUDGET_PERCENT is False
 
     async def test_single_item_set_is_400(self, monkeypatch: pytest.MonkeyPatch) -> None:
         cfg = CoreConfig()
@@ -766,7 +783,7 @@ class TestRouterWrites:
         with pytest.raises(ConfigInvalidError) as excinfo:
             await config_router.set_config_value(
                 "system",
-                "WORLDBOOK_MAX_CHARS",
+                "WORLDBOOK_BUDGET_PERCENT",
                 value="200000",
                 _current_user=platform_owner(),
             )
@@ -788,13 +805,13 @@ class TestChatCommand:
 
     async def test_conf_set_rejects_an_out_of_range_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
         global_config = GLOBAL_CONFIG
-        monkeypatch.setattr(global_config, "WORLDBOOK_MAX_CHARS", 3000)
+        monkeypatch.setattr(global_config, "WORLDBOOK_BUDGET_PERCENT", PERCENT_DEFAULT)
 
-        response = await ConfSetCommand().execute(self._context(), expr="WORLDBOOK_MAX_CHARS=200000")
+        response = await ConfSetCommand().execute(self._context(), expr="WORLDBOOK_BUDGET_PERCENT=200000")
 
         assert response.status == CommandResponseStatus.ERROR
-        assert "允许范围 0 ~ 20000" in response.message
-        assert global_config.WORLDBOOK_MAX_CHARS == 3000
+        assert "允许范围 1 ~ 100" in response.message
+        assert global_config.WORLDBOOK_BUDGET_PERCENT == PERCENT_DEFAULT
 
     async def test_conf_set_false_sets_a_bool_to_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """以前先判 int 再判 bool：布尔项走 `bool("false")`，设出来是 True"""

@@ -166,10 +166,21 @@ def judge_onebot_source(
     expected = expected_onebot_fingerprint(facts, exposed)
     if not expected or facts is None or handshake is None:
         return False
+    return handshake_speaks_for_instance(handshake, facts.instance_key, expected)
+
+
+def handshake_speaks_for_instance(handshake: "HandshakeRecord", instance_key: str, expected_fingerprint: str) -> bool:
+    """连接这一侧的判据：这条握手是不是凭 `instance_key` 名下、现在该出示的那枚令牌连上来的
+
+    `judge_onebot_source` 与「认领 / 回写账号后要不要让协议端重连」
+    （`adapters/onebot_v11/core/access_token.py:request_reconnect_for_binding`）共用这一份：
+    重连就是为了让这里变真，两处各写一套迟早分叉。
+    """
     return (
         handshake.source in _TRUSTED_HANDSHAKE_SOURCES
-        and handshake.instance_key == facts.instance_key
-        and handshake.token_fingerprint == expected
+        and handshake.instance_key == instance_key
+        and bool(expected_fingerprint)
+        and handshake.token_fingerprint == expected_fingerprint
     )
 
 
@@ -287,6 +298,19 @@ async def is_super_user(adapter_key: str, instance_key: str, user_id: str) -> bo
     if not matches_super_users(adapter_key, user_id):
         return False
     return await is_trusted_super_user_source(adapter_key, instance_key)
+
+
+async def is_super_user_by_instance(adapter_key: str, instance_key: str, user_id: str) -> bool:
+    """离开入站链路时用的超级用户判定：只判名单与实例这一侧，不读连接握手
+
+    Agent 回合里的沙盒方法读不到当前事件的握手记录，只能退到实例这一侧（见
+    :func:`is_super_user_source_trusted_for_display`）。这决定了它只能用在
+    "保护名单里的人不被插件限制"这类判错了也只是少拦一次的地方，**不能用来放行任何权限**；
+    入站链路里一律用 :func:`is_super_user`。
+    """
+    if not matches_super_users(adapter_key, user_id):
+        return False
+    return await is_super_user_source_trusted_for_display(adapter_key, instance_key)
 
 
 def _empty_deployment_token_warning(platform_on_deployment_token: List[str]) -> str:

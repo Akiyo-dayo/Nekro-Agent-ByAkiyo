@@ -1122,8 +1122,6 @@ export default function WorkspaceTimersPage() {
           sx: {
             width: { xs: '100%', sm: 520, md: 640 },
             maxWidth: '100vw',
-            mt: { xs: '56px', sm: '64px' },
-            height: { xs: 'calc(100% - 56px)', sm: 'calc(100% - 64px)' },
             p: 0,
           },
         }}

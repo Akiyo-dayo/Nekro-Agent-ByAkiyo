@@ -12,7 +12,9 @@ from nekro_agent.api.plugin import SandboxMethodType
 from nekro_agent.api.schemas import AgentCtx
 from nekro_agent.core import logger
 from nekro_agent.core.config import config as global_config
+from nekro_agent.schemas.errors import ChannelNotFoundError, ModelGroupNotFoundError, ValidationError
 from nekro_agent.services.agent.creator import ContentSegment, OpenAIChatMessage
+from nekro_agent.services.model_group_service import assert_runtime_group_allowed, resolve_ctx_tenant_id
 from nekro_agent.services.plugin.scope_guard import CHANNEL_NOT_FOUND, require_same_tenant_chat_key
 from nekro_agent.tools.path_convertor import convert_to_host_path
 from nekro_agent.tools.sandbox_shared_files import read_host_file_bytes
@@ -25,6 +27,27 @@ from .utils import extract_image_from_content
 # 保存上次成功的模式
 last_successful_mode: Optional[str] = None
 OPENAI_IMAGE_PLACEHOLDER = "data:image/webp;base64, XXX"
+UNAVAILABLE_DRAW_GROUP = "配置的绘图模型组不存在或不可用，请在绘图插件配置里换一个可用的绘图模型组"
+
+
+async def _assert_draw_group_allowed(_ctx: AgentCtx, name: str) -> None:
+    """按当前频道所属租户，判一次绘图模型组能不能用
+
+    `USE_DRAW_MODEL_GROUP` 能按实例覆盖，也会沿用平台方的全局值；插件配置不走运行时的模型组闸门，
+    不判的话租户频道会花平台方私有组的 Key。判定在 `model_group_service.assert_runtime_group_allowed`，
+    这里只把结果翻译成本插件的提示：看不到与不存在同一句话，且不带组名。
+    """
+    try:
+        tenant_id = await resolve_ctx_tenant_id(_ctx)
+    except ChannelNotFoundError:
+        # 不当成平台方放行：平台方能用的模型组更多
+        raise ValueError("找不到当前聊天频道，无法确定能用哪个绘图模型组") from None
+    try:
+        await assert_runtime_group_allowed(name, tenant_id)
+    except ModelGroupNotFoundError:
+        raise ValueError(UNAVAILABLE_DRAW_GROUP) from None
+    except ValidationError:
+        raise ValueError("绘图模型组的接口地址被出站防护拒绝，请检查该模型组的接口地址") from None
 
 
 def _draw_client(model_group: Any, **client_kwargs: Any) -> AsyncClient:
@@ -224,9 +247,13 @@ async def draw(
     if send_to_chat:
         send_to_chat = await require_same_tenant_chat_key(_ctx, send_to_chat)
 
+    # 发请求之前判模型组归属；组名只读这一次，判过的就是生成用的那个
+    model_group_name = config.USE_DRAW_MODEL_GROUP
+    await _assert_draw_group_allowed(_ctx, model_group_name)
+
     # 生成图片
     result_file_url = await generate_image(
-        model_group_name=config.USE_DRAW_MODEL_GROUP,
+        model_group_name=model_group_name,
         prompt=prompt,
         size=size,
         guidance_scale=guidance_scale,
@@ -290,7 +317,10 @@ async def draw_with_multiple_images(
     # 检查是否启用多图功能且处于聊天模式
     if not config.ENABLE_MULTI_IMAGE:
         raise Exception("多图输入功能已禁用，请在插件配置中启用")
-    
+
+    # 放在「是否支持多图」之前：那一步会拿组名查运行时视图，租户看不到的组要先按「不存在」报
+    await _assert_draw_group_allowed(_ctx, config.USE_DRAW_MODEL_GROUP)
+
     if not _supports_multi_image_draw():
         raise Exception("多图输入功能仅在聊天模式或启用 GPT-Image 原生API适配时可用")
     

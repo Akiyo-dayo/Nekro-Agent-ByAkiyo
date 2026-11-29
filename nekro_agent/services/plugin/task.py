@@ -206,7 +206,7 @@ class AsyncTaskHandle:
                 count += 1
         return count
 
-    async def notify_agent(self, message: "str | UntrustedToolResult", trigger: bool = True) -> None:
+    async def notify_agent(self, message: "str | UntrustedToolResult", trigger: bool = True) -> bool:
         """通知主 Agent
 
         插件自己写的、不含外部内容的固定文案可以直接传字符串，落成 SYSTEM 消息；
@@ -214,10 +214,43 @@ class AsyncTaskHandle:
         `UntrustedToolResult`：引导语放 `summary`、外部正文放 `body`。这样外部内容不以
         SYSTEM 身份进上下文，渲染时用当轮令牌包裹，`content_text` 只留可信摘要。
 
+        与插件自己的 `push_system_message` / `push_untrusted_message` 走同一道判定：
+        任务跑到一半，插件在这个频道被关掉（后台按频道 / 实例关，或频道管理员在聊天里关），
+        或频道已被标成 Bot 不在群时，结果不投递、不开一轮，记一条 INFO 后返回 False。
+
         Args:
             message: 固定文案，或包好的不可信结果
             trigger: 是否触发 Agent 响应
+
+        Returns:
+            是否已投递（以前恒返回 None，调用方不看返回值时行为不变）
         """
+        # 函数内导入：base 模块级导入了本模块，反过来会成环
+        from nekro_agent.services.plugin.base import NekroPlugin
+
+        plugin = self.plugin
+        if isinstance(plugin, NekroPlugin):
+            if isinstance(message, UntrustedToolResult):
+                delivered = await plugin.push_untrusted_message(
+                    chat_key=self.chat_key,
+                    result=message,
+                    trigger_agent=trigger,
+                )
+            else:
+                delivered = await plugin.push_system_message(
+                    chat_key=self.chat_key,
+                    agent_messages=message,
+                    trigger_agent=trigger,
+                )
+            if not delivered:
+                logger.info(
+                    "插件在该频道未生效（或频道已标记 Bot 不在群），任务结果未投递: "
+                    f"plugin={plugin.key} chat={self.chat_key} task_id={self.task_id}",
+                )
+            return delivered
+
+        # 不是插件对象（只有直接构造句柄、给个占位对象时才会走到；`TaskRunner` 拉起的任务
+        # 一定带着真插件）：没有插件键可判，按老路径直接投递。
         from nekro_agent.services.message_service import message_service
 
         if isinstance(message, UntrustedToolResult):
@@ -226,13 +259,14 @@ class AsyncTaskHandle:
                 result=message,
                 trigger_agent=trigger,
             )
-            return
+            return True
 
         await message_service.push_system_message(
             chat_key=self.chat_key,
             agent_messages=message,
             trigger_agent=trigger,
         )
+        return True
 
     @property
     def is_cancelled(self) -> bool:

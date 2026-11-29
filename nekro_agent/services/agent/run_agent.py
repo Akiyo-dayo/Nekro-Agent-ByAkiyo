@@ -15,6 +15,7 @@ from nekro_agent.models.db_chat_channel import DBChatChannel
 from nekro_agent.models.db_exec_code import ExecStopType
 from nekro_agent.schemas.agent_ctx import AgentCtx
 from nekro_agent.schemas.chat_message import ChatMessage
+from nekro_agent.services import persona_stage
 from nekro_agent.services.affection.suppression import lift_narrative_suppression, suppress_narrative
 from nekro_agent.services.agent.provider_refusal import (
     detect_provider_refusal as detect_text_provider_refusal,
@@ -43,6 +44,8 @@ from nekro_agent.services.worldbook import lookup as wb_lookup
 from nekro_agent.services.worldbook import runtime as wb_runtime
 from nekro_agent.tools.tenant_egress import is_tenant_owned_group
 
+from . import round_lead, run_journal
+from .claude_native import prefill_text_as_sent
 from .creator import OpenAIChatMessage
 from .model_capability import (
     _CONTENT_REJECT_STATUS,
@@ -84,11 +87,22 @@ class AllLLMRequestsFailedError(ValueError):
 
     `kinds` 带上每一次尝试的归类，让调用方能给出**可辨识的**用户回执：
     「一个字都没返回」和「网络打不通」对用户而言不是同一件事。
+
+    `attempts` 是同一批尝试的**记录形态**（`run_journal.AttemptNote`）：回执只需要大类，
+    而自省工具 `get_recent_run_failures` 要说清「几次、各自是什么、有没有切到备用组」。
+    两者同源不同粒度，都由 `send_agent_request` 在同一个失败现场产出。
     """
 
-    def __init__(self, message: str = "所有 LLM 请求失败", *, kinds: Optional[List[LLMFailureKind]] = None):
+    def __init__(
+        self,
+        message: str = "所有 LLM 请求失败",
+        *,
+        kinds: Optional[List[LLMFailureKind]] = None,
+        attempts: Optional[List[run_journal.AttemptNote]] = None,
+    ):
         super().__init__(message)
         self.kinds: List[LLMFailureKind] = list(kinds or [])
+        self.attempts: List[run_journal.AttemptNote] = list(attempts or [])
 
 
 class AgentRoundUnfinishedError(RuntimeError):
@@ -661,6 +675,8 @@ async def _run_agent_with_affection_suppression(
             logger.warning(f"[run_agent] {chat_key} | 解绑本轮令牌失败（已忽略）: {type(exc).__name__}")
         # 酒馆上下文只活一轮：与提示词明细、世界书缓存同一个生命周期，正常收尾就弹出。
         tavern_runtime.discard_tavern_round(one_time_code)
+        # 本轮主演的快照同样只活一轮（`forget` 不抛）。
+        round_lead.forget(one_time_code)
         # 世界书查询的作用域缓存与每轮次数上限同样只活一轮。包 try 且不 re-raise：
         # 这里正在往外走异常，收尾失败不能把真正的原因盖掉。
         try:
@@ -679,6 +695,12 @@ async def _run_agent_with_affection_suppression(
             clear_round_triggers(chat_key)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[run_agent] {chat_key} | 清理本轮触发者记录失败（已忽略）: {exc}")
+        # 本轮说话人只活一轮：客串没要求留下、到了上限、或这一轮没正常收尾时退场。
+        # 同样包 try 且不 re-raise。
+        try:
+            persona_stage.end_round(one_time_code, outcome)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[run_agent] {chat_key} | 本轮说话人收尾失败（已忽略）: {type(exc).__name__}")
         # 触发记录簿的本轮快照同样只活一轮：D6 与网关都只在回合进行中读它，收尾必须清掉，
         # 否则下一轮会拿去上一轮的人当授权依据。同样包 try 且不 re-raise。
         try:
@@ -743,6 +765,19 @@ async def _run_agent_in_instance_scope(
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[run_agent] {chat_key} | 运维工具本轮授权失败，按不可用处理: {exc}")
 
+    # 本轮说话人（多角色同台，见 `services/persona_stage.py`）：一轮开始时定一次，按本轮令牌存，
+    # 收尾在 `_run_agent_with_affection_suppression` 的 finally 里。闸关、没配客串时是 None，
+    # 下面的调用形状与改造前逐字相同。出错按「主演说」处理：舞台出问题不该让正常对话哑掉。
+    speaker: Optional[persona_stage.StageSpeaker] = None
+    try:
+        speaker = await persona_stage.begin_round(db_chat_channel, one_time_code)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[run_agent] {chat_key} | 定本轮说话人失败，按主演处理: {type(exc).__name__}: {exc}")
+        speaker = None
+    speaker_kwargs: Dict[str, Any] = {"speaker": speaker} if speaker is not None else {}
+    if speaker is not None and speaker.is_cameo:
+        prompt_rounds.note_speaker(one_time_code, speaker.preset_id)
+
     # 提示词组装整体在 `round_prompt.build_round_prompt` 里：真实一轮与提示词预览 / 试发
     # 走同一条路径，预览看到的东西不会与真发出去的慢慢分叉。预览的临时状态由它自己收尾。
     round_prompt = await build_round_prompt(
@@ -751,9 +786,19 @@ async def _run_agent_in_instance_scope(
         ctx=ctx,
         one_time_code=one_time_code,
         trigger_message=chat_message,
+        **speaker_kwargs,
     )
     config = round_prompt.config
     preset = round_prompt.preset
+    # 本轮主演的快照：一轮中途换了人设（`switch_preset`、后台改绑），本轮余下的发送仍按组装
+    # 提示词时的人设清理、署名、落库，明细也记这一份；新人设从下一轮开始。客串轮由本轮说话人负责。
+    if speaker is None or not speaker.is_cameo:
+        try:
+            lead_snapshot = round_lead.remember(one_time_code, chat_key, preset)
+            if lead_snapshot is not None:
+                prompt_rounds.note_speaker(one_time_code, lead_snapshot.preset_id)
+        except Exception as exc:  # noqa: BLE001 - 快照只是让发送更准，记不下就按频道现查
+            logger.warning(f"[run_agent] {chat_key} | 记录本轮主演失败（已忽略）: {type(exc).__name__}")
     used_model_group: ModelConfigGroup = round_prompt.used_model_group
     runtime_prompt = round_prompt.runtime_prompt
     messages = round_prompt.messages
@@ -870,6 +915,7 @@ async def _run_agent_in_instance_scope(
             one_time_code=one_time_code,
             trigger_message=chat_message,
             lean_history=message_count,
+            **speaker_kwargs,
         )
         messages = lean_prompt.messages
         round_prompt = lean_prompt
@@ -888,6 +934,13 @@ async def _run_agent_in_instance_scope(
             on_llm_retry=on_first_request_retry,
             on_llm_attempt=on_first_request_attempt,
         )
+        # 重发成功 = 这一轮开头被上游拦过一次。记成「降级」而不是「失败」：
+        # 这一轮的回复照常给了用户，只是提示词比原计划少了一部分内容。
+        # 这条记录只进自省工具，不进任何提示词。
+        try:
+            run_journal.record(chat_key, "degraded", extra=reason)
+        except Exception as note_error:  # noqa: BLE001
+            logger.debug(f"[run_agent] {chat_key} | 记录降级重发失败（已忽略）: {type(note_error).__name__}")
         return response, model_group, retry_errors
 
     logger.debug(f"[run_agent] {chat_key} | 历史记录渲染完成，发送 LLM 请求 (model={used_model_group.CHAT_MODEL})")
@@ -1386,6 +1439,84 @@ def build_attempt_plan(
     return [model_group] * (max_retries - 1) + [fallback_model_group]
 
 
+def _normalize_base_url(value: Optional[str]) -> str:
+    """BASE_URL 归一化，与 `model_capability._group_key` 同一写法"""
+    return (value or "").strip().rstrip("/")
+
+
+def _quota_is_per_model(group: ModelConfigGroup) -> bool:
+    """这个组的上游是不是按模型分开计配额（Gemini：原生格式，或官方的 OpenAI 兼容端点）"""
+    if (group.API_FORMAT or "").strip().lower() == "gemini":
+        return True
+    return "generativelanguage.googleapis.com" in (group.BASE_URL or "").lower()
+
+
+def drop_doomed_attempts(
+    attempt_plan: List[ModelConfigGroup],
+    failed_index: int,
+    failed_group: ModelConfigGroup,
+    category: str,
+) -> int:
+    """删掉计划里「换个时间重发也必然同样失败」的后续尝试，返回删了几项
+
+    只处理永久性失败（见 `run_journal.PERMANENT_ATTEMPT_CATEGORIES`）：凭据被拒、
+    额度/余额耗尽、接口或模型不存在。这三类只跟「用哪把 Key、哪个模型」有关，
+    同一个 Key 或同一个模型再发一遍不会变。其余归类（限流、5xx、超时、连接错误、
+    空响应……）一项都不删，照旧按重试预算发完。
+
+    **按 Key / 模型判，而不是按组对象判。** 备用组可能就是主组本身，也可能是同一个 Key
+    下的另一个模型：前者是同一个对象，后者不是同一个对象但失败原因一模一样（同一个 Key
+    的额度、同一个上游地址）。按对象判两种情况都漏。
+
+    判等用的键：
+    - `auth` / `quota`：`(规范化 BASE_URL, API_KEY)`，同 Key 同上游；
+    - Gemini 上游（原生格式，或 `generativelanguage.googleapis.com` 的 OpenAI 兼容端点）的
+      `quota`：`(规范化 BASE_URL, API_KEY, CHAT_MODEL)`。Gemini 的配额按「项目 × 模型」计，
+      一个模型用完了，同一个 Key 下的另一个模型照样有额度，不能跟着删；
+    - `not_found`：`(规范化 BASE_URL, CHAT_MODEL)`，同上游同模型。同一个 404 模型在
+      别的 Key 下也不存在，所以这一类不看 Key。
+
+    **Key 只用来比较，绝不写进日志或任何返回值。** 调用方拿到的只有删除条数。
+
+    Args:
+        attempt_plan: 本轮的尝试序列，**原地**修改
+        failed_index: 刚失败的那一项在序列里的下标
+        failed_group: 刚失败的那一项用的模型组
+        category: 这次失败的归类（`run_journal.categorize_attempt` 的结论）
+
+    Returns:
+        被删掉的项数（0 表示后面没有注定同样失败的尝试，或这一类不该跳过）
+    """
+    if category == "auth":
+        include_key, include_model = True, False
+    elif category == "quota":
+        include_key, include_model = True, _quota_is_per_model(failed_group)
+    elif category == "not_found":
+        include_key, include_model = False, True
+    else:
+        return 0
+
+    def _doom_key(group: ModelConfigGroup) -> Tuple[str, ...]:
+        parts = [_normalize_base_url(group.BASE_URL)]
+        if include_key:
+            parts.append(group.API_KEY or "")
+        if include_model:
+            parts.append(group.CHAT_MODEL or "")
+        return tuple(parts)
+
+    failed_key = _doom_key(failed_group)
+
+    def _same_doomed_group(group: ModelConfigGroup) -> bool:
+        return _doom_key(group) == failed_key
+
+    tail = attempt_plan[failed_index + 1 :]
+    doomed = [group for group in tail if _same_doomed_group(group)]
+    if not doomed:
+        return 0
+    attempt_plan[failed_index + 1 :] = [group for group in tail if not _same_doomed_group(group)]
+    return len(doomed)
+
+
 def pick_vision_repair_group(
     failed: ModelConfigGroup,
     model_group: ModelConfigGroup,
@@ -1491,6 +1622,9 @@ async def send_agent_request(
     used_model_group: ModelConfigGroup = model_group  # 记录实际使用的模型组
     retry_errors: list[str] = []
     failure_kinds: list[LLMFailureKind] = []
+    # 与 `failure_kinds` 同源、更细一档：自省工具要说清「几次尝试、各自是什么」，
+    # 大类不够用（三次 429 与一次超时对用户是不同的说法）。
+    attempt_notes: list[run_journal.AttemptNote] = []
     # 「能力不匹配」不计入可重试：修复后的那一次额外补进计划，而不是占用原有重试预算。
     # 只补一次，避免上游文案抖动时把重试次数变成不设上限
     repair_budget = 1
@@ -1571,6 +1705,16 @@ async def send_agent_request(
             # 顺序在这里是有意义的，别把下面那句 redact 的结果传进来。
             kind = classify_llm_failure(e, request_has_image=payload_has_image)
             failure_kinds.append(kind)
+            # 归类与状态码算一次、两处用：记录里的归类与「要不要跳过后面的尝试」的决策
+            # 必须同源，各判一次就是同一判据的第二处实现。判不出来就当普通失败，
+            # 绝不能因为归类这一步出错把一次已经发生的失败换成另一个异常。
+            try:
+                category, status = run_journal.categorize_attempt(e, request_has_image=payload_has_image, kind=kind)
+            except Exception as category_error:  # noqa: BLE001
+                logger.debug(
+                    f"[send_agent_request] {chat_key} | 归类尝试失败（已忽略）: {type(category_error).__name__}",
+                )
+                category, status = "other", None
             # 这一份文本有三个去向，其中一个是**租户可见**的：
             #   - `error_summary` -> `AgentRuntimeStatusEvent` -> `/events` SSE（`Role.Admin`，租户订阅得到）
             #   - `retry_errors`  -> `DBExecCode.extra_data.llm_retry_errors`（落库，进数据库备份）
@@ -1586,6 +1730,26 @@ async def send_agent_request(
             logger.error(
                 f"LLM 请求失败[{kind.value}]: {safe_error} ｜ 使用模型: {use_model_group.CHAT_MODEL} {'(fallback)' if is_fallback else ''}",
             )
+            # 同一现场再记一份「记录形态」：自省工具要说清几次尝试、各自是什么归类，
+            # 只有失败大类（`failure_kinds`）说不了那么细。任何一步出错都只丢这一条记录，
+            # 绝不能把一次已经发生的失败换成另一个异常。
+            try:
+                attempt_notes.append(
+                    run_journal.build_attempt_note(
+                        e,
+                        request_has_image=payload_has_image,
+                        # 归类直接用上面算好的那一份：两处各判一次就是同一判据的第二处实现
+                        kind=kind,
+                        category=category,
+                        status=status,
+                        model_group=resolve_model_group_name(config.MODEL_GROUPS, use_model_group),
+                        tenant_owned=is_tenant_owned_group(use_model_group),
+                        detail=safe_error,
+                        is_fallback=is_fallback,
+                    ),
+                )
+            except Exception as note_error:  # noqa: BLE001
+                logger.debug(f"[send_agent_request] {chat_key} | 记录尝试失败（已忽略）: {type(note_error).__name__}")
 
             if kind is LLMFailureKind.VISION_UNSUPPORTED:
                 note_capability_unsupported(use_model_group)
@@ -1608,10 +1772,13 @@ async def send_agent_request(
             # 已经判成「拒绝图片」的那一类不算预填被拒：带着预填与图片的请求因为图片被 400，
             # 视觉修复会剥图重试；这时把模型组记成「不支持预填」就冤枉了它。真是预填的问题，
             # 剥图后的那一次还会再 400，那时再走这条修复。
+            # 凭据无效、余额不足这类永久失败（Gemini 的 Key 无效、Anthropic 的余额不足都回 400）
+            # 也不算：去掉预填重发还是同一个拒绝，记成「不支持预填」同样是冤枉。
             if (
                 sent_prefill
                 and prefill is not None
                 and kind is not LLMFailureKind.VISION_UNSUPPORTED
+                and category not in run_journal.PERMANENT_ATTEMPT_CATEGORIES
                 and _extract_status_code(e) in _CONTENT_REJECT_STATUS
             ):
                 # 带预填的请求被当成「请求内容不合法」拒绝：换别的模型组也会是同一份消息形态，
@@ -1627,6 +1794,30 @@ async def send_agent_request(
                     attempt_plan.insert(attempt_index + 1, use_model_group)
                     prefill_repair_budget -= 1
                     pending_prefill_retry = True
+
+            # 永久性失败（凭据被拒 / 额度耗尽 / 接口或模型不存在）换个时间原样重发也不会好：
+            # 只有换 Key 或换模型才有用。先把后面注定同样失败的尝试删掉，再报进度——
+            # 回调里的总数因此是删过之后的，后台不会显示一个根本不会发生的「第几次 / 共几次」。
+            # 计划里还有真正不同的组就继续用它，删光了 `while` 自然结束、走 else 的收尾。
+            skipped_attempts = 0
+            if category in run_journal.PERMANENT_ATTEMPT_CATEGORIES:
+                skipped_attempts = drop_doomed_attempts(attempt_plan, attempt_index, use_model_group, category)
+                if skipped_attempts > 0:
+                    # 只报我们自己算出来的归类、状态码与次数：Key / BASE_URL / 上游原文都不进日志。
+                    # 日志里出现「模型组名」是为了让运维知道该去改哪个组。
+                    category_label = {
+                        "auth": "凭据被拒",
+                        "quota": "额度或余额耗尽",
+                        "not_found": "接口或模型不存在",
+                    }.get(category, category)
+                    status_text = f" HTTP {status}" if status is not None else ""
+                    remaining_text = "改用后面的模型组" if attempt_index + 1 < len(attempt_plan) else "本轮到此结束"
+                    logger.warning(
+                        f"[send_agent_request] {chat_key} | 模型组 "
+                        f"{resolve_model_group_name(config.MODEL_GROUPS, use_model_group)} "
+                        f"本次失败为{category_label}{status_text}，跳过后面 {skipped_attempts} 次注定同样失败的尝试，"
+                        f"{remaining_text}",
+                    )
 
             if on_llm_retry is not None:
                 await on_llm_retry(retry_index, len(attempt_plan), use_model_group.CHAT_MODEL, error_summary)
@@ -1646,8 +1837,12 @@ async def send_agent_request(
             used_model_group = use_model_group  # 记录成功使用的模型组
             if sent_prefill and prefill is not None:
                 # 服务商只返回续写部分，解析前把预填接回去；回复已经以预填开头时由
-                # `merge_prefill` 判重，避免个别中转回显时叠成两遍。
-                llm_response.response_content = merge_prefill(llm_response.response_content, prefill.text)
+                # `merge_prefill` 判重，避免个别中转回显时叠成两遍。接回去的是**真正发出去的**
+                # 那一份：Claude 原生会去掉预填末尾的空白，续写是接着去掉之后的文字写的。
+                llm_response.response_content = merge_prefill(
+                    llm_response.response_content,
+                    prefill_text_as_sent(use_model_group.API_FORMAT, prefill.text),
+                )
                 prefill.state = "sent"
                 note_capability_ok(use_model_group, PREFILL_CAPABILITY)
             if payload_has_image:
@@ -1673,6 +1868,14 @@ async def send_agent_request(
                 encoding="utf-8",
             )
             note_prompt_log(chat_key, err_log)
-        raise AllLLMRequestsFailedError("所有 LLM 请求失败", kinds=failure_kinds)
+        raise AllLLMRequestsFailedError("所有 LLM 请求失败", kinds=failure_kinds, attempts=attempt_notes)
+
+    # 最终成功但中途失败过（重试、换备用组、修复重发）：记一条「降级」。这类轮次用户看到的是
+    # 「回得慢」，问起来时要答得出是哪几次、为什么；它只进自省工具。
+    if attempt_notes:
+        try:
+            run_journal.record(chat_key, "degraded", attempts=attempt_notes)
+        except Exception as note_error:  # noqa: BLE001
+            logger.debug(f"[send_agent_request] {chat_key} | 记录降级失败（已忽略）: {type(note_error).__name__}")
 
     return llm_response, used_model_group, retry_errors

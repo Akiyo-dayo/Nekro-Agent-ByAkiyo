@@ -41,6 +41,7 @@ import {
   NETWORK_ENTRY_TYPES,
   consoleContainerApi,
   createNetworkEntry,
+  formatContainerStartedAt,
   isServerEntryType,
   type NetworkConfig,
   type NetworkEntry,
@@ -648,7 +649,9 @@ export default function NapCatPanel({ instanceKey }: NapCatPanelProps) {
                     </Stack>
                     <Typography variant="caption" color="text.secondary">
                       {container?.image || '-'}
-                      {container?.started_at ? ` · ${container.started_at}` : ''}
+                      {formatContainerStartedAt(container?.started_at)
+                        ? ` · ${formatContainerStartedAt(container?.started_at)}`
+                        : ''}
                     </Typography>
                   </Stack>
 

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import random
 import shutil
 from pathlib import Path
@@ -221,6 +222,29 @@ def _bot_membership_of(channel: DBChatChannel) -> Optional[ChatChannelBotMembers
     )
 
 
+def _text_or_none(value: Any) -> Optional[str]:
+    return None if value is None or value == "" else str(value)
+
+
+class MemoryConsolidationInfo(BaseModel):
+    """频道 data 里 `memory_state` 的只读投影
+
+    这些数字一直只落在频道 data 里，后台看不到：管理员只能从「怎么一直没新记忆」猜。
+    这里只读地搬出来，字段与写入方同名，`retry_after` 对应 `consolidation_retry_after`。
+    时间都是写入方存下的 ISO 文本，原样下发（界面自己按本地时区显示）。
+    """
+
+    last_consolidated_at: Optional[str] = None
+    skipped_batches: int = 0
+    skipped_messages: int = 0
+    last_skip_at: Optional[str] = None
+    last_skip_reason: Optional[str] = None
+    consecutive_failures: int = 0
+    last_failure_at: Optional[str] = None
+    last_failure_reason: Optional[str] = None
+    retry_after: Optional[str] = None
+
+
 class ChatChannelDetail(ChatChannelItem):
     unique_users: int
     conversation_start_time: str
@@ -228,11 +252,52 @@ class ChatChannelDetail(ChatChannelItem):
     can_send: bool = False
     ai_always_include_msg_id: bool = False
     auto_disable: Optional[ChatChannelAutoDisable] = None
+    # 沉淀跳过 / 失败计数；`memory_state` 不存在或全空时为 None（存量频道从没沉淀过）
+    memory_consolidation: Optional[MemoryConsolidationInfo] = None
     # 频道所属实例：频道详情里的「记忆」标签要按频道自己的实例取摘要与提示词明细
     # （租户身份下这两个列表接口必须带实例）。会话标识的格式随适配器而定，前端不该去解析它。
     # 能走到这里的调用方已经过了频道归属判断，返回的只是它本来就能看的那个实例。
     adapter_key: str = ""
     instance_key: str = ""
+
+
+def _int_or_zero(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _memory_consolidation_of(channel: DBChatChannel) -> Optional[MemoryConsolidationInfo]:
+    """把频道 data 里的 `memory_state` 投影成只读模型；不存在、坏掉或全空时返回 None
+
+    「全空」包括只有游标（`last_consolidated_message_db_id`）的那种：它说明还没沉淀出任何
+    可展示的数字，界面上不该多出一条空信息条。这里不写回任何东西，写入逻辑仍在沉淀流程里。
+    """
+    try:
+        data = json.loads(channel.data or "{}")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    state = data.get("memory_state")
+    if not isinstance(state, dict) or not state:
+        return None
+
+    info = MemoryConsolidationInfo(
+        last_consolidated_at=_text_or_none(state.get("last_consolidated_at")),
+        skipped_batches=_int_or_zero(state.get("skipped_batches")),
+        skipped_messages=_int_or_zero(state.get("skipped_messages")),
+        last_skip_at=_text_or_none(state.get("last_skip_at")),
+        last_skip_reason=_text_or_none(state.get("last_skip_reason")),
+        consecutive_failures=_int_or_zero(state.get("consecutive_failures")),
+        last_failure_at=_text_or_none(state.get("last_failure_at")),
+        last_failure_reason=_text_or_none(state.get("last_failure_reason")),
+        retry_after=_text_or_none(state.get("consolidation_retry_after")),
+    )
+    if all(value in (None, 0) for value in info.model_dump().values()):
+        return None
+    return info
 
 
 class ChatMessage(BaseModel):
@@ -644,6 +709,7 @@ async def _build_chat_channel_detail(channel: DBChatChannel) -> ChatChannelDetai
         can_send=can_send,
         ai_always_include_msg_id=ai_always_include_msg_id,
         auto_disable=auto_disable,
+        memory_consolidation=_memory_consolidation_of(channel),
         adapter_key=channel.adapter_key or "",
         instance_key=channel.instance_key or "",
         bot_membership=_bot_membership_of(channel),

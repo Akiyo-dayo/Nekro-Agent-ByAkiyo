@@ -231,7 +231,6 @@ async def world(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[dict[str, Any]
     await Tortoise.generate_schemas()
     try:
         monkeypatch.setattr(config, "TAVERN_COMPAT_ENABLED", True)
-        monkeypatch.setattr(config, "PERSONA_GREETING_ENABLED", True)
         monkeypatch.setattr(config, "WORLDBOOK_ENABLED", True)
         monkeypatch.setattr(config, "WORLDBOOK_MAX_ENTRIES_PER_ROUND", 20)
         monkeypatch.setattr(config, "PROMPT_ADVANCED_SLOTS_ENABLED", True)

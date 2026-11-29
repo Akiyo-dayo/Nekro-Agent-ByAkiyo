@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from typing import Any, Optional
@@ -28,6 +29,7 @@ from nekro_agent.models.db_rp_preset import DBRpPreset
 from nekro_agent.models.db_user import DBUser
 from nekro_agent.schemas.errors import NotFoundError, PermissionDeniedError, ValidationError
 from nekro_agent.services.tavern import audit
+from nekro_agent.services.tavern.card_format import NON_FINITE_JSON_REASON, NonFiniteJsonNumber, loads_strict_json
 from nekro_agent.services.tavern.preset_refs import (
     MAX_REFERENCES_PER_PRESET,
     RpPresetReferencesResponse,
@@ -37,6 +39,7 @@ from nekro_agent.services.tavern.rp_preset import (
     MAX_FILE_BYTES,
     RpPresetRejected,
     RpSegment,
+    notes_for,
     parse_preset,
     segment_as_dict,
     segments_from_stored,
@@ -44,6 +47,7 @@ from nekro_agent.services.tavern.rp_preset import (
 from nekro_agent.services.user.deps import get_current_active_user
 from nekro_agent.services.user.perm import Role, require_role
 from nekro_agent.services.user.tenant_perm import assert_instance_accessible, get_tenant_scope
+from nekro_agent.tools.text_sanitize import strip_nul
 
 from .presets import resolve_instance_scope
 
@@ -203,6 +207,18 @@ def _brief(segment: RpSegment) -> RpPresetSegmentBrief:
     )
 
 
+def _current_notes(row: DBRpPreset, segments: list[RpSegment]) -> list[dict[str, Any]]:
+    """详情页的报告按现在的段落开关与现在的发法现算；算不出来退回导入时存的那份"""
+    stored = row.notes if isinstance(row.notes, list) else []
+    try:
+        rules = [rule for rule in (row.regex_rules or []) if isinstance(rule, dict)]
+        raw = row.raw if isinstance(row.raw, dict) else {}
+        return [dict(note) for note in notes_for(segments, rules, raw)]
+    except Exception as exc:  # noqa: BLE001 - 报告只是说明文字，算不出来不该让详情打不开
+        logger.warning(f"重算角色扮演预设报告失败，用导入时存的那份: preset_id={row.id} | {type(exc).__name__}")
+        return stored
+
+
 def _detail(row: DBRpPreset, user: DBUser, scope: str) -> RpPresetDetail:
     segments = segments_from_stored(row.segments)
     return RpPresetDetail(
@@ -215,7 +231,7 @@ def _detail(row: DBRpPreset, user: DBUser, scope: str) -> RpPresetDetail:
             )
             for segment in segments
         ],
-        notes=row.notes if isinstance(row.notes, list) else [],
+        notes=_current_notes(row, segments),
         regex_count=len(row.regex_rules) if isinstance(row.regex_rules, list) else 0,
     )
 
@@ -240,10 +256,28 @@ async def _read_upload(file: UploadFile) -> bytes:
 
 
 def _parse_upload(data: bytes) -> tuple[dict[str, Any], list[RpSegment], list[dict[str, Any]], list[dict[str, str]]]:
+    """解析上传的预设文件；`raw` 会原样落库，所以先把 NUL 静默剔掉
+
+    PG 的 text / varchar / jsonb 都不收 NUL，文件里带一个就会让导入失败；NUL 在预设文字里
+    没有任何意义。剔完再交给 `parse_preset`，段落与报告看到的也是同一份干净数据。
+    带 UTF-8 BOM 的文件照收（与人设卡一致）；NaN / Infinity 这类标准 JSON 不允许、PG 的
+    jsonb 也不认的数值在这里拒掉，不让它到写库那一步变成 500。
+
+    整段是同步的 CPU 活：路由里放进线程调用，别在事件循环里跑。
+    """
     try:
-        raw = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValidationError(reason="不是有效的 JSON 文件（不是 UTF-8 文本）") from None
+    try:
+        raw = strip_nul(loads_strict_json(text))
+    except NonFiniteJsonNumber:
+        raise ValidationError(reason=NON_FINITE_JSON_REASON) from None
+    except ValueError:
         raise ValidationError(reason="不是有效的 JSON 文件") from None
+    except RecursionError:
+        # 解析器与 `strip_nul` 都是递归的；正常预设不过几层，极深的嵌套在这里拒掉，不让它变成 500
+        raise ValidationError(reason="JSON 嵌套太深，不是对话补全预设") from None
     if not isinstance(raw, dict):
         raise ValidationError(reason="这不是对话补全预设（顶层不是对象）")
     try:
@@ -288,7 +322,7 @@ async def inspect_rp_preset_endpoint(
 ) -> RpPresetInspectResponse:
     scope = await resolve_instance_scope(_current_user, instance_key)
     await _require_scope_instance(_current_user, scope)
-    _raw, segments, _rules, notes = _parse_upload(await _read_upload(file))
+    _raw, segments, _rules, notes = await asyncio.to_thread(_parse_upload, await _read_upload(file))
     return RpPresetInspectResponse(
         name=_default_name(file.filename),
         segments=[_brief(segment) for segment in segments],
@@ -307,7 +341,7 @@ async def import_rp_preset_endpoint(
 ) -> RpPresetDetail:
     scope = await resolve_instance_scope(_current_user, instance_key)
     await _require_scope_instance(_current_user, scope)
-    raw, segments, rules, notes = _parse_upload(await _read_upload(file))
+    raw, segments, rules, notes = await asyncio.to_thread(_parse_upload, await _read_upload(file))
     display_name = (name or "").strip()[:128] or _default_name(file.filename)
     row = await DBRpPreset.create(
         name=display_name,

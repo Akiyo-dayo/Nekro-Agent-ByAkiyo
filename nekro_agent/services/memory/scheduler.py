@@ -727,6 +727,21 @@ class MemoryMaintenanceScheduler:
                             extra_delay_seconds=max(2.0, config.MEMORY_CONSOLIDATION_BATCH_COOLDOWN_SECONDS),
                         )
                     return
+                if gate_open:
+                    from nekro_agent.services.memory.rebuild import is_domain_channel_rebuild_running
+
+                    if is_domain_channel_rebuild_running(task.chat_key):
+                        # 派任务前那一次判断之后，排信号量、查频道都是让出点，重建可能恰好在这期间
+                        # 登记。这里与下面登记「正在跑」之间没有让出点：重建登记之后不会再有新的一批
+                        # 开始，重建那边只需等手上已经在跑的那一批（见 `is_consolidation_running`）。
+                        logger.info(f"频道域行重建进行中，延后实时沉淀: chat_key={task.chat_key}")
+                        self._arm_retry_timer(
+                            workspace_id,
+                            task.chat_key,
+                            task.priority,
+                            DOMAIN_REBUILD_RETRY_DELAY_SECONDS,
+                        )
+                        return
                 self._running_scopes.add(scope)
                 self._running_chat_keys.add(task.chat_key)
                 if gate_open and instance_scope is not None:
@@ -868,6 +883,13 @@ class MemoryMaintenanceScheduler:
 
         timer = asyncio.create_task(_fire())
         self._retry_timers[scope] = (timer, time.time() + delay)
+
+    def is_consolidation_running(self, chat_key: str) -> bool:
+        """这个频道此刻有没有一批实时沉淀在跑（已经开始、还没结束）
+
+        记忆重建删旧域行之前用它等在途的那一批结束。
+        """
+        return chat_key in self._running_chat_keys
 
     def pending_retry_due(self, workspace_id: int, chat_key: str) -> float | None:
         """某个调度键的退避重试预计在什么时候触发（时间戳）；没有待触发的重试返回 None"""

@@ -138,6 +138,17 @@ export const toQrCodeDataUri = (raw: string): string => {
   return `data:image/png;base64,${value}`
 }
 
+/**
+ * 容器启动时间的显示文本；没有、解析不了或是 Docker 的零时间（`0001-01-01T00:00:00Z`，
+ * 从没启动过的容器就是它）时返回空串，调用方据此不显示这一段。
+ */
+export const formatContainerStartedAt = (value: string | null | undefined): string => {
+  if (!value) return ''
+  const timestamp = new Date(value).getTime()
+  if (Number.isNaN(timestamp) || timestamp <= 0) return ''
+  return new Date(timestamp).toLocaleString()
+}
+
 const containerPath = (instanceKey: string) =>
   `/console/instances/${encodeURIComponent(instanceKey)}/container`
 
@@ -184,6 +195,12 @@ export const consoleContainerApi = {
   /** 获取扫码登录二维码 */
   async getQrCode(instanceKey: string): Promise<LoginQrCodeResponse> {
     const response = await axios.get<LoginQrCodeResponse>(`${containerPath(instanceKey)}/qrcode`)
+    return response.data
+  },
+
+  /** 让 NapCat 重新出码；扫码流程停了时后端会重启容器，结果说明在 message 里 */
+  async refreshQrCode(instanceKey: string): Promise<ActionOkResponse> {
+    const response = await axios.post<ActionOkResponse>(`${containerPath(instanceKey)}/qrcode/refresh`)
     return response.data
   },
 

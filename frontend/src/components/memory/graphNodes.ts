@@ -30,6 +30,24 @@ export function metaStrings(metadata: Record<string, unknown>, key: string): str
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
 }
 
+/** 节点上带的实例清单：后端给 `[{adapter_key, instance_key}]`，别的形状一律当没有 */
+export function metaInstances(
+  metadata: Record<string, unknown>,
+  key: string
+): Array<{ adapter_key: string; instance_key: string }> {
+  const value = metadata[key]
+  if (!Array.isArray(value)) return []
+  const result: Array<{ adapter_key: string; instance_key: string }> = []
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null) continue
+    const adapterKey = (item as Record<string, unknown>).adapter_key
+    const instanceKey = (item as Record<string, unknown>).instance_key
+    if (typeof adapterKey !== 'string' || typeof instanceKey !== 'string') continue
+    result.push({ adapter_key: adapterKey, instance_key: instanceKey })
+  }
+  return result
+}
+
 export const isMilestoneNode = (node: { memory_type: string; metadata: Record<string, unknown> }) =>
   node.memory_type === 'paragraph' && node.metadata.is_milestone === true
 
@@ -38,8 +56,17 @@ export const isMilestoneNode = (node: { memory_type: string; metadata: Record<st
  *
  * 与后端白名单一致：段落全套、事件只有隔离与放回、关系只能调权、实体没有。已删除 / 已清理的
  * 不给动作（与详情对话框一样只读）；隔离着的段落只给「放回」。
+ *
+ * 详情带 `limited` 的行（只靠所在工作区放行）不能隔离也不能放回，这两项不列。
  */
 export function graphNodeActions(memoryType: MemoryType, detail: MemoryItemDetail): MemoryItemAction[] {
+  const actions = fullGraphNodeActions(memoryType, detail)
+  return detail.limited
+    ? actions.filter(action => action !== 'quarantine' && action !== 'restore')
+    : actions
+}
+
+function fullGraphNodeActions(memoryType: MemoryType, detail: MemoryItemDetail): MemoryItemAction[] {
   if (detail.status !== 'active' && detail.status !== 'quarantined') return []
   if (detail.status === 'quarantined') {
     return memoryType === 'paragraph' || memoryType === 'episode' ? ['restore'] : []

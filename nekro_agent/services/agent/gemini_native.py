@@ -132,6 +132,19 @@ def _image_url(segment: Dict[str, Any]) -> str:
     return ""
 
 
+def _file_data_part(segment: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """`{"type": "file_data", "file_data": {"mime_type", "file_uri"}}` -> `{"fileData": {...}}`；缺项返回 None"""
+    data = segment.get("file_data")
+    if not isinstance(data, dict):
+        return None
+    mime_type = data.get("mime_type")
+    file_uri = data.get("file_uri")
+    if not (isinstance(mime_type, str) and mime_type and isinstance(file_uri, str) and file_uri):
+        logger.debug("Gemini 原生请求跳过一个缺少 MIME 或地址的文件片段")
+        return None
+    return {"fileData": {"mimeType": mime_type, "fileUri": file_uri}}
+
+
 def _content_parts(content: Any) -> Tuple[List[Dict[str, Any]], int]:
     """把一条消息的 content 转成 parts；返回 (parts, 跳过的远端图片张数)"""
     if isinstance(content, str):
@@ -149,6 +162,12 @@ def _content_parts(content: Any) -> Tuple[List[Dict[str, Any]], int]:
             text = segment.get("text")
             if isinstance(text, str) and text:
                 parts.append({"text": text})
+            continue
+        if segment_type == "file_data":
+            # 先传到上游文件接口、再按地址引用的媒体（视频分析插件的大文件直传）。只有原生分支认这种片段
+            file_part = _file_data_part(segment)
+            if file_part is not None:
+                parts.append(file_part)
             continue
         if segment_type != "image_url":
             continue
@@ -459,12 +478,27 @@ class GeminiAPIError(Exception):
     `status_code` 是 HTTP 状态码（或事件里 `error.code`）；上级的
     `model_capability._extract_status_code` 会读这个属性，视觉能力与预填被拒的分类因此照常生效。
     `str()` 里不含请求地址——地址与 Key 都不应该出现在任何异常文案里。
+
+    `quota_ids` / `reasons` 取自错误体的 `error.details`（`QuotaFailure.violations[].quotaId`
+    与 `ErrorInfo.reason`），只供 `run_journal.categorize_attempt` 归类用，**不进** `str()`：
+    Gemini 每分钟 / 每天限流的 message 里没有任何「按时间窗计」的词，能说明这一点的配额名
+    只在 details 里；Key 无效的 `API_KEY_INVALID` 也只在 details 里。
     """
 
-    def __init__(self, status_code: Optional[int], message: str, *, status_label: str = "") -> None:
+    def __init__(
+        self,
+        status_code: Optional[int],
+        message: str,
+        *,
+        status_label: str = "",
+        quota_ids: Tuple[str, ...] = (),
+        reasons: Tuple[str, ...] = (),
+    ) -> None:
         self.status_code = status_code
         self.message = (message or "")[:2000]
         self.status_label = status_label or ""
+        self.quota_ids = tuple(quota_ids)
+        self.reasons = tuple(reasons)
         super().__init__(self._compose())
 
     def _compose(self) -> str:
@@ -478,6 +512,34 @@ def _status_from_error_code(value: Any) -> Optional[int]:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value
+
+
+def _error_details(error: Dict[str, Any]) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """从 `error.details` 里取 (配额名列表, reason 列表)；形状不对的项一律跳过
+
+    每项最多取 200 字、各最多 20 项：这只是给归类用的标记，不是要保留的原文。
+    """
+    details = error.get("details")
+    if not isinstance(details, list):
+        return (), ()
+    quota_ids: List[str] = []
+    reasons: List[str] = []
+    for item in details:
+        if not isinstance(item, dict):
+            continue
+        reason = item.get("reason")
+        if isinstance(reason, str) and reason and len(reasons) < 20:
+            reasons.append(reason[:200])
+        violations = item.get("violations")
+        if not isinstance(violations, list):
+            continue
+        for violation in violations:
+            if not isinstance(violation, dict):
+                continue
+            quota_id = violation.get("quotaId")
+            if isinstance(quota_id, str) and quota_id and len(quota_ids) < 20:
+                quota_ids.append(quota_id[:200])
+    return tuple(quota_ids), tuple(reasons)
 
 
 async def _read_response_body(response: httpx.Response, limit: int = 65536) -> bytes:
@@ -508,6 +570,8 @@ async def raise_gemini_http_error(response: httpx.Response) -> None:
     text = body.decode("utf-8", errors="replace")
     message = ""
     label = ""
+    quota_ids: Tuple[str, ...] = ()
+    reasons: Tuple[str, ...] = ()
     try:
         payload = json.loads(text)
     except Exception:  # noqa: BLE001 - 非 JSON 的错误体按纯文本处理
@@ -521,11 +585,12 @@ async def raise_gemini_http_error(response: httpx.Response) -> None:
             raw_status = error.get("status")
             if isinstance(raw_status, str):
                 label = raw_status
+            quota_ids, reasons = _error_details(error)
     if not message:
         message = text
     if not message:
         message = f"HTTP {response.status_code}"
-    raise GeminiAPIError(response.status_code, message, status_label=label)
+    raise GeminiAPIError(response.status_code, message, status_label=label, quota_ids=quota_ids, reasons=reasons)
 
 
 def raise_gemini_event_error(event: Dict[str, Any]) -> None:
@@ -537,7 +602,14 @@ def raise_gemini_event_error(event: Dict[str, Any]) -> None:
     message = raw_message if isinstance(raw_message, str) else ""
     raw_status = error.get("status")
     label = raw_status if isinstance(raw_status, str) else ""
-    raise GeminiAPIError(_status_from_error_code(error.get("code")), message, status_label=label)
+    quota_ids, reasons = _error_details(error)
+    raise GeminiAPIError(
+        _status_from_error_code(error.get("code")),
+        message,
+        status_label=label,
+        quota_ids=quota_ids,
+        reasons=reasons,
+    )
 
 
 async def iter_gemini_sse_events(response: httpx.Response) -> AsyncGenerator[Dict[str, Any], None]:

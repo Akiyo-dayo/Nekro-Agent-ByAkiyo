@@ -237,6 +237,34 @@ class TestRejections:
         with pytest.raises(CardFileRejected, match="UTF-8"):
             parse_card_file(b"\xff\xfe{}")
 
+    @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e999"])
+    def test_non_finite_numbers_are_refused_with_a_reason(self, token: str) -> None:
+        """`card_raw` 整份落库：PostgreSQL 的 jsonb 不认 NaN / Infinity，解析时就拒掉"""
+        text = (
+            '{"spec":"chara_card_v2","spec_version":"2.0","data":{"name":"x","description":"d",'
+            f'"first_mes":"h","extensions":{{"t":{token}}}}}}}'
+        )
+        with pytest.raises(CardFileRejected, match="NaN / Infinity"):
+            parse_card_file(text.encode("utf-8"))
+
+    def test_non_finite_numbers_from_an_already_parsed_object_are_refused(self) -> None:
+        """云端信封里的卡是别处解析好的对象，不经过上面的严格解析，也要拦住"""
+        card = {
+            "spec": "chara_card_v2",
+            "data": {"name": "x", "description": "d", "first_mes": "h", "extensions": {"t": [float("nan")]}},
+        }
+        with pytest.raises(CardFileRejected, match="NaN / Infinity"):
+            card_format.parse_card_object(card, source_format="cloud")
+
+    def test_ordinary_floats_and_a_bom_are_accepted(self) -> None:
+        card = {
+            "spec": "chara_card_v2",
+            "data": {"name": "x", "description": "d", "first_mes": "h", "extensions": {"depth": 0.5}},
+        }
+        parsed = parse_card_file(b"\xef\xbb\xbf" + json.dumps(card).encode("utf-8"))[0]
+
+        assert parsed.raw["data"]["extensions"]["depth"] == 0.5
+
 
 class TestNormalizationLimits:
     def test_long_text_is_truncated(self, monkeypatch: pytest.MonkeyPatch) -> None:

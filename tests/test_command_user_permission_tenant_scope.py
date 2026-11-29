@@ -449,6 +449,108 @@ class TestChannelUsersListing:
             await self._listing(acme_admin(), RIVAL_CHAT)
 
 
+class TestChannelAdminOutsideTheInboundPath:
+    """`collector.is_channel_admin`：回合里的工具从频道行与账号出发判「是不是频道管理员」
+
+    与命令入口是同一段代码（本频道授权、适配器识别），只是不从一条入站消息出发；它不认超级用户
+    ——那要看入站连接，只能在消息到达时判。
+    """
+
+    @staticmethod
+    def _channel(chat_key: str = ACME_CHAT) -> Any:
+        from nekro_agent.models.db_chat_channel import DBChatChannel
+
+        return DBChatChannel(
+            adapter_key=ONEBOT,
+            instance_key="acme1",
+            channel_id=GROUP,
+            channel_type="group",
+            channel_name="测试群",
+            chat_key=chat_key,
+        )
+
+    @staticmethod
+    def _use(monkeypatch: pytest.MonkeyPatch, adapter: Any) -> None:
+        from nekro_agent.models import db_chat_channel as channel_module
+
+        monkeypatch.setattr(channel_module.adapter_utils, "get_adapter", lambda _key: adapter)
+
+    async def test_a_channel_grant_counts_and_needs_no_protocol_lookup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from nekro_agent.adapters.interface.collector import is_channel_admin
+        from nekro_agent.services.command.manager import command_manager
+
+        adapter = _FakeAdapter(CommandPermission.USER)
+        self._use(monkeypatch, adapter)
+        await command_manager.set_channel_user_permission(ACME_CHAT, ONEBOT, "10001", CommandPermission.ADVANCED)
+
+        assert await is_channel_admin(self._channel(), "10001") is True
+        assert adapter.lookups == 0
+        # 授权只在给出它的那个频道里算数
+        assert await is_channel_admin(self._channel(f"{ONEBOT}-acme1-group_6000"), "10001") is False
+
+    @pytest.mark.parametrize(
+        ("permission", "expected"),
+        [
+            (CommandPermission.ADVANCED, True),
+            # 适配器或存储给出的超级用户只当频道管理员用，与命令入口一样
+            (CommandPermission.SUPER_USER, True),
+            (CommandPermission.USER, False),
+            (CommandPermission.PUBLIC, False),
+        ],
+    )
+    async def test_what_the_adapter_says_is_followed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        permission: CommandPermission,
+        expected: bool,
+    ) -> None:
+        from nekro_agent.adapters.interface.collector import is_channel_admin
+
+        adapter = _FakeAdapter(permission)
+        self._use(monkeypatch, adapter)
+
+        assert await is_channel_admin(self._channel(), "10001") is expected
+        assert adapter.lookups == 1
+
+    async def test_a_listed_super_user_is_not_recognised_here(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """这里读不到入站连接：名单里的人不因为在名单里就算数，哪怕来源判定此刻会说可信"""
+        from nekro_agent.adapters.interface.collector import is_channel_admin
+        from nekro_agent.core.config import config
+        from nekro_agent.services.user import super_users as super_users_mod
+
+        async def trusted(*_args: Any) -> bool:
+            return True
+
+        monkeypatch.setattr(super_users_mod, "is_trusted_super_user_source", trusted)
+        monkeypatch.setattr(config, "SUPER_USERS", ["10001"])
+        self._use(monkeypatch, _FakeAdapter(CommandPermission.USER))
+
+        assert await is_channel_admin(self._channel(), "10001") is False
+
+    async def test_failures_mean_no(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from nekro_agent.adapters.interface.collector import is_channel_admin
+        from nekro_agent.models import db_chat_channel as channel_module
+
+        self._use(monkeypatch, _FakeAdapter(raises=True))
+        assert await is_channel_admin(self._channel(), "10001") is False
+
+        def missing(_key: str) -> Any:
+            raise KeyError("没有这个适配器")
+
+        monkeypatch.setattr(channel_module.adapter_utils, "get_adapter", missing)
+        assert await is_channel_admin(self._channel(), "10001") is False
+
+    async def test_an_empty_account_is_never_an_admin(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from nekro_agent.adapters.interface.collector import is_channel_admin
+
+        adapter = _FakeAdapter(CommandPermission.ADVANCED)
+        self._use(monkeypatch, adapter)
+
+        assert await is_channel_admin(self._channel(), "") is False
+        assert await is_channel_admin(self._channel(), "   ") is False
+        assert adapter.lookups == 0
+
+
 class TestLayering:
     """`collector._resolve_user_command_flags`：两层叠加，谁都不能替对方放行"""
 

@@ -40,7 +40,7 @@ from nekro_agent.models.db_preset_card import DBPresetCard
 from nekro_agent.models.db_wb_book import DBWbBook
 from nekro_agent.models.db_wb_entry import DBWbEntry
 from nekro_agent.services.tavern import cleanup
-from nekro_agent.services.tavern.assemble import content_sha256
+from nekro_agent.services.tavern.assemble import content_is_assembled
 from nekro_agent.services.tavern.card_book import build_character_book
 from nekro_agent.services.tavern.card_format import _convert_v1_to_v2, normalize_data
 from nekro_agent.services.tavern.card_png import write_png_card
@@ -118,7 +118,7 @@ def _apply_source_fields(
     if card is None:
         return
     source_fields = card.source_fields if isinstance(card.source_fields, dict) else {}
-    if card.assembled_sha256 and content_sha256(preset.content) == card.assembled_sha256:
+    if content_is_assembled(preset.content, card):
         for field, data_key in SOURCE_FIELD_DATA_KEYS:
             current = source_fields.get(field, "")
             if not isinstance(current, str):

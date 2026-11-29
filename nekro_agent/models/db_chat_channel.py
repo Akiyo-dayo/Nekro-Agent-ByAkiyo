@@ -384,6 +384,20 @@ class DBChatChannel(Model):
         self.data = json.dumps(data, ensure_ascii=False)
         await self.save()
 
+        # 重置前开跑的记忆预取读的是旧对话：取消，不留给重置后的第一轮
+        from nekro_agent.services.memory import recall_prefetch
+
+        recall_prefetch.cancel(self.chat_key)
+
+        # 舞台（客串）不是插件，插件重置回调碰不到：在场客串退场、待生效的出场请求与「刚退场」提示作废，
+        # 冷却与每小时计数保留。舞台出错只记日志，不能挡住重置
+        from nekro_agent.services import persona_stage
+
+        try:
+            persona_stage.on_channel_reset(self.chat_key)
+        except Exception as e:  # noqa: BLE001 - 舞台收尾失败不影响重置本身
+            logger.warning(f"重置频道时清理客串舞台失败（已忽略）: chat_key={self.chat_key}, error={type(e).__name__}")
+
         # 执行重置回调
         await plugin_collector.chat_channel_on_reset(await AgentCtx.create_by_chat_key(chat_key=self.chat_key))
 

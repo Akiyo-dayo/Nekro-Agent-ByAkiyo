@@ -176,7 +176,7 @@ class MatchBook:
     vector_all: bool = False
     vector_query_messages: int = 2
     vector_max_entries: int = 5
-    vector_threshold: float = 0.25
+    vector_threshold: float = 0.55
 
 
 @dataclass(frozen=True)
@@ -265,7 +265,7 @@ def book_to_match(book: Any) -> MatchBook:
             10,
         ),
         vector_max_entries=_clamp(_as_int(getattr(book, "vector_max_entries", 5), 5), 1, 20),
-        vector_threshold=_clamp_float(getattr(book, "vector_threshold", 0.25), 0.0, 1.0),
+        vector_threshold=_clamp_float(getattr(book, "vector_threshold", 0.55), 0.0, 1.0),
     )
 
 

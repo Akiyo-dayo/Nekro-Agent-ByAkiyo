@@ -76,7 +76,7 @@ guard 判定挂载源时要在**宿主路径**上逐级解析（见下面「它�
 |---|---|
 | `tools/docker_util.py:restart_self` | 后台「重启系统」失败 |
 | `services/sandbox/network_guard.py:resolve_self_container` | 认不出自身镜像 → 起不了 iptables 临时容器 → **沙盒网络隔离静默退化成告警** |
-| `services/console/container_manager.py:_resolve_nekro_network` | 探测不到自身网络 → 回落到硬编码 `nekro_network` → NapCat 被接到错的网络上 |
+| `services/console/container_manager.py:_resolve_nekro_network` | 探测不到自身网络 → 内置 NapCat 建不了（建容器时报「读不到 NA 自己的容器信息」） |
 
 硬化 compose 里已经给 `nekro_agent` 服务加了 `labels: nekro.owner.scope / nekro.owner.role`。
 **自己写编排文件时别漏这一段**，否则一开硬化就把上面三条一起打断。

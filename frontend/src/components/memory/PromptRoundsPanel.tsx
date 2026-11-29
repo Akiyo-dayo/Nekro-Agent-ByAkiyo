@@ -311,7 +311,9 @@ function PromptRoundItems({
                   pool: detail.memory_judge.pool,
                   kept: detail.memory_judge.kept,
                 })
-              : t('promptRounds.detail.memoryJudgeFallback')}
+              : detail.memory_judge.mode === 'paused'
+                ? t('promptRounds.detail.memoryJudgePaused')
+                : t('promptRounds.detail.memoryJudgeFallback')}
           </Typography>
         )}
       </Box>

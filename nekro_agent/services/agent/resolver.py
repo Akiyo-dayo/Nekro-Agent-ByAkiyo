@@ -1,10 +1,54 @@
 import ast
 import re
-from typing import List
+from functools import lru_cache
+from typing import List, Optional, Tuple
 
+import regex
 from pydantic import BaseModel
 
+from nekro_agent.core.logger import get_sub_logger
 from nekro_agent.tools.at_markup import normalize_malformed_at_markup
+
+logger = get_sub_logger("agent.resolver")
+
+# 预处理丢弃正则每条最多跑这么久：正则是平台方填的，但写坏了（回溯爆炸）也不能卡住整轮
+PRE_DROP_TIMEOUT_SECONDS = 0.5
+
+
+@lru_cache(maxsize=32)
+def _compile_pre_drop(patterns: Tuple[str, ...]) -> Tuple["regex.Pattern[str]", ...]:
+    """编译「AI 响应预处理丢弃正则」；写错的那条记一次警告后跳过，不影响其它条"""
+    compiled = []
+    for pattern in patterns:
+        if not pattern:
+            continue
+        try:
+            compiled.append(regex.compile(pattern, regex.V0))
+        except regex.error as e:
+            logger.warning(f"AI 响应预处理丢弃正则写错了，已跳过: {pattern!r}（{e}）")
+    return tuple(compiled)
+
+
+def apply_pre_drop(raw_content: str, patterns: Optional[List[str]] = None) -> str:
+    """按 `AI_RESPONSE_PRE_DROP_REGEX` 把模型原始回复里匹配到的内容删掉，再交给后面的思维链 / 代码解析
+
+    这项配置一直在界面上，但上游 1.0 重构时把实现丢了，填了也不生效；这里接回原来的行为
+    （逐条 `sub` 成空串）。某条超时就跳过这一条。
+    """
+    if patterns is None:
+        from nekro_agent.core.config import config
+
+        patterns = list(config.AI_RESPONSE_PRE_DROP_REGEX or [])
+    if not patterns:
+        return raw_content
+    content = raw_content
+    for compiled in _compile_pre_drop(tuple(str(item) for item in patterns)):
+        try:
+            content = compiled.sub("", content, timeout=PRE_DROP_TIMEOUT_SECONDS)
+        except TimeoutError:
+            logger.warning(f"AI 响应预处理丢弃正则执行超时，已跳过这一条: {compiled.pattern!r}")
+    return content
+
 
 # 逐个围栏块匹配：一个块的终止符是**它自己的**闭合围栏，而不是整段响应的结尾。
 #
@@ -165,8 +209,8 @@ def parse_chat_response(raw_content: str) -> ParsedCodeRunData:
     Returns:
         ParsedCodeRunData对象, 即代码执行数据
     """
-    # 清理和准备内容
-    cleaned_content = raw_content.strip()
+    # 先按平台方配的预处理丢弃正则删掉不要的段落，再清理和准备内容
+    cleaned_content = apply_pre_drop(raw_content).strip()
     thought_chain = ""
     code_content = ""
 

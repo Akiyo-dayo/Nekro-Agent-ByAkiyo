@@ -537,6 +537,64 @@ class TestAdjustAffection:
         assert row.milestone_refs
         assert row.milestone_refs[0]["paragraph_id"] == paragraph.id
 
+    async def test_crossing_a_stage_mentions_set_call_name_at_the_end(self, db, effective, plugin_config) -> None:
+        # 阶段大多是后台评估改的；这一次是模型自己调分跨过去的，当场给它一个换称呼的由头，换不换它自己定
+        channel = await seed_channel()
+        plugin_config(COOLDOWN_SECONDS=0)
+        await say()
+        key = key_of()
+        await set_score(key, score=9, reason="播种到门槛下一分", source=AffectionEventSource.MANUAL)
+
+        reply = await affection_tools.adjust_affection(ctx_of(channel), USER, 3, "他愿意把话听完")
+
+        assert reply == (
+            f"[已调整] 对「{echo_inline(NICKNAME)}」的好感 +3，现在的关系是「眼熟」"
+            "。关系到了新的阶段，想换个称呼的话可以用 set_call_name 记下"
+        )
+
+    async def test_staying_in_the_same_stage_keeps_the_old_reply(self, db, effective, plugin_config) -> None:
+        channel = await seed_channel()
+        plugin_config(COOLDOWN_SECONDS=0)
+        await say()
+        key = key_of()
+        await set_score(key, score=3, reason="播种到陌生里面", source=AffectionEventSource.MANUAL)
+
+        reply = await affection_tools.adjust_affection(ctx_of(channel), USER, 3, "他愿意把话听完")
+
+        # 逐字比对：没跨阶段时一个字都不多
+        assert reply == f"[已调整] 对「{echo_inline(NICKNAME)}」的好感 +3，现在的关系是「陌生」"
+
+    async def test_crossing_a_stage_without_the_call_name_method_keeps_the_old_reply(
+        self,
+        db,
+        effective,
+        plugin_config,
+    ) -> None:
+        # 称呼方法没提供给模型时不提它：让模型去找一个没给它的方法，只会多一次失败的调用
+        channel = await seed_channel()
+        plugin_config(COOLDOWN_SECONDS=0, CALL_NAME_ENABLED=False)
+        await say()
+        key = key_of()
+        await set_score(key, score=9, reason="播种到门槛下一分", source=AffectionEventSource.MANUAL)
+        assert affection_tools.set_call_name not in await affection_tools.collect_available_methods(ctx_of(channel))
+
+        reply = await affection_tools.adjust_affection(ctx_of(channel), USER, 3, "他愿意把话听完")
+
+        assert reply == f"[已调整] 对「{echo_inline(NICKNAME)}」的好感 +3，现在的关系是「眼熟」"
+        assert (await DBAffection.get(**key.as_columns())).score == 12
+
+    async def test_a_clamped_crossing_keeps_the_note_before_the_hint(self, db, effective, plugin_config) -> None:
+        channel = await seed_channel()
+        plugin_config(COOLDOWN_SECONDS=0)
+        await say()
+        key = key_of()
+        await set_score(key, score=9, reason="播种到门槛下一分", source=AffectionEventSource.MANUAL)
+
+        reply = await affection_tools.adjust_affection(ctx_of(channel), USER, 50, "他今天帮了大忙")
+
+        assert "你给的是 50" in reply
+        assert reply.endswith("现在的关系是「眼熟」。关系到了新的阶段，想换个称呼的话可以用 set_call_name 记下")
+
     async def test_an_untrusted_nickname_cannot_break_out_of_the_reply_line(
         self,
         db,
@@ -599,7 +657,7 @@ class TestSetCallName:
         event = (await events_of(key))[-1]
         assert event.source == AffectionEventSource.TOOL.value
         assert event.delta == 0
-        assert event.reason == "改了称呼", "流水只写宿主固定文案，称呼正文不进流水"
+        assert event.reason == "改了称呼：（无）→ 阿明", "流水要看得出从什么改成了什么"
 
     async def test_call_name_can_be_cleared_and_is_truncated(self, db, effective, plugin_config) -> None:
         channel = await seed_channel()
@@ -664,6 +722,16 @@ class TestCollectMethods:
 
         plugin_config(CALL_NAME_ENABLED=False)
         assert await affection_tools.collect_available_methods(ctx) == [affection_tools.adjust_affection]
+
+    def test_the_call_name_method_tells_the_model_to_judge_requests_itself(self) -> None:
+        """方法说明是模型决定用不用它时唯一能读到的字：别人要它换个叫法时，得先自己判断"""
+        doc = affection_tools.set_call_name.__doc__ or ""
+        first_line = doc.strip().splitlines()[0]
+        assert first_line == (
+            "记下你以后怎么称呼这个人（例如昵称、外号）。传空字符串表示不再特别称呼。"
+            "别人要你换个叫法时，先自己判断合不合适、愿不愿意，再决定记不记。"
+        )
+        assert "call_name (str): 称呼，最多 24 字" in doc
 
     async def test_no_channel_means_no_methods(self, db, effective) -> None:
         """取不到频道时一个方法都不给：少两个能力，比整轮对话报错好"""
