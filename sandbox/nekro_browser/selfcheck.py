@@ -95,7 +95,21 @@ def _strict_timing() -> bool:
     override = os.environ.get(_STRICT_TIMING_ENV, "").strip()
     if override in ("0", "1"):
         return override == "1"
+    return _native()
+
+
+def _native() -> bool:
     return platform.machine().lower() in ("x86_64", "amd64")
+
+
+def _emulated_launch_skip(native: bool, checks_done: int) -> bool:
+    """模拟架构上一项都没跑成就抛错时，按「起不了浏览器」跳过，不让构建失败
+
+    QEMU 用户态模拟里 Chromium 常常一启动就被关掉（TargetClosedError，重来一次也一样；公开 v0.4.8 发版时
+    arm64 两次构建都卡在这里），量的是模拟器而不是代码。原生 arm64 主机上浏览器照常运行，自检管不到它，
+    只能靠 x86_64 那一份的功能判据兜底。已经跑成过一项以后再出错，说明浏览器能起来，照常算失败。
+    """
+    return not native and checks_done == 0
 
 
 def _relax_time_limits(modules: list[tuple[Any, tuple[str, ...]]], factor: float) -> None:
@@ -184,7 +198,11 @@ def _serve(directory: str) -> tuple[socketserver.TCPServer, str]:
     return server, f"http://{host}:{port}/index.html"
 
 
+_REPORTED: list[str] = []
+
+
 def _report(name: str, ok: bool, detail: str, elapsed: float) -> bool:
+    _REPORTED.append(name)
     print(f"[{'通过' if ok else '失败'}] {name}（{elapsed:.2f}s）：{detail}")
     return ok
 
@@ -272,8 +290,14 @@ def main() -> int:
         ok, detail = _check_password_refused(url.replace("index.html", "login.html"))
         failures += not _report("多步交互：密码框拒绝", ok, detail, time.monotonic() - started)
     except Exception as exc:
-        failures += 1
-        print(f"[失败] 自检抛出异常：{type(exc).__name__}: {exc}")
+        if _emulated_launch_skip(_native(), len(_REPORTED)):
+            print(
+                f"[跳过] 构建架构 {platform.machine() or '未知'} 是模拟环境，浏览器起不来"
+                f"（{type(exc).__name__}: {exc}）；浏览器已装进镜像，功能由 x86_64 那一份自检兜底"
+            )
+        else:
+            failures += 1
+            print(f"[失败] 自检抛出异常：{type(exc).__name__}: {exc}")
     finally:
         server.shutdown()
         server.server_close()

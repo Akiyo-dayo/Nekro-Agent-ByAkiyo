@@ -334,3 +334,48 @@ class TestMainRelaxesOnlyWhenEmulated:
         assert modules.interact.NAV_TIMEOUT == nav
         # 线上沙盒的看门狗要卡在 120 秒执行超时之内，原生构建不动它
         assert modules.interact.STEP_WATCHDOG == step_watchdog
+
+
+class TestEmulatedLaunchFailure:
+    """模拟架构上浏览器一启动就被关掉（公开 v0.4.8 的 arm64 构建）：一项都没跑成时跳过，不让构建失败"""
+
+    class _Server:
+        def shutdown(self) -> None:
+            return None
+
+        def server_close(self) -> None:
+            return None
+
+    def _run(self, modules: Any, monkeypatch: pytest.MonkeyPatch, machine: str, fail_after: int) -> int:
+        selfcheck = modules.selfcheck
+        monkeypatch.setenv("NEKRO_BROWSER_SELFCHECK", "1")
+        monkeypatch.setattr(selfcheck.platform, "machine", lambda: machine)
+        monkeypatch.setattr(selfcheck, "_REPORTED", [])
+        monkeypatch.setattr(selfcheck, "_serve", lambda directory: (self._Server(), "http://127.0.0.1:1/index.html"))
+        calls = {"n": 0}
+
+        def snapshot(url: str, full_page: bool = False) -> Any:
+            calls["n"] += 1
+            if calls["n"] > fail_after:
+                raise RuntimeError("浏览器出错：TargetClosedError")
+            return types.SimpleNamespace(screenshots=["a.png"], title="自检页面", truncated=False)
+
+        monkeypatch.setattr(modules.browser, "snapshot", snapshot)
+        return selfcheck.main()
+
+    def test_emulated_build_skips_when_the_browser_never_starts(
+        self, modules: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert self._run(modules, monkeypatch, "aarch64", fail_after=0) == 0
+        assert "[跳过]" in capsys.readouterr().out
+
+    def test_native_build_still_fails_when_the_browser_never_starts(
+        self, modules: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert self._run(modules, monkeypatch, "x86_64", fail_after=0) == 1
+
+    def test_emulated_build_fails_once_the_browser_has_started(
+        self, modules: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """首屏已经截成（浏览器起得来），后面再出错就是真问题"""
+        assert self._run(modules, monkeypatch, "aarch64", fail_after=1) == 1
